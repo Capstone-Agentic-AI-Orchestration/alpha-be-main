@@ -11,6 +11,8 @@ export interface TicketCentralIntakeApplication {
   accept(intakeId: string, workspaceId: string, subject: TicketSubject, input: unknown): Promise<unknown>;
   clarify?(intakeId: string, workspaceId: string, subject: TicketSubject, input: unknown): Promise<unknown>;
   decline(intakeId: string, workspaceId: string, subject: TicketSubject, input: unknown): Promise<unknown>;
+  /** Fix a mistyped email on a website inquiry. */
+  correctEmail?(intakeId: string, workspaceId: string, subject: TicketSubject, input: unknown): Promise<unknown>;
   /** Accept, create or pick the project, and link them, in one retry-safe PM action. */
   startProject?(intakeId: string, workspaceId: string, subject: TicketSubject, input: unknown): Promise<unknown>;
 }
@@ -174,6 +176,22 @@ export function createTicketCentralIntakeRouter(
     if (row.intakeId !== req.params.intakeId || typeof row.operationId !== 'string'
       || !/^[0-9a-f-]{36}$/i.test(row.operationId) || row.status !== 'awaiting_client') throw new TicketReadInvariantError();
     return res.json({ intakeId: row.intakeId, operationId: row.operationId, status: row.status });
+  }));
+  router.post('/intakes/:intakeId/email', route(async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, private');
+    res.setHeader('Pragma', 'no-cache');
+    if (await relayRequest(req, res)) return;
+    const subject = pmTicketSubject(req, res);
+    if (!subject) return;
+    const workspaceId = req.workspace?.workspaceId;
+    if (!workspaceId) throw new TicketReadInvariantError();
+    if (!application.correctEmail) throw new TicketWorkflowError(503, 'central_intake_unavailable', 'Changing an inquiry email is unavailable right now.');
+    const result = await application.correctEmail(req.params.intakeId ?? '', workspaceId, subject, req.body);
+    if (!result || typeof result !== 'object' || Array.isArray(result)) throw new TicketReadInvariantError();
+    const row = result as Record<string, unknown>;
+    if (row.intakeId !== req.params.intakeId || typeof row.email !== 'string' || !row.email || row.email.length > 254
+      || typeof row.invitationCancelled !== 'boolean') throw new TicketReadInvariantError();
+    return res.json({ intakeId: row.intakeId, email: row.email, invitationCancelled: row.invitationCancelled });
   }));
   router.post('/intakes/:intakeId/decline', route(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store, private');

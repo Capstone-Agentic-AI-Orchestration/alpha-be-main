@@ -217,6 +217,71 @@ async function submitProposal() {
  const receipt=await proposals.submit(proposalOwner,'verified@example.test',proposalBody);
  return {proposals,receipt};
 }
+describe('correcting a mistyped inquiry email', () => {
+  const request = { origin: 'https://alpha.example.test', remoteAddress: '192.0.2.10' };
+  const typo = { ...inquiry, email: 'james.reyes@gmial.com' };
+  async function pendingId() {
+    await app.submit(typo, request);
+    return (await app.listPending(workspaceA, pmA, {})).items[0].id;
+  }
+  async function invite(ticketId: string, status: 'pending' | 'consumed') {
+    const { rows } = await db.query<{ contact_id: string }>('select contact_id from alpha_private.tickets where id=$1', [ticketId]);
+    await db.query(`insert into alpha_private.ticket_invitations (id,workspace_id,ticket_id,contact_binding_id,secret_hash,status,created_at,expires_at,consumed_at)
+      values ($1,$2,$3,$4,$5,$6,$7,$8,$9)`, [`invite-${status}`, workspaceA, ticketId, rows[0].contact_id, 'f'.repeat(64), status,
+      submittedAt.toISOString(), new Date(submittedAt.getTime() + 86_400_000).toISOString(), status === 'consumed' ? submittedAt.toISOString() : null]);
+  }
+
+  it('fixes a pending inquiry and keeps the typed address in its history', async () => {
+    const id = await pendingId();
+    await expect(app.correctEmail(id, workspaceA, pmA, { schemaVersion: 1, email: ' James.Reyes@Gmail.com ' }))
+      .resolves.toEqual({ intakeId: id, email: 'james.reyes@gmail.com', invitationCancelled: false });
+    expect((await app.listPending(workspaceA, pmA, {})).items[0].email).toBe('james.reyes@gmail.com');
+    const events = await db.query<{ actor_id: string; metadata: { previousEmail: string } }>(
+      `select actor_id,metadata from alpha_private.ticket_central_intake_events where intake_id=$1 and event_type='inquiry_email_corrected'`, [id]);
+    expect(events.rows).toEqual([{ actor_id: pmA.userId, metadata: { previousEmail: typo.email } }]);
+    // The same address again changes nothing and records nothing.
+    await expect(app.correctEmail(id, workspaceA, pmA, { schemaVersion: 1, email: 'james.reyes@gmail.com' }))
+      .resolves.toMatchObject({ invitationCancelled: false });
+    expect((await db.query(`select 1 from alpha_private.ticket_central_intake_events where event_type='inquiry_email_corrected'`)).rows).toHaveLength(1);
+  });
+
+  it('rejects an invalid address and PMs outside the workspace', async () => {
+    const id = await pendingId();
+    await expect(app.correctEmail(id, workspaceA, pmA, { schemaVersion: 1, email: 'not-an-email' })).rejects.toMatchObject({ status: 400 });
+    await expect(app.correctEmail(id, workspaceA, developer, { schemaVersion: 1, email: 'a@example.test' })).rejects.toMatchObject({ status: 403 });
+  });
+
+  it('moves an accepted request to a new contact and stops the invitation to the old address', async () => {
+    const id = await pendingId();
+    const accepted = await app.accept(id, workspaceA, pmA, { schemaVersion: 1, operationId: '00000000-0000-4000-8000-000000000020' });
+    const before = (await db.query<{ contact_id: string }>('select contact_id from alpha_private.tickets where id=$1', [accepted.ticketId])).rows[0].contact_id;
+    await invite(accepted.ticketId, 'pending');
+    await expect(app.correctEmail(id, workspaceA, pmA, { schemaVersion: 1, email: 'james.reyes@gmail.com' }))
+      .resolves.toEqual({ intakeId: id, email: 'james.reyes@gmail.com', invitationCancelled: true });
+    const { rows } = await db.query<{ contact_id: string; request_contact_id: string; email: string; email_verified: boolean; full_name: string }>(
+      `select t.contact_id,r.contact_id as request_contact_id,c.email,c.email_verified,c.full_name from alpha_private.tickets t
+         join alpha_private.ticket_requests r on r.workspace_id=t.workspace_id and r.ticket_id=t.id
+         join alpha_private.ticket_contacts c on c.workspace_id=t.workspace_id and c.id=t.contact_id where t.id=$1`, [accepted.ticketId]);
+    expect(rows[0]).toMatchObject({ email: 'james.reyes@gmail.com', email_verified: false, full_name: inquiry.fullName });
+    expect(rows[0].contact_id).not.toBe(before);
+    expect(rows[0].request_contact_id).toBe(rows[0].contact_id);
+    expect((await db.query(`select status from alpha_private.ticket_invitations where id='invite-pending'`)).rows).toEqual([{ status: 'expired' }]);
+    expect((await db.query<{ event_type: string }>(`select event_type from alpha_private.ticket_audit_events where ticket_id=$1 and actor_id=$2 order by event_type`,
+      [accepted.ticketId, pmA.userId])).rows.map(row => row.event_type)).toEqual(expect.arrayContaining(['client_contact_email_corrected', 'client_invitation_expired']));
+  });
+
+  it('refuses once someone has signed up from the invitation, or the inquiry was declined', async () => {
+    const id = await pendingId();
+    const accepted = await app.accept(id, workspaceA, pmA, { schemaVersion: 1, operationId: '00000000-0000-4000-8000-000000000021' });
+    await invite(accepted.ticketId, 'consumed');
+    await expect(app.correctEmail(id, workspaceA, pmA, { schemaVersion: 1, email: 'james.reyes@gmail.com' })).rejects.toMatchObject({ status: 409 });
+    await app.submit({ ...typo, operationId: '00000000-0000-4000-8000-000000000022' }, request);
+    const other = (await app.listPending(workspaceA, pmA, {})).items[0].id;
+    await app.decline(other, workspaceA, pmA, { schemaVersion: 1, operationId: '00000000-0000-4000-8000-000000000023' });
+    await expect(app.correctEmail(other, workspaceA, pmA, { schemaVersion: 1, email: 'james.reyes@gmail.com' })).rejects.toMatchObject({ status: 409 });
+  });
+});
+
 describe('authenticated project proposals',()=>{
  it('isolates ownership, validates identity fields, and keeps submission retries idempotent',async()=>{
   const {proposals,receipt}=await submitProposal();

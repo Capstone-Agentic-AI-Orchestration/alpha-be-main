@@ -3,7 +3,7 @@ import type { Sql, TransactionalSql } from './database.js';
 import type { TicketSubject } from './ticketCommandStore.js';
 import type {
   CentralIntakeAcceptOutcome, CentralIntakeClarificationMessage, CentralIntakeClarifyReceipt,
-  CentralIntakeCursor, CentralIntakeDeclineReceipt, CentralIntakeFingerprint, CentralIntakeItem,
+  CentralIntakeCursor, CentralIntakeDeclineReceipt, CentralIntakeEmailCorrectionOutcome, CentralIntakeFingerprint, CentralIntakeItem,
   CentralIntakePage, CentralIntakeRatePolicy, TicketCentralIntakeStore,
 } from './ticketCentralIntakeStore.js';
 import { PostgresTicketAuthorization } from './ticketPostgresAuthorization.js';
@@ -391,6 +391,98 @@ export class PostgresTicketCentralIntakeStore implements TicketCentralIntakeStor
           state.id, input.occurredAt, JSON.stringify({ operationId: input.operationId, discoverySummary: input.discoverySummary })]);
       return { ticketId: state.id, workspaceId: input.workspaceId, reference: input.reference, operationId: input.operationId };
     });
+  }
+
+  async correctEmail(input: {
+    organizationKey: string; intakeId: string; workspaceId: string; subject: TicketSubject;
+    email: string; occurredAt: string;
+  }): Promise<CentralIntakeEmailCorrectionOutcome> {
+    return this.db.transaction(async tx => {
+      const scope = await new PostgresTicketAuthorization(tx).lockQueueScope(input.workspaceId, input.subject);
+      if (!scope || scope.principal.kind !== 'pm') return 'forbidden';
+      const { rows } = await tx.query<{
+        kind: string; status: string; email: string; accepted_workspace_id: string | null; accepted_ticket_id: string | null;
+      }>(
+        `select kind,status,email,accepted_workspace_id,accepted_ticket_id
+           from alpha_private.ticket_central_intakes
+          where organization_key=$1 and id=$2 for update`,
+        [input.organizationKey, input.intakeId]);
+      const intake = rows[0];
+      if (!intake) return 'not_found';
+      // A project proposal comes from a signed-in account whose email is already proven.
+      if (intake.kind !== 'public_inquiry') return 'not_correctable';
+      if (intake.status === 'declined') return 'already_handled';
+      // Same address again: a retry, or nothing to change.
+      if (intake.email === input.email) return { intakeId: input.intakeId, email: input.email, invitationCancelled: false };
+
+      let ticketId: string | null = null;
+      let invitationCancelled = false;
+      if (intake.status === 'accepted') {
+        if (intake.accepted_workspace_id !== input.workspaceId || !text(intake.accepted_ticket_id)) return 'forbidden';
+        ticketId = intake.accepted_ticket_id;
+        const moved = await this.moveRequestContact(tx, { ...input, ticketId });
+        if (moved === 'client_linked') return moved;
+        invitationCancelled = moved.invitationCancelled;
+      } else if (intake.status !== 'pending' && intake.status !== 'awaiting_client') {
+        throw new Error('Central inquiry state is invalid.');
+      }
+
+      await tx.query(`update alpha_private.ticket_central_intakes set email=$3 where organization_key=$1 and id=$2`,
+        [input.organizationKey, input.intakeId, input.email]);
+      // The address the sender typed stays in the history.
+      await tx.query(
+        `insert into alpha_private.ticket_central_intake_events
+           (id,organization_key,intake_id,event_type,actor_kind,actor_id,workspace_id,ticket_id,occurred_at,metadata)
+         values ($1,$2,$3,'inquiry_email_corrected','pm',$4,$5,$6,$7,$8::jsonb)`,
+        [randomUUID(), input.organizationKey, input.intakeId, input.subject.userId, input.workspaceId, ticketId,
+          input.occurredAt, JSON.stringify({ previousEmail: intake.email })]);
+      return { intakeId: input.intakeId, email: input.email, invitationCancelled };
+    });
+  }
+
+  /**
+   * Point an accepted inquiry's request at a new contact with the corrected email and
+   * expire its pending invitations. Refused once someone has signed up from it.
+   */
+  private async moveRequestContact(tx: Sql, input: {
+    intakeId: string; workspaceId: string; ticketId: string; subject: TicketSubject; email: string; occurredAt: string;
+  }): Promise<{ invitationCancelled: boolean } | 'client_linked'> {
+    const { rows } = await tx.query<{ client_user_id: string | null; contact_id: string | null }>(
+      `select client_user_id,contact_id from alpha_private.tickets
+        where workspace_id=$1 and id=$2 for update`, [input.workspaceId, input.ticketId]);
+    const ticket = rows[0];
+    if (!ticket || !text(ticket.contact_id)) throw new Error('The accepted inquiry request is invalid.');
+    // Someone already signed up from an invitation: their account owns the request now.
+    const used = await tx.query(
+      `select 1 from alpha_private.ticket_invitations
+        where workspace_id=$1 and ticket_id=$2 and status='consumed' limit 1`, [input.workspaceId, input.ticketId]);
+    if (ticket.client_user_id !== null || used.rows.length > 0) return 'client_linked';
+    // A new contact record, so an invitation bound to the old one can no longer be delivered or used.
+    const contact = await tx.query<{ id: string }>(
+      `insert into alpha_private.ticket_contacts (id,workspace_id,full_name,email,company,email_verified,created_at)
+       select $1,workspace_id,full_name,$2,company,false,$3 from alpha_private.ticket_contacts
+        where workspace_id=$4 and id=$5 returning id`,
+      [randomUUID(), input.email, input.occurredAt, input.workspaceId, ticket.contact_id]);
+    const contactId = contact.rows[0]?.id;
+    if (!text(contactId)) throw new Error('The corrected contact could not be created.');
+    await tx.query(`update alpha_private.tickets set contact_id=$3,internal_updated_at=$4 where workspace_id=$1 and id=$2`,
+      [input.workspaceId, input.ticketId, contactId, input.occurredAt]);
+    await tx.query(`update alpha_private.ticket_requests set contact_id=$3 where workspace_id=$1 and ticket_id=$2`,
+      [input.workspaceId, input.ticketId, contactId]);
+    const expired = await tx.query<{ id: string }>(
+      `update alpha_private.ticket_invitations set status='expired'
+        where workspace_id=$1 and ticket_id=$2 and status='pending' returning id`, [input.workspaceId, input.ticketId]);
+    const audits = [
+      { type: 'client_contact_email_corrected', metadata: { centralIntakeId: input.intakeId } },
+      ...expired.rows.map(row => ({ type: 'client_invitation_expired', metadata: { invitationId: row.id, reason: 'email_corrected' } })),
+    ];
+    for (const audit of audits) {
+      await tx.query(
+        `insert into alpha_private.ticket_audit_events (id,workspace_id,ticket_id,actor_kind,actor_id,event_type,occurred_at,metadata)
+         values ($1,$2,$3,'pm',$4,$5,$6,$7::jsonb)`,
+        [randomUUID(), input.workspaceId, input.ticketId, input.subject.userId, audit.type, input.occurredAt, JSON.stringify(audit.metadata)]);
+    }
+    return { invitationCancelled: expired.rows.length > 0 };
   }
 
   async decline(input: {
