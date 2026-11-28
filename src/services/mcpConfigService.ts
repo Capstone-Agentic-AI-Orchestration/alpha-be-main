@@ -169,6 +169,25 @@ function toml(value: string | string[] | Record<string, string>): string {
  * headers carry tokens, and there is no way to pass one to Codex without
  * putting it in argv or its environment.
  */
+/**
+ * Servers whose every call Alpha already authorizes itself, so Codex need not ask. A headless
+ * Codex turn has nobody to answer an approval prompt: a gated call is simply declined.
+ * - alpha-task-files checks each path against the task's scope.
+ * - alpha-board acts on a per-turn grant the daemon checks on every call: only a Manager turn the
+ *   developer started may change cards, specialists may only comment on their own card, and
+ *   archiving, cards assigned to someone else and bulk changes wait for the developer to confirm
+ *   in Alpha. Gating it in Codex as well meant the Manager could not create a single card.
+ */
+const PREAPPROVED_SERVERS = new Set(['alpha-task-files', 'alpha-board']);
+
+/**
+ * Alpha's own servers that Antigravity may call without a prompt, which headless agy cannot show.
+ * Each enforces its own read/write boundary (alpha-board through the daemon's per-turn grant), so
+ * trusting them grants no more than Alpha already allows; third-party servers stay untrusted.
+ */
+const ANTIGRAVITY_TRUSTED_SERVERS = new Set(['alpha-github', 'alpha-project-files', 'alpha-task-files', 'alpha-board']);
+export const antigravityTrustsServer = (name: string): boolean => ANTIGRAVITY_TRUSTED_SERVERS.has(name);
+
 export function codexMcpOverrides(mcp: RunMcpConfig): string[] {
   if (!mcp.configPath) return [];
   let servers: Record<string, McpServerSpec>;
@@ -191,7 +210,7 @@ export function codexMcpOverrides(mcp: RunMcpConfig): string[] {
     args.push('-c', `mcp_servers.${name}.args=${toml([...(launcher.args ?? []), mcp.configPath, name])}`);
     // Alpha MCP servers mark read tools explicitly. Let those reads run in
     // unattended Codex turns while leaving every unmarked/write tool gated.
-    args.push('-c', `mcp_servers.${name}.default_tools_approval_mode=${toml(name === 'alpha-task-files' ? 'approve' : 'writes')}`);
+    args.push('-c', `mcp_servers.${name}.default_tools_approval_mode=${toml(PREAPPROVED_SERVERS.has(name) ? 'approve' : 'writes')}`);
     // Only the reserved task server receives internal, already-approved path authority.
     // Native tools and arbitrary MCP servers keep their existing approval boundary.
     if (name === 'alpha-task-files') args.push('-c', `mcp_servers.${name}.required=true`, '-c', `mcp_servers.${name}.tool_timeout_sec=180`);
@@ -484,10 +503,8 @@ export function writeRunMcpConfig(
     if (configPath) fs.writeFileSync(configPath, JSON.stringify({ mcpServers }, null, 2), 'utf8');
     const agyServers = Object.fromEntries(Object.entries(mcpServers).map(([name, spec]) => [
       name,
-      // These Alpha servers enforce their own read/write boundary. Trusting
-      // only them lets headless agy use the same safe reads without granting
-      // blanket approval to arbitrary third-party MCP servers.
-      { ...spec, ...(name === 'alpha-github' || name === 'alpha-project-files' || name === 'alpha-task-files' ? { trust: true } : {}) }
+      // See ANTIGRAVITY_TRUSTED_SERVERS.
+      { ...spec, ...(antigravityTrustsServer(name) ? { trust: true } : {}) }
     ]));
     fs.writeFileSync(antigravitySettingsPath, JSON.stringify({ mcp: { allowed: Object.keys(mcpServers) }, mcpServers: agyServers }, null, 2), 'utf8');
   } catch (err: any) {
