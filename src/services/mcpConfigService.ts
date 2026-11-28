@@ -169,6 +169,17 @@ function toml(value: string | string[] | Record<string, string>): string {
  * headers carry tokens, and there is no way to pass one to Codex without
  * putting it in argv or its environment.
  */
+/**
+ * Servers whose every call Alpha already authorizes itself, so Codex need not ask. A headless
+ * Codex turn has nobody to answer an approval prompt: a gated call is simply declined.
+ * - alpha-task-files checks each path against the task's scope.
+ * - alpha-board acts on a per-turn grant the daemon checks on every call: only a Manager turn the
+ *   developer started may change cards, specialists may only comment on their own card, and
+ *   archiving, cards assigned to someone else and bulk changes wait for the developer to confirm
+ *   in Alpha. Gating it in Codex as well meant the Manager could not create a single card.
+ */
+const PREAPPROVED_SERVERS = new Set(['alpha-task-files', 'alpha-board']);
+
 export function codexMcpOverrides(mcp: RunMcpConfig): string[] {
   if (!mcp.configPath) return [];
   let servers: Record<string, McpServerSpec>;
@@ -191,7 +202,7 @@ export function codexMcpOverrides(mcp: RunMcpConfig): string[] {
     args.push('-c', `mcp_servers.${name}.args=${toml([...(launcher.args ?? []), mcp.configPath, name])}`);
     // Alpha MCP servers mark read tools explicitly. Let those reads run in
     // unattended Codex turns while leaving every unmarked/write tool gated.
-    args.push('-c', `mcp_servers.${name}.default_tools_approval_mode=${toml(name === 'alpha-task-files' ? 'approve' : 'writes')}`);
+    args.push('-c', `mcp_servers.${name}.default_tools_approval_mode=${toml(PREAPPROVED_SERVERS.has(name) ? 'approve' : 'writes')}`);
     // Only the reserved task server receives internal, already-approved path authority.
     // Native tools and arbitrary MCP servers keep their existing approval boundary.
     if (name === 'alpha-task-files') args.push('-c', `mcp_servers.${name}.required=true`, '-c', `mcp_servers.${name}.tool_timeout_sec=180`);

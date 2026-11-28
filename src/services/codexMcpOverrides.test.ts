@@ -32,6 +32,11 @@ describe('MCP servers for a Codex turn', () => {
     expect(args).toContain('mcp_servers.other.default_tools_approval_mode="writes"');
     expect(args).toContain('mcp_servers.alpha-task-files.required=true');
   });
+  it('preauthorizes the board server, whose grant the daemon checks on every call', () => {
+    const file = config({ 'alpha-board': { command: 'node', args: ['boardMcpServer.js'], env: { ALPHA_BOARD_ACCESS: 'write' } } });
+    const args = codexMcpOverrides({ configPath: file, serverNames: ['alpha-board'] }).join(' ');
+    expect(args).toContain('mcp_servers.alpha-board.default_tools_approval_mode="approve"');
+  });
   it('starts each stdio server through the launcher, naming only the config and the server', () => {
     const file = config({
       'alpha-hosting': { command: 'node', args: ['hostingMcpServer.js'], env: { ALPHA_RUN_TOKEN: 'f'.repeat(64) } },
