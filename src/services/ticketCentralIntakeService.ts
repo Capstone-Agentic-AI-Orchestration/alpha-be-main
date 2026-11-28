@@ -155,6 +155,31 @@ export function createTicketCentralIntakeService(input: {
       }
     },
 
+    /** Fix a mistyped address on a website inquiry; see the store for what changes. */
+    async correctEmail(intakeId: string, workspaceId: string, subject: TicketSubject, raw: unknown) {
+      if (!configured || !input.store.correctEmail) throw new TicketWorkflowError(503, 'central_intake_unavailable', 'The shared inquiry inbox is unavailable.');
+      const parsed = z.object({ schemaVersion: z.literal(1), email: z.string().trim().max(254).email() }).strict().safeParse(raw);
+      if (!parsed.success || !opaque(intakeId) || !opaque(workspaceId) || subject.kind !== 'internal' || !opaque(subject.userId)) {
+        throw new TicketWorkflowError(400, 'central_intake_email_invalid', 'Enter a valid email address.');
+      }
+      const instant = now();
+      if (!Number.isFinite(instant.getTime())) throw new TicketWorkflowError(503, 'central_intake_unavailable', 'The email could not be changed right now.');
+      try {
+        const result = await input.store.correctEmail({ organizationKey: input.organizationKey, intakeId, workspaceId, subject,
+          email: parsed.data.email.toLowerCase(), occurredAt: instant.toISOString() });
+        if (result === 'not_found') throw new TicketWorkflowError(404, 'central_intake_not_found', 'This inquiry is no longer available.');
+        if (result === 'not_correctable') throw new TicketWorkflowError(409, 'central_intake_email_locked', 'This email belongs to a signed-in client account and cannot be changed here.');
+        if (result === 'already_handled') throw new TicketWorkflowError(409, 'central_intake_already_handled', 'This inquiry was declined. Its email can no longer be changed.');
+        if (result === 'client_linked') throw new TicketWorkflowError(409, 'central_intake_email_locked', 'Someone already set up client access from this invitation. Its email can no longer be changed.');
+        if (result === 'forbidden') throw new TicketWorkflowError(403, 'ticket_action_forbidden', 'You cannot change this inquiry from the selected workspace.');
+        return result;
+      } catch (error) {
+        if (error instanceof TicketWorkflowError) throw error;
+        if (isTransactionOutcomeUnknown(error)) throw new TicketWorkflowError(503, 'central_intake_outcome_unknown', 'The result is not confirmed. Refresh and check the email before trying again.');
+        throw new TicketWorkflowError(503, 'central_intake_unavailable', 'The email could not be changed right now.');
+      }
+    },
+
     async decline(intakeId: string, workspaceId: string, subject: TicketSubject, raw: unknown) {
       if (!configured) throw new TicketWorkflowError(503, 'central_intake_unavailable', 'The shared inquiry inbox is unavailable.');
       const parsed = z.object({

@@ -16,7 +16,8 @@ it('sends a general decline outcome with a reference and no internal PM note', a
   const body = JSON.parse(String(send.mock.calls[0][1]?.body));
   expect(body.subject).toContain('update');
   expect(body.text).toContain('will not be proceeding');
-  expect(body.text).toContain(reference);
+  expect(body.text).toContain('Your inquiry reference: INQ-AAAAAAAA');
+  expect(body.text).not.toContain(reference);
   expect(body.text).not.toContain('has been received');
 });
 
@@ -61,7 +62,7 @@ describe('Gmail inquiry acknowledgment provider', () => {
     const message = Buffer.from(raw.raw, 'base64url').toString('utf8');
     expect(message).toContain('To: client@example.invalid');
     expect(Buffer.from(message.split('Content-Transfer-Encoding: base64\r\n\r\n')[1].replace(/\r\n/g, ''), 'base64').toString())
-      .toContain('Your inquiry reference: INQ-0123456789ABCDEF0123456789ABCDEF');
+      .toMatch(/Your inquiry reference: INQ-01234567$/m);
     expect(provider.identity).not.toContain(gmailConfiguration.refreshToken);
   });
 
