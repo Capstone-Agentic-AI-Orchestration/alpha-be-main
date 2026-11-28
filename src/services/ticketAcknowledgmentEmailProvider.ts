@@ -57,7 +57,9 @@ function acknowledgmentText(publicReference?: string, outcome?: 'declined'): str
   if (outcome !== undefined && outcome !== 'declined') throw new TicketAcknowledgmentEmailError(false);
   if (publicReference === undefined) return text;
   if (!inquiryReference.safeParse(publicReference).success) throw new TicketAcknowledgmentEmailError(false);
-  return `${text}\n\nYour inquiry reference: ${publicReference}`;
+  // The short form the client's success screen and the PM's inbox show; the
+  // PM inbox search matches it because it is a prefix of the stored reference.
+  return `${text}\n\nYour inquiry reference: ${publicReference.slice(0, 'INQ-'.length + 8)}`;
 }
 
 /** Gmail OAuth sender for inquiry receipts. Requires only the gmail.send scope. */
