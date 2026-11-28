@@ -176,6 +176,22 @@ describe('delivery authority and lifecycle', () => {
     f.snapshot.attempts[0].completedAt = '2026-10-30T00:00:00Z';
     expect((await f.refresh()).stage).toBe('blocked');
   });
+  it("accepts Alpha's passing final checks on the delivered commit as validation, but still requires the review", async () => {
+    const f = fixture();
+    f.snapshot.tasks.splice(2, 1);
+    f.snapshot.attempts.splice(2, 1);
+    expect((await f.refresh()).stage).toBe('blocked');
+    const passed = { status: 'passed', missingScripts: [], observed: [{ script: 'test', exitCode: 0, signal: null }] };
+    let commit = sha('c');
+    (f.store as unknown as Record<string, unknown>).listOrchestrationEvents = () => [{ type: 'run_awaiting_approval',
+      payload: { evidence: { validationVersion: 1, repositories: [{ repository: 'acme/shop', resultCommit: commit, checks: passed }] } } }];
+    // Checks on another commit are not evidence for this pull request.
+    expect((await f.refresh()).stage).toBe('blocked');
+    commit = sha('a');
+    expect((await f.refresh()).stage).toBe('dev_approval');
+    f.snapshot.tasks.splice(1, 1);
+    expect((await f.refresh()).stage).toBe('blocked');
+  });
   it('blocks changed heads and workflow edits', async () => {
     const f = fixture(); f.pulls.get('acme/shop:1')!.head.sha = sha('b');
     expect((await f.refresh()).reason).toMatch(/commit changed/);

@@ -209,17 +209,16 @@ describe('read-only orchestration planner', () => {
       expect(result.plan.tasks.find(task => task.id === 'create-task-ui')?.dependsOn).toEqual(['brief']);
     });
 
-    it('still refuses code with no independent review, and keeps both refused plans', async () => {
+    it('adds the independent review a plan forgot instead of refusing it', async () => {
       const unreviewed = { schemaVersion: 1, goal: 'Implement task creation.', requirements, tasks: [brief, code] };
       const turn = vi.fn(async (_options: CliTurnOptions) => response(plannedJson(unreviewed)));
-      const refusal = await new OrchestrationPlanner(turn).createPlan(correctionInput([
+      const result = await new OrchestrationPlanner(turn).createPlan(correctionInput([
         { id: 'manager-agent', role: 'Manager Agent' }, { id: 'frontend-agent', role: 'Frontend Agent' },
         { id: 'reviewer-agent', role: 'Security / Code Quality Agent' }
-      ])).catch(error => error);
-      expect(refusal.message).toMatch(/independent review/);
-      expect(turn).toHaveBeenCalledTimes(2);
-      expect(refusal.rejectedPlans.proposed.tasks.map((task: { id: string }) => task.id)).toEqual(['brief', 'create-task-ui']);
-      expect(refusal.rejectedPlans.corrected).toBeDefined();
+      ]));
+      expect(turn).toHaveBeenCalledTimes(1);
+      const review = result.plan.tasks.find(task => task.kind === 'review')!;
+      expect(review).toMatchObject({ ownerAgentId: 'reviewer-agent', dependsOn: ['create-task-ui'], required: true });
     });
   });
 

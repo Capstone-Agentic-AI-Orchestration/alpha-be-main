@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { OrchestrationPlan } from './orchestrationContract.js';
+import { validateOrchestrationPlan, type OrchestrationPlan } from './orchestrationContract.js';
 import { correctPlanSafely } from './orchestrationPlanCorrections.js';
 
 const agents = [
@@ -66,10 +66,14 @@ describe('safe plan corrections', () => {
     expect(correctPlanSafely(cyclic, agents).plan.tasks.find(item => item.id === 't1-storage')!.dependsOn).toEqual([]);
   });
 
-  it('adds no review: missing work stays for the planner and the check', () => {
+  it('adds the review a repository with code is missing, owned by an independent reviewer', () => {
     const original = phasedPlan();
     const unreviewed = { ...original, tasks: original.tasks.filter(item => item.id !== 't1-review') } as OrchestrationPlan;
-    expect(correctPlanSafely(unreviewed, agents).plan.tasks.map(item => item.id)).toEqual(['t1-board-brief', 't1-storage']);
+    const corrected = correctPlanSafely(unreviewed, agents).plan;
+    expect(corrected.tasks.map(item => item.id)).toEqual(['t1-board-brief', 't1-storage', 'review-web']);
+    expect(corrected.tasks.at(-1)).toMatchObject({ kind: 'review', ownerAgentId: 'reviewer', milestoneId: 'M1', repository: 'acme/web', dependsOn: ['t1-storage'] });
+    // Without an independent reviewer the plan is left to the planner and the check.
+    expect(correctPlanSafely(unreviewed, agents.filter(agent => agent.id !== 'reviewer')).plan.tasks).toHaveLength(2);
   });
 
   /** The refused Project A plan: milestone 2's frontend tasks were detailed in the first plan. */
@@ -115,7 +119,10 @@ describe('safe plan corrections', () => {
     expect(checks('auth')).toEqual(['test', 'typecheck', 'lint']);
     expect(checks('pages')).toEqual(['test']);
     expect(checks('review')).toEqual([]);
-    expect(corrections).toEqual(['Gave data every check its repository runs: test, typecheck, lint.']);
+    expect(corrections).toEqual([
+      'Added independent review review-web for pages.',
+      'Gave data every check its repository runs: test, typecheck, lint.'
+    ]);
     expect(correctPlanSafely(corrected, agents).corrections).toEqual([]);
 
     // With the repositories' scripts known, each code task also gets the CI checks its repository defines.
@@ -124,5 +131,31 @@ describe('safe plan corrections', () => {
     expect(withCi.tasks.find(item => item.id === 'pages')!.requiredChecks).toEqual(['test', 'lint', 'build']);
     expect(withCi.tasks.find(item => item.id === 'data')!.requiredChecks).toEqual(['test', 'typecheck', 'lint']);
     expect(withCi.tasks.find(item => item.id === 'review')!.requiredChecks).toEqual([]);
+  });
+
+  it('adds the review a repository with code is missing, and links a review that skips a code task', () => {
+    // The refused FreshPress plan: backend code in -be, but the only review was in -fe.
+    const team = [...agents, { id: 'backend', role: 'Backend Agent' }, { id: 'tester', role: 'Validation / Checking Agent' }] as unknown as Parameters<typeof validateOrchestrationPlan>[1];
+    const plan = {
+      schemaVersion: 1, roleContractVersion: 2, goal: 'Build the FreshPress website.', exclusions: [],
+      requirements: [{ id: 'R1', description: 'An informational website.' }, { id: 'R2', description: 'Business details.' }],
+      tasks: [
+        task({ id: 'site', kind: 'frontend', ownerAgentId: 'frontend', repository: 'acme/fe', requirementIds: ['R1'] }),
+        task({ id: 'site-2', kind: 'frontend', ownerAgentId: 'frontend', repository: 'acme/fe', requirementIds: ['R1'], dependsOn: ['site'] }),
+        task({ id: 'details', kind: 'backend', ownerAgentId: 'backend', repository: 'acme/be', requirementIds: ['R2'] }),
+        task({ id: 'review-site', kind: 'review', ownerAgentId: 'reviewer', repository: 'acme/fe', requirementIds: ['R1'], dependsOn: ['site'] }),
+        task({ id: 'validate', kind: 'validation', ownerAgentId: 'tester', repository: 'acme/fe', requirementIds: ['R1'], dependsOn: ['review-site'] })
+      ]
+    } as unknown as OrchestrationPlan;
+    const before = validateOrchestrationPlan(plan, team, { initialPlan: true, repositories: ['acme/fe', 'acme/be'] });
+    expect(before.map(issue => issue.code)).toContain('review_dependency_missing');
+
+    const { plan: corrected, corrections } = correctPlanSafely(plan, team);
+    const added = corrected.tasks.find(item => item.kind === 'review' && item.repository === 'acme/be')!;
+    expect(added).toMatchObject({ ownerAgentId: 'reviewer', dependsOn: ['details'], requirementIds: ['R2'], required: true });
+    expect(corrected.tasks.find(item => item.id === 'review-site')!.dependsOn).toEqual(['site', 'site-2']);
+    expect(corrections.join(' ')).toContain('Added independent review');
+    const after = validateOrchestrationPlan(corrected, team, { initialPlan: true, repositories: ['acme/fe', 'acme/be'] });
+    expect(after.filter(issue => /review/.test(issue.code))).toEqual([]);
   });
 });
