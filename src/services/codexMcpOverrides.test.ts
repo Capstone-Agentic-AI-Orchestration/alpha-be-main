@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { codexMcpOverrides } from './mcpConfigService.js';
+import { antigravityTrustsServer, codexMcpOverrides } from './mcpConfigService.js';
 
 /**
  * How a Codex turn gets the run's MCP servers: `-c` overrides that start each
@@ -36,6 +36,9 @@ describe('MCP servers for a Codex turn', () => {
     const file = config({ 'alpha-board': { command: 'node', args: ['boardMcpServer.js'], env: { ALPHA_BOARD_ACCESS: 'write' } } });
     const args = codexMcpOverrides({ configPath: file, serverNames: ['alpha-board'] }).join(' ');
     expect(args).toContain('mcp_servers.alpha-board.default_tools_approval_mode="approve"');
+    // Antigravity, too, can call it headless; a third-party server still cannot.
+    expect(antigravityTrustsServer('alpha-board')).toBe(true);
+    expect(antigravityTrustsServer('other')).toBe(false);
   });
   it('starts each stdio server through the launcher, naming only the config and the server', () => {
     const file = config({

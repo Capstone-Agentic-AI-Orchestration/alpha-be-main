@@ -180,6 +180,14 @@ function toml(value: string | string[] | Record<string, string>): string {
  */
 const PREAPPROVED_SERVERS = new Set(['alpha-task-files', 'alpha-board']);
 
+/**
+ * Alpha's own servers that Antigravity may call without a prompt, which headless agy cannot show.
+ * Each enforces its own read/write boundary (alpha-board through the daemon's per-turn grant), so
+ * trusting them grants no more than Alpha already allows; third-party servers stay untrusted.
+ */
+const ANTIGRAVITY_TRUSTED_SERVERS = new Set(['alpha-github', 'alpha-project-files', 'alpha-task-files', 'alpha-board']);
+export const antigravityTrustsServer = (name: string): boolean => ANTIGRAVITY_TRUSTED_SERVERS.has(name);
+
 export function codexMcpOverrides(mcp: RunMcpConfig): string[] {
   if (!mcp.configPath) return [];
   let servers: Record<string, McpServerSpec>;
@@ -495,10 +503,8 @@ export function writeRunMcpConfig(
     if (configPath) fs.writeFileSync(configPath, JSON.stringify({ mcpServers }, null, 2), 'utf8');
     const agyServers = Object.fromEntries(Object.entries(mcpServers).map(([name, spec]) => [
       name,
-      // These Alpha servers enforce their own read/write boundary. Trusting
-      // only them lets headless agy use the same safe reads without granting
-      // blanket approval to arbitrary third-party MCP servers.
-      { ...spec, ...(name === 'alpha-github' || name === 'alpha-project-files' || name === 'alpha-task-files' ? { trust: true } : {}) }
+      // See ANTIGRAVITY_TRUSTED_SERVERS.
+      { ...spec, ...(antigravityTrustsServer(name) ? { trust: true } : {}) }
     ]));
     fs.writeFileSync(antigravitySettingsPath, JSON.stringify({ mcp: { allowed: Object.keys(mcpServers) }, mcpServers: agyServers }, null, 2), 'utf8');
   } catch (err: any) {
