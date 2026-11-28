@@ -1,5 +1,6 @@
-import { MAX_TASK_DEPENDENCIES, type OrchestrationPlan } from './orchestrationContract.js';
+import { MAX_INITIAL_PLAN_TASKS, MAX_TASK_DEPENDENCIES, MAX_TASK_REQUIREMENTS, roleCanOwnOrchestrationTask, type OrchestrationPlan } from './orchestrationContract.js';
 import { isImplementationTask } from './agentRoleContracts.js';
+import { canonicalRepository } from '../utils/repositoryName.js';
 import { taskRequiredChecks } from './repositoryChecks.js';
 
 /** Tasks that only write a report: changing their bounds never widens what code can change. */
@@ -51,8 +52,15 @@ export function correctPlanSafely<P extends OrchestrationPlan>(
   tasks = firstMilestoneTasksOnly(tasks, plan.milestones ?? [], corrections);
   narrowAnalysisTasks(tasks, plan.milestones ?? [], corrections);
   waitForManagerBriefs(tasks, agents, corrections);
+  const added = reviewEveryCodeTask(tasks, agents, corrections);
   sameChecksPerRepository(tasks, scriptsFor, corrections);
-  return corrections.length ? { plan: { ...plan, tasks }, corrections } : { plan, corrections };
+  if (!corrections.length) return { plan, corrections };
+  // A plan's fit check names every task; an added review only checks code the plan already holds.
+  const fitCheck = plan.fitCheck && added.length
+    ? [...plan.fitCheck, ...added.map(review => ({ subject: review.id, subjectType: 'task' as const, verdict: 'fits' as const,
+      reason: `Alpha added this independent review of ${review.dependsOn.join(', ')}; it reviews work the plan already contains and adds none.` }))]
+    : plan.fitCheck;
+  return { plan: { ...plan, tasks, ...(fitCheck ? { fitCheck } : {}) }, corrections };
 }
 
 /**
@@ -101,6 +109,77 @@ function waitForManagerBriefs(tasks: PlanTask[], agents: readonly { id: string; 
       corrections.push(`Made ${task.id} wait for the Manager brief ${brief.id}.`);
     }
   }
+}
+
+/**
+ * Every code task must be followed by an independent review in its repository (one review per
+ * repository and milestone). Planners kept forgetting one: a FreshPress plan added a backend task
+ * and reviewed only the frontend, and the build stopped before anyone started. Both fixes here
+ * only add checking, never code work or scope:
+ * - a review already planned for that repository is made to wait for the code task it misses;
+ * - a repository with code and no review gets one, owned by an eligible reviewer who wrote none
+ *   of the code, covering those code tasks' requirements and paths, read only like every review.
+ * Without an eligible reviewer, a free task slot or room for the dependency, the plan is left to
+ * the planner and the check.
+ */
+function reviewEveryCodeTask(tasks: PlanTask[], agents: readonly { id: string; role: string }[], corrections: string[]): PlanTask[] {
+  const added: PlanTask[] = [];
+  const code = tasks.filter(task => task.required && isImplementationTask(task.kind));
+  if (!code.length) return added;
+  const codeOwners = new Set(code.map(task => task.ownerAgentId));
+  const reviewers = agents.filter(agent => roleCanOwnOrchestrationTask('review', agent.role) && !codeOwners.has(agent.id));
+  const byId = new Map(tasks.map(task => [task.id, task]));
+  // A review belongs to the repository whose code it reads, in every plan version.
+  const group = (task: PlanTask) => JSON.stringify([task.repository ? canonicalRepository(task.repository) : '', task.milestoneId ?? '']);
+  for (const task of code) {
+    const reviews = tasks.filter(review => review.required && review.kind === 'review' && group(review) === group(task));
+    if (reviews.some(review => waitsFor(review.id, task.id, byId))) continue;
+    const linkable = reviews.find(review => review.ownerAgentId !== task.ownerAgentId && canWaitFor(review, task, byId));
+    if (linkable) {
+      linkable.dependsOn.push(task.id);
+      corrections.push(`Made review ${linkable.id} wait for ${task.id}.`);
+      continue;
+    }
+    // The smallest task limit any plan check applies, so an added review never makes a plan too big.
+    if (reviews.length || tasks.length >= MAX_INITIAL_PLAN_TASKS) continue;
+    const planned = tasks.find(other => other.kind === 'review' && reviewers.some(agent => agent.id === other.ownerAgentId));
+    const owner = planned?.ownerAgentId ?? reviewers[0]?.id;
+    if (!owner) continue;
+    const review = reviewTaskFor(code.filter(other => group(other) === group(task)).slice(0, MAX_TASK_DEPENDENCIES), owner, byId);
+    tasks.push(review);
+    added.push(review);
+    byId.set(review.id, review);
+    corrections.push(`Added independent review ${review.id} for ${review.dependsOn.join(', ')}.`);
+  }
+  return added;
+}
+
+/** A read-only review of these code tasks, all in one repository and milestone, with a fresh id. */
+function reviewTaskFor(reviewed: PlanTask[], owner: string, byId: ReadonlyMap<string, PlanTask>): PlanTask {
+  const first = reviewed[0];
+  const name = first.repository?.split('/').pop() || 'code';
+  let id = `review-${name}`.replace(/[^a-zA-Z0-9._:-]/g, '-').slice(0, 70);
+  while (byId.has(id)) id = `${id}-x`;
+  const unique = (values: string[], max: number) => [...new Set(values)].slice(0, max);
+  return {
+    id,
+    ...(first.milestoneId ? { milestoneId: first.milestoneId } : {}),
+    title: `Independent review of ${name} changes`.slice(0, 240),
+    description: `Review the changes from ${reviewed.map(item => item.id).join(', ')} in ${first.repository ?? 'this repository'} for correctness, security and code quality. Name each finding's file, evidence and fix.`,
+    kind: 'review',
+    ...(first.repository ? { repository: first.repository } : {}),
+    ownerAgentId: owner,
+    assignmentReason: 'Alpha added the independent review this repository\'s code needs; the reviewer wrote none of it.',
+    dependsOn: reviewed.map(item => item.id),
+    requirementIds: unique(reviewed.flatMap(item => item.requirementIds), MAX_TASK_REQUIREMENTS),
+    acceptanceCriteria: ['Every file these tasks changed is reviewed, and each finding names its file, evidence and a concrete fix.'],
+    requiredChecks: [],
+    scope: {
+      includePaths: unique(reviewed.flatMap(item => item.scope.includePaths), 60),
+      excludePaths: unique(reviewed.flatMap(item => item.scope.excludePaths), 60)
+    },
+    required: true
+  };
 }
 
 /**

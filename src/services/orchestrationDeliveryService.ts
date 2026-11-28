@@ -7,7 +7,14 @@ import { DeliveryGithub, type DeliveryPull } from './orchestrationDeliveryGithub
 import { verifyDeliveryDeployment } from './orchestrationDeliveryHosting.js';
 import { DeliveryError, deliveryPrNumber, type DeliveryRecord, type DeliveryAction, type DeliveryRepository } from './orchestrationDelivery.js';
 
-type Store = Pick<SQLiteService, 'getOrchestrationSnapshot' | 'getOrchestrationDelivery' | 'saveOrchestrationDelivery' | 'listAllOrchestrationDeliveries' | 'hasOrchestrationDeliveryAction'>;
+type Store = Pick<SQLiteService, 'getOrchestrationSnapshot' | 'getOrchestrationDelivery' | 'saveOrchestrationDelivery' | 'listAllOrchestrationDeliveries' | 'hasOrchestrationDeliveryAction'>
+  & Partial<Pick<SQLiteService, 'listOrchestrationEvents'>>;
+
+type PassedChecks = { status?: unknown; missingScripts?: unknown; observed?: unknown };
+const checksPassed = (checks: PassedChecks | undefined): boolean => Boolean(checks && checks.status === 'passed' &&
+  Array.isArray(checks.missingScripts) && checks.missingScripts.length === 0 && Array.isArray(checks.observed) && checks.observed.length > 0 &&
+  checks.observed.every(command => command && typeof command === 'object' &&
+    (command as Record<string, unknown>).exitCode === 0 && (command as Record<string, unknown>).signal === null));
 export type RepairPlanner = (record: DeliveryRecord, snapshot: OrchestrationSnapshot, context: WorkspaceContext) => Promise<string>;
 const deliveryLocks = new WeakMap<object, Map<string, Promise<unknown>>>();
 
@@ -78,10 +85,28 @@ export class OrchestrationDeliveryService {
       // validation after every accepted implementation checkpoint as well.
       const latestCode = Math.max(0, ...snapshot.attempts.filter(attempt => tasks.some(task => task.id === attempt.taskId && owners.has(task.ownerAgentId)) && attempt.status === 'accepted').map(attempt => Date.parse(attempt.completedAt ?? attempt.createdAt)));
       const fresh = (taskIds: string[]) => snapshot.attempts.some(attempt => taskIds.includes(attempt.taskId) && attempt.status === 'accepted' && Date.parse(attempt.completedAt ?? attempt.createdAt) >= latestCode);
-      if (!reviews.length || !validation.length || !fresh(reviews.map(task => task.id)) || !fresh(validation.map(task => task.id))) {
+      // Validation is a Validation agent's accepted task, or Alpha's own final checks passing on the
+      // exact commit in this pull request. Plans may leave validation to Alpha, so requiring the task
+      // here stopped builds whose every check had passed. The independent review stays required.
+      const validated = (validation.length && fresh(validation.map(task => task.id))) || this.finalChecksPassed(snapshot, repo.repository, repo.head);
+      if (!reviews.length || !fresh(reviews.map(task => task.id)) || !validated) {
         throw new DeliveryError(`${repo.repository}: accepted independent Security review and Validation evidence are required after the implementation.`);
       }
     }
+  }
+  /** Whether Alpha's final checks passed for this repository at exactly this commit. */
+  private finalChecksPassed(snapshot: OrchestrationSnapshot, repository: string, head: string | undefined): boolean {
+    if (!head || !this.store.listOrchestrationEvents) return false;
+    const events = runWithWorkspace(snapshot.run.workspaceId, () => this.store.listOrchestrationEvents!(snapshot.run.id, 0, 500));
+    const latest = [...events].reverse().find(event => event.type === 'run_awaiting_approval' &&
+      (event.payload.evidence as Record<string, unknown> | undefined)?.validationVersion === 1);
+    const evidence = latest?.payload.evidence as Record<string, unknown> | undefined;
+    if (!evidence) return false;
+    const entries = Array.isArray(evidence.repositories)
+      ? evidence.repositories as Array<Record<string, unknown>>
+      : [{ repository: snapshot.run.repository, resultCommit: evidence.resultCommit, checks: evidence.checks }];
+    return entries.some(entry => typeof entry.repository === 'string' && sameRepository(entry.repository, repository) &&
+      entry.resultCommit === head && checksPassed(entry.checks as PassedChecks | undefined));
   }
   private assertPull(target: DeliveryRepository, pull: DeliveryPull, uat: boolean) {
     if (pull.head.repo.full_name.toLowerCase() !== target.repository.toLowerCase() || pull.base.repo.full_name.toLowerCase() !== target.repository.toLowerCase() ||
