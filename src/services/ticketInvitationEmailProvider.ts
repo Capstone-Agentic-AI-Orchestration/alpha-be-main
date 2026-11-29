@@ -28,8 +28,11 @@ export interface TicketInvitationEmailProvider {
 
 /** Provider interface used by PM invitations, client activation, and password recovery. */
 export interface TicketInvitationContentEmailProvider extends TicketInvitationEmailProvider {
-  /** Dynamic, server-authored email; never accepts browser HTML. */
-  sendContent(recipient: string, subject: string, text: string, idempotencyKey: string): Promise<void>;
+  /**
+   * Dynamic, server-authored email; never accepts browser HTML. `html` is the branded
+   * version from clientEmailLayout; senders that cannot send HTML deliver `text` alone.
+   */
+  sendContent(recipient: string, subject: string, text: string, idempotencyKey: string, html?: string): Promise<void>;
 }
 
 /** Legacy Gmail OAuth sender; the production client-access composition uses Resend. */
@@ -90,12 +93,13 @@ export function createTicketInvitationEmailProvider(config: {
     return email.safeParse(normalized).success && (!restrictedRecipient || normalized === restrictedRecipient);
   };
 
-  const sendContent = async (recipient: string, subject: string, text: string, idempotencyKey: string): Promise<void> => {
+  const sendContent = async (recipient: string, subject: string, text: string, idempotencyKey: string, html?: string): Promise<void> => {
       const normalizedRecipient = recipient.trim().toLowerCase();
       if (!canSendTo(normalizedRecipient) || idempotencyKey.length < 1 || idempotencyKey.length > 256
         || /[\r\n]/.test(idempotencyKey)
         || typeof subject !== 'string' || !subject.trim() || subject.length > 200 || /[\r\n]/.test(subject)
-        || typeof text !== 'string' || !text.trim() || text.length > 12_000) {
+        || typeof text !== 'string' || !text.trim() || text.length > 12_000
+        || (html !== undefined && (typeof html !== 'string' || !html.trim() || html.length > 100_000))) {
         throw new TicketInvitationEmailError(false);
       }
       try {
@@ -104,7 +108,7 @@ export function createTicketInvitationEmailProvider(config: {
           headers: { accept: 'application/json', 'content-type': 'application/json',
             Authorization: `Bearer ${config.apiKey}`, 'Idempotency-Key': idempotencyKey },
           body: JSON.stringify({ from, to: [normalizedRecipient],
-            subject, text }),
+            subject, text, ...(html === undefined ? {} : { html }) }),
         });
         if (response.ok) {
           const body: unknown = await response.json();

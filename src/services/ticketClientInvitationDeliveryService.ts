@@ -5,6 +5,7 @@ import type { TicketClientEmailLinkSecretProtector } from '../ticketing/clientEm
 import type { TicketClientIdentityProvider } from './ticketClientIdentityProvider.js';
 import type { TicketInvitationContentEmailProvider } from './ticketInvitationEmailProvider.js';
 import { TicketInvitationEmailError } from './ticketInvitationEmailProvider.js';
+import { renderClientEmail } from './clientEmailLayout.js';
 import type { ClientInvitationFailureCode, TicketClientInvitationClaim,
   TicketClientInvitationDeliveryStore } from '../store/ticketClientInvitationDeliveryStore.js';
 
@@ -158,17 +159,27 @@ export function createTicketClientInvitationDeliveryService(
       try { providerTokenHash = providerLinkProtector.unprotect(providerEnvelope, context(claim)); }
       catch { return fail(claim, claimedAt, 'secret_unavailable'); }
       const activationLink = link(origin, invitationToken, providerTokenHash, providerType);
-      const body = [
-        'Your inquiry has been reviewed by Alpha’s project manager.',
-        'Use this secure, one-time link to verify your email and activate access to the ticket for this inquiry:',
-        activationLink,
-        `This invitation is valid until ${invitationExpiryText(claim.invitation.expiresAt)}. If it has expired, ask your project manager to send you a new one.`,
-        'Your account will not provide access to Alpha’s desktop app, other client tickets, projects, or internal developer work.',
-        'If you were not expecting this invitation, you can ignore this email.',
-      ].join('\n\n');
+      const expiry = invitationExpiryText(claim.invitation.expiresAt);
+      const message = renderClientEmail({
+        preheader: 'Your inquiry was reviewed. Verify your email to open its ticket.',
+        eyebrow: 'Client access',
+        heading: 'Activate your client access',
+        blocks: [
+          { kind: 'paragraph', text: 'Your inquiry has been reviewed by Alpha’s project manager.' },
+          { kind: 'button', label: 'Verify email and activate', url: activationLink,
+            lead: 'Use this secure, one-time link to verify your email and activate access to the ticket for this inquiry:' },
+          { kind: 'facts', rows: [{ label: 'Link valid until', value: expiry }],
+            text: `This invitation is valid until ${expiry}.` },
+        ],
+        notes: [
+          'If the link has expired, ask your project manager to send you a new one.',
+          'Your account will not provide access to Alpha’s desktop app, other client tickets, projects, or internal developer work.',
+          'If you were not expecting this invitation, you can ignore this email.',
+        ],
+      }, origin);
       try {
-        await emailProvider.sendContent(recipient, 'Activate your Alpha client access', body,
-          `ticket-client-activation:${claim.invitation.workspaceId}:${claim.invitation.id}`);
+        await emailProvider.sendContent(recipient, 'Activate your Alpha client access', message.text,
+          `ticket-client-activation:${claim.invitation.workspaceId}:${claim.invitation.id}`, message.html);
       } catch (error) {
         if (error instanceof TicketInvitationEmailError && !error.retryable) {
           const dead = await store.deadLetter(claim, claimedAt, 'provider_failure');

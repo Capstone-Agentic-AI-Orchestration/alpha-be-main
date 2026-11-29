@@ -77,6 +77,7 @@ describe('Client ticket update email notifications', () => {
       'A new message is waiting in your Alpha client portal',
       expect.stringContaining('Sign in to Alpha and open My Tickets'),
       'alpha-ticket-communication-notification-event-1',
+      expect.stringContaining('<html'),
     );
     const emailBody = sendContent.mock.calls[0][2];
     expect(emailBody).toContain('https://tickets.example.test/#/client');

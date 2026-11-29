@@ -1,4 +1,5 @@
 import { createHmac, randomBytes, randomInt } from 'node:crypto';
+import { renderClientEmail } from './clientEmailLayout.js';
 
 /**
  * Confirming a website inquiry's email with a 6-digit code before the PM sees it.
@@ -23,7 +24,7 @@ export const INQUIRY_CODE_POLICY = {
 export interface InquiryCodeMailer {
   /** False when the sender is restricted to a test address; such inquiries skip the code. Missing means any address. */
   canSendTo?(recipient: string): boolean;
-  sendContent(recipient: string, subject: string, text: string, idempotencyKey: string): Promise<void>;
+  sendContent(recipient: string, subject: string, text: string, idempotencyKey: string, html?: string): Promise<void>;
 }
 
 export function newInquiryCode(): string {
@@ -47,18 +48,29 @@ function shortReference(publicReference: string): string {
   return publicReference.slice(0, 'INQ-'.length + 8);
 }
 
-export function inquiryCodeEmail(input: { code: string; publicReference: string; confirmUrl: string | null }) {
+export function inquiryCodeEmail(input: {
+  code: string; publicReference: string; confirmUrl: string | null; webOrigin?: string | null;
+}) {
   const minutes = INQUIRY_CODE_POLICY.codeTtlMs / 60_000;
+  const reference = shortReference(input.publicReference);
   return {
     subject: `Your Alphaexplora inquiry code: ${input.code}`,
-    text: [
-      `Your confirmation code is ${input.code}`,
-      '',
-      `Enter it on the inquiry page to send your inquiry (${shortReference(input.publicReference)}) to the project manager. The code works for ${minutes} minutes.`,
-      ...(input.confirmUrl ? ['', `Or confirm with this link: ${input.confirmUrl}`] : []),
-      '',
-      'If you did not send an inquiry, ignore this email. Nothing reaches the project manager until the code is entered.',
-    ].join('\n'),
+    ...renderClientEmail({
+      preheader: `Enter ${input.code} to send your inquiry to the project manager.`,
+      eyebrow: 'Inquiry confirmation',
+      heading: 'Confirm your inquiry',
+      blocks: [
+        { kind: 'paragraph', text: 'Enter this code on the inquiry page to send your inquiry to the project manager.' },
+        { kind: 'code', label: 'Your confirmation code', value: input.code,
+          text: `Your confirmation code is ${input.code}` },
+        { kind: 'facts', rows: [{ label: 'Inquiry', value: reference }, { label: 'Code works for', value: `${minutes} minutes` }],
+          text: `Enter it on the inquiry page to send your inquiry (${reference}) to the project manager. The code works for ${minutes} minutes.` },
+        ...(input.confirmUrl
+          ? [{ kind: 'button' as const, lead: 'Prefer one click? Confirm with this link:', label: 'Confirm my inquiry', url: input.confirmUrl }]
+          : []),
+      ],
+      notes: ['If you did not send an inquiry, ignore this email. Nothing reaches the project manager until the code is entered.'],
+    }, input.webOrigin),
   };
 }
 

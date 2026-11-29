@@ -184,7 +184,7 @@ describe('client password account workflow on PostgreSQL', () => {
     expect(await app.recover({ email: 'unknown@example.test' })).toEqual({ accepted: true });
     expect(sendContent).not.toHaveBeenCalled();
     expect(await app.recover({ email })).toEqual({ accepted: true });
-    expect(sendContent).toHaveBeenCalledWith(email, 'Set your Alpha client password', expect.stringContaining('providerTokenType=recovery'), expect.any(String));
+    expect(sendContent).toHaveBeenCalledWith(email, 'Set your Alpha client password', expect.stringContaining('providerTokenType=recovery'), expect.any(String), expect.stringContaining('<html'));
     const recovery = await app.begin({ providerTokenHash: 'recovery-proof-with-sufficient-length', providerTokenType: 'recovery' });
     expect(recovery.action).toBe('reset_password');
     const renewed = await app.finish(recovery.token, recovery.csrf, { password: 'replacement-password-123' });
@@ -238,7 +238,7 @@ describe('client password account workflow on PostgreSQL', () => {
       .activate({ invitationToken: link.invitationToken, providerCredential: credential });
     await app.recover({ email });
     expect(sendContent).toHaveBeenCalledWith(email, 'Set your Alpha client password',
-      expect.stringContaining('providerTokenType=recovery'), expect.any(String));
+      expect.stringContaining('providerTokenType=recovery'), expect.any(String), expect.stringContaining('<html'));
     const setup = await app.begin({ providerTokenHash: 'legacy-recovery-proof-long-enough', providerTokenType: 'recovery' });
     expect(setup.action).toBe('reset_password');
     await app.finish(setup.token, setup.csrf, { password: initialPassword });
