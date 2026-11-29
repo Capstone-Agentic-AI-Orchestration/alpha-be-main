@@ -1278,7 +1278,7 @@ dataRouter.post('/issues', route(async (req: Request, res: Response) => {
   if (!requireProjectWorkspace(req, res, body.projectId)) return;
   const workspaceId = req.workspace!.workspaceId;
   try {
-    const rest = await prepareCardCreate(workspaceId, body);
+    const rest = await prepareCardCreate(workspaceId, body, { login: req.workspace!.userId, role: req.workspace!.role });
     const identity = await currentIdentity();
     const { saved, syncWarning } = await createCard(workspaceId, rest, identity.login);
     // 201 with a warning rather than an error: the issue exists locally and
@@ -1300,7 +1300,7 @@ dataRouter.put('/issues/:id', route(async (req: Request, res: Response) => {
   const nextProjectId = typeof body.projectId === 'string' ? body.projectId : before.projectId;
   if (nextProjectId !== before.projectId && !requireProjectWorkspace(req, res, nextProjectId)) return;
   try {
-    const updates = await prepareCardUpdate(workspaceId, before, body);
+    const updates = await prepareCardUpdate(workspaceId, before, body, { login: req.workspace!.userId, role: req.workspace!.role });
     const { saved, syncWarning } = await saveCardUpdate(workspaceId, before, updates);
     /*
      * A failed push is reported, never swallowed. The local write already

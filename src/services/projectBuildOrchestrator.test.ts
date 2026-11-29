@@ -264,6 +264,15 @@ describe('project builds triggered from chat', () => {
     expect(plan.tasks.every((task: any) => task.scope.includePaths.join() === 'src/cart/**' && task.scope.excludePaths.includes('.github/workflows/**'))).toBe(true);
     expect(startSquadRun).not.toHaveBeenCalled();
   });
+  it('files the task a chat build creates under the person who started it', async () => {
+    const service = await load();
+    await service.startProjectBuild({
+      context: { workspaceId: 'workspace-1', userId: 'user-1', role: 'pm' } as any,
+      projectId: project.id, threadId: 'assign-thread', messageId: crypto.randomUUID(),
+      content: '/build Add a history panel', requestedRepository: selectedRepo
+    });
+    expect(createdIssue).toHaveBeenCalledWith('workspace-1', expect.objectContaining({ createdBy: 'user-1', assignedHuman: 'user-1' }));
+  });
   it('rejects a repair source that changed before planning', async () => {
     const service = await load();
     const result = await service.startProjectBuild({
@@ -506,7 +515,7 @@ describe('project builds triggered from chat', () => {
 
   it('builds an existing board issue instead of creating a second one', async () => {
     const service = await load();
-    issueRows.push({ id: 'issue-7', identifier: 'CALC-7', projectId: project.id, title: 'Keyboard input', status: 'todo', labels: [] });
+    issueRows.push({ id: 'issue-7', identifier: 'CALC-7', projectId: project.id, title: 'Keyboard input', status: 'todo', labels: [], assignedHuman: 'USER-1' });
     const result = await service.startProjectBuildBatch({
       context: { workspaceId: 'workspace-1', userId: 'user-1', role: 'pm' } as any,
       projectId: project.id,
@@ -546,7 +555,7 @@ describe('project builds triggered from chat', () => {
       const service = await load();
       const { manualChecklistRequirements } = await import('./issueChecklist.js');
       const subtasks = [{ id: 'pm-1', title: 'Typing 7 shows 7.', completed: false }, { id: 'pm-2', title: 'Copy reviewed.', completed: true }];
-      issueRows.push({ id: 'manual', identifier: 'CALC-8', projectId: project.id, title: 'Keyboard input', description: '', status: 'todo', labels: [], subtasks });
+      issueRows.push({ id: 'manual', identifier: 'CALC-8', projectId: project.id, title: 'Keyboard input', description: '', status: 'todo', labels: [], subtasks, assignedHuman: 'user-1' });
       await service.startProjectBuildBatch(request('manual'));
       expect(plannerCreatePlan).toHaveBeenCalledWith(expect.objectContaining({
         approvedSpec: expect.objectContaining({ requirements: manualChecklistRequirements(subtasks), exclusions: [] })
@@ -555,7 +564,7 @@ describe('project builds triggered from chat', () => {
 
     it('refuses an oversized checklist before reserving a workspace instead of dropping items', async () => {
       const service = await load();
-      issueRows.push({ id: 'large', identifier: 'CALC-8', projectId: project.id, title: 'Large', status: 'todo', labels: [],
+      issueRows.push({ id: 'large', identifier: 'CALC-8', projectId: project.id, title: 'Large', status: 'todo', labels: [], assignedHuman: 'user-1',
         subtasks: Array.from({ length: 21 }, (_, i) => ({ id: `pm-${i}`, title: `Criterion ${i}`, completed: false })) });
       const [result] = await service.startProjectBuildBatch(request('large'));
       expect(result).toMatchObject({ status: 'blocked', reason: expect.stringMatching(/Split it into smaller tasks/) });
@@ -566,7 +575,7 @@ describe('project builds triggered from chat', () => {
     it('gives the planner the approved requirements and exclusions', async () => {
       const service = await load();
       const { featureSpecSourceHash } = await import('./featureSpecContract.js');
-      const issue = { id: 'issue-9', identifier: 'CALC-9', projectId: project.id, title: 'Keyboard input', description: 'Type numbers.', status: 'todo', labels: [] };
+      const issue = { id: 'issue-9', identifier: 'CALC-9', projectId: project.id, title: 'Keyboard input', description: 'Type numbers.', status: 'todo', labels: [], assignedHuman: 'user-1' };
       issueRows.push(issue);
       featureSpecRows.set(issue.id, { issueId: issue.id, version: 2, status: 'approved', spec, sourceHash: featureSpecSourceHash(issue), updatedBy: 'user-1', updatedAt: 'now' });
 
@@ -583,7 +592,7 @@ describe('project builds triggered from chat', () => {
 
     it('ignores a draft spec and stops before planning when the approved spec is stale', async () => {
       const service = await load();
-      const draft = { id: 'issue-10', identifier: 'CALC-10', projectId: project.id, title: 'Keyboard input', description: 'Type numbers.', status: 'todo', labels: [] };
+      const draft = { id: 'issue-10', identifier: 'CALC-10', projectId: project.id, title: 'Keyboard input', description: 'Type numbers.', status: 'todo', labels: [], assignedHuman: 'user-1' };
       const stale = { ...draft, id: 'issue-11', identifier: 'CALC-11', description: 'Type numbers and letters.' };
       issueRows.push(draft, stale);
       featureSpecRows.set(draft.id, { issueId: draft.id, version: 1, status: 'draft', spec, sourceHash: 'x', updatedBy: 'user-1', updatedAt: 'now' });
@@ -603,7 +612,9 @@ describe('project builds triggered from chat', () => {
   it.each([
     ['belongs to another project', { projectId: 'project-other', status: 'todo' }, /not part of this project/],
     ['has not reached this desktop', null, /not on this desktop yet\. Refresh the board/],
-    ['is already done', { projectId: project.id, status: 'done' }, /already done/]
+    ['is already done', { projectId: project.id, status: 'done' }, /already done/],
+    ['is not assigned to anyone', { projectId: project.id, status: 'todo' }, /not assigned to anyone/],
+    ['is assigned to someone else', { projectId: project.id, status: 'todo', assignedHuman: 'ana' }, /assigned to ana/]
   ])('refuses to build an issue that %s before planning', async (_label, issue, reason) => {
     const service = await load();
     if (issue) issueRows.push({ id: 'issue-8', identifier: 'CALC-8', title: 'Other', labels: [], ...issue });

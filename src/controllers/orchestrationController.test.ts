@@ -50,7 +50,10 @@ async function startApi(role = 'admin') {
   vi.doMock('../config/env.js', () => ({ IS_CLOUD: false, ALPHA_ORCHESTRATION_ENABLED: true }));
   // Sending a card to the team's board is not what these routes test.
   vi.doMock('../services/boardShareQueue.js', () => ({ shareCard: vi.fn(async () => true) }));
-  vi.doMock('../store/stores.js', () => ({ projectStore: () => ({ get: vi.fn(async () => ({ id: 'project-1', name: 'Shop', resources: [] })) }) }));
+  vi.doMock('../store/stores.js', () => ({
+    projectStore: () => ({ get: vi.fn(async () => ({ id: 'project-1', name: 'Shop', resources: [] })) }),
+    issueStore: () => ({ get: vi.fn(async (_workspaceId: string, id: string) => ({ id, identifier: 'SHOP-1', projectId: 'project-1', assignedHuman: id === 'issue-unassigned' ? undefined : 'ana' })) })
+  }));
   vi.doMock('../services/sqliteService.js', () => ({ sqliteService: {
     getOrchestrationPlanningRecovery: calls.getRecovery,
     getOrchestrationPlanningReservationByRun: vi.fn(() => reservation),
@@ -136,6 +139,14 @@ describe('board planning admission', () => {
     const response = await call(app, 'POST', '/api/projects/project-1/issues/issue-1/build-request', { requestId: 'test-request-one', queue: true });
     expect(response.status).toBe(403);
   });
+
+  it.each([['issue-1', /assigned to ana/], ['issue-unassigned', /not assigned to anyone/]])(
+    'refuses a build of %s, which is not assigned to the caller, before planning', async (issueId, reason) => {
+      const { app } = await startApi('dev');
+      const response = await call(app, 'POST', `/api/projects/project-1/issues/${issueId}/build-request`, { requestId: 'test-request-two', queue: false });
+      expect(response.status).toBe(403);
+      expect(response.body.error).toMatch(reason);
+    });
 });
 
 describe('task workflow project routes', () => {

@@ -20,6 +20,7 @@ import { boardBuildBlocker, requestBoardBuild, type BoardBuildRequest } from '..
 import { route } from './asyncRoute.js';
 import { desktopOnly } from './desktopOnly.js';
 import { requireProjectWorkspace, requireWorkspaceCapability } from './workspaceContext.js';
+import { buildAssignmentRefusal } from '../services/taskAssignment.js';
 
 export const orchestrationRouter = Router();
 
@@ -208,6 +209,9 @@ orchestrationRouter.post('/projects/:projectId/issues/:issueId/build-request', d
   if (!workspaceRegistry.canOperateAgents(req.workspace!.role)) return res.status(403).json({ error: 'Your workspace role cannot request AI builds.' });
   const [project, issue] = await Promise.all([projectStore().get(req.workspace!.workspaceId, req.params.projectId), issueStore().get(req.workspace!.workspaceId, req.params.issueId)]);
   if (!project || !issue || issue.projectId !== project.id) return res.status(404).json({ error: 'Task not found in this project.' });
+  // Kept for older desktops that still plan from the board; only the task's assignee may.
+  const notYours = buildAssignmentRefusal(issue, req.workspace!.userId);
+  if (notYours) return res.status(403).json({ error: notYours });
   const { requestId, instructions = '', queue = false } = req.body ?? {};
   if (typeof requestId !== 'string' || !/^[\w-]{8,100}$/.test(requestId) || typeof instructions !== 'string' || instructions.length > 2000 || typeof queue !== 'boolean') {
     return res.status(400).json({ error: 'Supply a request ID and at most 2,000 characters of developer instructions.' });

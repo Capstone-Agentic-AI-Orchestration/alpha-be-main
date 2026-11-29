@@ -7,6 +7,7 @@ import { sqliteService } from './sqliteService.js';
 import { supabaseService } from './supabaseService.js';
 import { runWithWorkspace } from './workspaceContext.js';
 import { boardAgentRefusal, type BoardGrant } from './boardGrant.js';
+import type { TaskActor } from './taskAssignment.js';
 import {
   BoardRuleError,
   archiveCard,
@@ -283,14 +284,14 @@ const withSyncWarning = (change: BoardAgentChangeRecord, syncWarning?: string): 
  * The board's own sync warning is kept as the applied change's reason, so the agent and the
  * developer hear that GitHub or the team board did not take it, as the board screen does.
  */
-async function applyChange(change: BoardAgentChangeRecord): Promise<BoardAgentChangeRecord> {
+async function applyChange(change: BoardAgentChangeRecord, actor: TaskActor): Promise<BoardAgentChangeRecord> {
   const workspaceId = change.workspaceId;
   const by = actorLabel(change.agentName, change.actorLogin);
   const input = change.input as Record<string, any>;
   const grantLike = { context: { workspaceId } as WorkspaceContext, projectId: change.projectId };
 
   if (change.action === 'create') {
-    const rest = await prepareCardCreate(workspaceId, { ...(input.fields as object), projectId: change.projectId });
+    const rest = await prepareCardCreate(workspaceId, { ...(input.fields as object), projectId: change.projectId }, actor);
     const { saved, syncWarning } = await createCard(workspaceId, rest, change.actorLogin);
     return withSyncWarning({ ...change, issueId: saved.id, summary: 'Created ' + saved.identifier + ' "' + saved.title + '"', after: pick(saved, Object.keys(input.fields ?? {})) }, syncWarning);
   }
@@ -311,14 +312,15 @@ async function applyChange(change: BoardAgentChangeRecord): Promise<BoardAgentCh
   }
   // Agents no longer comment on cards; a comment held from before is refused, not written.
   if (change.action === 'comment') throw new BoardRuleError('Agents do not comment on cards. Say it in the project chat instead.', 409);
-  return applyCardEdit(change, card, by);
+  return applyCardEdit(change, card, by, actor);
 }
 
 /** An update or move: the card's own rules, then one activity note per card per turn. */
-async function applyCardEdit(change: BoardAgentChangeRecord, card: Issue, by: string): Promise<BoardAgentChangeRecord> {
+async function applyCardEdit(change: BoardAgentChangeRecord, card: Issue, by: string, actor: TaskActor): Promise<BoardAgentChangeRecord> {
   const workspaceId = change.workspaceId;
   const input = change.input as Record<string, any>;
-  const updates = await prepareCardUpdate(workspaceId, card, { ...(input.updates as object) });
+  // An agent assigns cards only as the person it works for could by hand.
+  const updates = await prepareCardUpdate(workspaceId, card, { ...(input.updates as object) }, actor);
   const { saved, syncWarning } = await saveCardUpdate(workspaceId, card, updates);
   // Who changed it and for whom stays in this desktop's change log, not in a comment.
   return withSyncWarning({ ...change, after: pick(saved, Object.keys(input.updates ?? {})) }, syncWarning);
@@ -353,7 +355,7 @@ async function write(
   }
 
   try {
-    change = await applyChange(change);
+    change = await applyChange(change, { login: grant.actorLogin, role: grant.context.role ?? 'dev' });
   } catch (err) {
     if (err instanceof BoardRuleError) {
       grant.writes -= 1;
@@ -458,7 +460,7 @@ export async function approveAgentChange(context: WorkspaceContext, id: string):
   const decided = { decidedAt: new Date().toISOString(), decidedBy: context.userId };
   try {
     // The hold's reason is answered by this decision; what remains is any sync warning from applying it.
-    const result = await applyChange({ ...change, reason: undefined });
+    const result = await applyChange({ ...change, reason: undefined }, { login: change.actorLogin, role: context.role });
     const applied = { ...result, status: 'applied' as const, ...decided };
     store(context.workspaceId, () => sqliteService.updateBoardAgentChange(applied));
     return applied;
@@ -507,7 +509,7 @@ export async function undoAgentChange(context: WorkspaceContext, id: string): Pr
     delete before.updatedAt;
     delete before.identifier;
     const revert = Object.fromEntries(Object.entries(before).map(([key, value]) => [key, value === null ? (key === 'dependsOnIssueIds' ? [] : '') : value]));
-    const updates = await prepareCardUpdate(workspaceId, card, revert);
+    const updates = await prepareCardUpdate(workspaceId, card, revert, { login: change.actorLogin, role: context.role });
     await saveCardUpdate(workspaceId, card, updates);
   }
   const undone = { ...change, status: 'undone' as const, decidedAt: new Date().toISOString(), decidedBy: context.userId };
