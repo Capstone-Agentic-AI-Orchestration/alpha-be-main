@@ -9,6 +9,8 @@ export interface CentralIntakeItem {
   kind?: 'public_inquiry' | 'project_proposal';
   id: string; publicReference: string; fullName: string; email: string; company: string | null; title: string;
   description: string; requestedDeadline: string | null; submittedAt: string;
+  /** When the sender proved they read this address with the emailed code; null for older inquiries. */
+  emailConfirmedAt?: string | null;
   status?: 'pending' | 'awaiting_client' | 'accepted' | 'declined';
   clarificationMessages?: CentralIntakeClarificationMessage[];
   handledAt?: string | null;
@@ -35,11 +37,43 @@ export interface CentralIntakeEmailCorrection { intakeId: string; email: string;
 export type CentralIntakeEmailCorrectionOutcome = CentralIntakeEmailCorrection
   | 'not_found' | 'not_correctable' | 'already_handled' | 'client_linked' | 'forbidden';
 
+/** Start an inquiry as 'unconfirmed' with this code instead of sending it to the PM right away. */
+export interface CentralIntakeConfirmationSeed {
+  browserTokenHash: string;
+  /** The code's keyed hash; it depends on the inquiry's id. */
+  codeHash: (intakeId: string) => string;
+  codeExpiresAt: string; expiresAt: string;
+}
+export interface CentralIntakeReceived {
+  kind: 'received'; publicReference: string; intakeId: string; email: string;
+  status: 'pending' | 'unconfirmed' | 'other';
+  /** False for a retry of a submission already saved. */
+  created: boolean;
+}
+/** Who is confirming: the submitting browser (its token), or the email link (the inquiry's id). */
+export type CentralIntakeConfirmationLookup = { browserTokenHash: string } | { intakeId: string };
+export type CentralIntakeConfirmOutcome = { kind: 'confirmed'; publicReference: string }
+  | 'wrong_code' | 'locked' | 'code_expired' | 'unavailable';
+export type CentralIntakeReissueOutcome = { kind: 'reissued'; intakeId: string; email: string; publicReference: string }
+  | { kind: 'wait'; retryAfterSeconds: number } | 'limit' | 'unavailable';
+
 export interface TicketCentralIntakeStore {
   consumeAttempt(organizationKey: string, sourceHash: string, occurredAt: string,
     policy: CentralIntakeRatePolicy): Promise<{ allowed: true } | { allowed: false; retryAfterSeconds: number }>;
   submit(organizationKey: string, id: string, publicReference: string, input: PublicTicketInquiryInput,
-    fingerprints: readonly CentralIntakeFingerprint[], occurredAt: string): Promise<{ kind: 'received'; publicReference: string } | { kind: 'conflict' }>;
+    fingerprints: readonly CentralIntakeFingerprint[], occurredAt: string,
+    confirmation?: CentralIntakeConfirmationSeed): Promise<CentralIntakeReceived | { kind: 'conflict' }>;
+  /** Check a code; the right one moves the inquiry to the PM inbox. */
+  confirmEmail?(input: {
+    organizationKey: string; lookup: CentralIntakeConfirmationLookup; codeHash: (intakeId: string) => string;
+    occurredAt: string; maxFailedAttempts: number;
+  }): Promise<CentralIntakeConfirmOutcome>;
+  /** Replace the code (and optionally the address) of an unconfirmed inquiry, within the send limits. */
+  reissueCode?(input: {
+    organizationKey: string; browserTokenHash: string; codeHash: (intakeId: string) => string;
+    email: string | null; occurredAt: string; codeExpiresAt: string;
+    limits: { maxSends: number; maxEmailChanges: number; resendWaitMs: number };
+  }): Promise<CentralIntakeReissueOutcome>;
   /** PM-only. `clientUserId` narrows the page to that client account's project proposals. */
   listPending(organizationKey: string, workspaceId: string, subject: TicketSubject,
     cursor: CentralIntakeCursor | null, limit: number, filter?: 'pending' | 'handled', clientUserId?: string | null): Promise<CentralIntakePage | 'forbidden'>;

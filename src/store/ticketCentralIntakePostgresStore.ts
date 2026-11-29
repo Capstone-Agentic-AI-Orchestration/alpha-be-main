@@ -3,9 +3,18 @@ import type { Sql, TransactionalSql } from './database.js';
 import type { TicketSubject } from './ticketCommandStore.js';
 import type {
   CentralIntakeAcceptOutcome, CentralIntakeClarificationMessage, CentralIntakeClarifyReceipt,
+  CentralIntakeConfirmationLookup, CentralIntakeConfirmationSeed, CentralIntakeConfirmOutcome,
   CentralIntakeCursor, CentralIntakeDeclineReceipt, CentralIntakeEmailCorrectionOutcome, CentralIntakeFingerprint, CentralIntakeItem,
-  CentralIntakePage, CentralIntakeRatePolicy, TicketCentralIntakeStore,
+  CentralIntakePage, CentralIntakeRatePolicy, CentralIntakeReceived, CentralIntakeReissueOutcome, TicketCentralIntakeStore,
 } from './ticketCentralIntakeStore.js';
+
+interface ConfirmationDbRow {
+  intake_id: string; code_hash: string; code_expires_at: Date | string; failed_attempts: number;
+  expires_at: Date | string; status: string; public_reference: string;
+}
+function receivedStatus(status: string): CentralIntakeReceived['status'] {
+  return status === 'pending' || status === 'unconfirmed' ? status : 'other';
+}
 import { PostgresTicketAuthorization } from './ticketPostgresAuthorization.js';
 import { newTicketWorkflow } from '../ticketing/workflow.js';
 import { decodeTicketWorkflow } from './ticketPostgresCodec.js';
@@ -15,6 +24,7 @@ interface CentralIntakeDbRow {
   id: string; public_reference: string; full_name: string; email: string; company: string | null; title: string;
   description: string; requested_deadline: string | null; submitted_at: Date | string;
   status: 'pending' | 'awaiting_client' | 'accepted' | 'declined'; handled_at: Date | string | null;
+  email_confirmed_at: Date | string | null;
   outcome_email_status: CentralIntakeItem['outcomeEmailStatus'];
   clarification_messages: unknown;
   accepted_ticket_id?: string | null; accepted_ticket_reference?: string | null;
@@ -67,6 +77,7 @@ function mapItem(row: CentralIntakeDbRow): CentralIntakeItem {
     description: row.description, requestedDeadline: row.requested_deadline, submittedAt: iso(row.submitted_at),
     status: row.status, clarificationMessages: clarificationMessages(row.clarification_messages),
     handledAt: row.handled_at ? iso(row.handled_at) : null, outcomeEmailStatus: row.outcome_email_status ?? null,
+    emailConfirmedAt: row.email_confirmed_at ? iso(row.email_confirmed_at) : null,
     // Only for an inquiry accepted into the workspace asking: what it became, and its project once linked.
     ...(text(row.accepted_ticket_id) && text(row.accepted_ticket_reference) ? {
       acceptedTicketId: row.accepted_ticket_id, acceptedTicketReference: row.accepted_ticket_reference,
@@ -128,7 +139,8 @@ export class PostgresTicketCentralIntakeStore implements TicketCentralIntakeStor
   }
 
   async submit(organizationKey: string, id: string, publicReference: string, input: import('../ticketing/intake.js').PublicTicketInquiryInput,
-    fingerprints: readonly CentralIntakeFingerprint[], occurredAt: string): Promise<{ kind: 'received'; publicReference: string } | { kind: 'conflict' }> {
+    fingerprints: readonly CentralIntakeFingerprint[], occurredAt: string,
+    confirmation?: CentralIntakeConfirmationSeed): Promise<CentralIntakeReceived | { kind: 'conflict' }> {
     if (!text(organizationKey) || !text(id) || !/^INQ-[A-F0-9]{32}$/.test(publicReference)
       || !Number.isFinite(Date.parse(occurredAt)) || fingerprints.length === 0) {
       throw new Error('Central inquiry submission is invalid.');
@@ -136,36 +148,123 @@ export class PostgresTicketCentralIntakeStore implements TicketCentralIntakeStor
     return this.db.transaction(async tx => {
       await tx.query('select pg_advisory_xact_lock(hashtextextended($1,0))',
         [`central-intake-submit:${organizationKey}:${input.operationId}`]);
-      const existing = await tx.query<{ operation_id: string; fingerprint: string; fingerprint_key_id: string; public_reference: string }>(
-        `select operation_id,fingerprint,fingerprint_key_id,public_reference from alpha_private.ticket_central_intakes
+      const existing = await tx.query<{ id: string; email: string; status: string; fingerprint: string; fingerprint_key_id: string; public_reference: string }>(
+        `select id,email,status,fingerprint,fingerprint_key_id,public_reference from alpha_private.ticket_central_intakes
          where organization_key=$1 and operation_id=$2 for update`, [organizationKey, input.operationId]);
       if (existing.rows[0]) {
         const saved = existing.rows[0];
         const candidate = fingerprints.find(item => item.keyId === saved.fingerprint_key_id);
-        return candidate && saved.fingerprint === candidate.fingerprint
-          ? { kind: 'received' as const, publicReference: saved.public_reference } : { kind: 'conflict' as const };
+        if (!candidate || saved.fingerprint !== candidate.fingerprint) return { kind: 'conflict' as const };
+        // A retry from the submitting browser: it gets a fresh token for the code it was already sent.
+        if (confirmation && saved.status === 'unconfirmed') {
+          await tx.query(`update alpha_private.ticket_central_intake_confirmations set browser_token_hash=$3
+            where organization_key=$1 and intake_id=$2`, [organizationKey, saved.id, confirmation.browserTokenHash]);
+        }
+        return { kind: 'received' as const, publicReference: saved.public_reference, intakeId: saved.id, email: saved.email,
+          status: receivedStatus(saved.status), created: false };
       }
       const fingerprint = fingerprints[0];
       if (!fingerprint || !text(fingerprint.keyId) || !/^[a-f0-9]{64}$/.test(fingerprint.fingerprint)) {
         throw new Error('Central inquiry fingerprint is invalid.');
       }
+      const status = confirmation ? 'unconfirmed' : 'pending';
       await tx.query(
         `insert into alpha_private.ticket_central_intakes
-           (organization_key,id,operation_id,fingerprint,fingerprint_key_id,public_reference,full_name,email,company,title,description,requested_deadline,submitted_at)
-         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
+           (organization_key,id,operation_id,fingerprint,fingerprint_key_id,public_reference,full_name,email,company,title,description,requested_deadline,submitted_at,status)
+         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
         [organizationKey, id, input.operationId, fingerprint.fingerprint, fingerprint.keyId, publicReference, input.fullName,
-          input.email, input.company, input.title, input.description, input.requestedDeadline, occurredAt]);
+          input.email, input.company, input.title, input.description, input.requestedDeadline, occurredAt, status]);
       await tx.query(
         `insert into alpha_private.ticket_central_intake_events
            (id,organization_key,intake_id,event_type,actor_kind,occurred_at,metadata)
          values ($1,$2,$3,'inquiry_received','anonymous',$4,$5::jsonb)`,
         [randomUUID(), organizationKey, id, occurredAt, JSON.stringify({ operationId: input.operationId })]);
+      if (confirmation) {
+        // The code email is the receipt, so no separate acknowledgment is queued.
+        await tx.query(
+          `insert into alpha_private.ticket_central_intake_confirmations
+             (organization_key,intake_id,browser_token_hash,code_hash,code_expires_at,last_sent_at,expires_at,created_at)
+           values ($1,$2,$3,$4,$5,$6,$7,$6)`,
+          [organizationKey, id, confirmation.browserTokenHash, confirmation.codeHash(id), confirmation.codeExpiresAt,
+            occurredAt, confirmation.expiresAt]);
+      } else {
+        await tx.query(
+          `insert into alpha_private.ticket_central_intake_acknowledgments
+             (organization_key,intake_id,idempotency_key,status,available_at,created_at)
+           values ($1,$2,$3,'pending',$4,$4)`,
+          [organizationKey, id, input.operationId, occurredAt]);
+      }
+      return { kind: 'received', publicReference, intakeId: id, email: input.email, status, created: true };
+    });
+  }
+
+  async confirmEmail(input: {
+    organizationKey: string; lookup: CentralIntakeConfirmationLookup; codeHash: (intakeId: string) => string;
+    occurredAt: string; maxFailedAttempts: number;
+  }): Promise<CentralIntakeConfirmOutcome> {
+    const byToken = 'browserTokenHash' in input.lookup ? input.lookup.browserTokenHash : null;
+    const byId = 'intakeId' in input.lookup ? input.lookup.intakeId : null;
+    return this.db.transaction(async tx => {
+      const { rows } = await tx.query<ConfirmationDbRow>(
+        `select c.intake_id,c.code_hash,c.code_expires_at,c.failed_attempts,c.expires_at,i.status,i.public_reference
+           from alpha_private.ticket_central_intake_confirmations c
+           join alpha_private.ticket_central_intakes i on i.organization_key=c.organization_key and i.id=c.intake_id
+          where c.organization_key=$1 and (($2::text is not null and c.browser_token_hash=$2) or ($3::text is not null and c.intake_id=$3))
+          for update of c, i`,
+        [input.organizationKey, byToken, byId]);
+      const row = rows[0];
+      const now = Date.parse(input.occurredAt);
+      if (!row || row.status !== 'unconfirmed' || Date.parse(iso(row.expires_at)) <= now) return 'unavailable';
+      if (row.failed_attempts >= input.maxFailedAttempts) return 'locked';
+      if (Date.parse(iso(row.code_expires_at)) <= now) return 'code_expired';
+      if (row.code_hash !== input.codeHash(row.intake_id)) {
+        await tx.query(`update alpha_private.ticket_central_intake_confirmations set failed_attempts=failed_attempts+1
+          where organization_key=$1 and intake_id=$2`, [input.organizationKey, row.intake_id]);
+        return row.failed_attempts + 1 >= input.maxFailedAttempts ? 'locked' : 'wrong_code';
+      }
+      await tx.query(`update alpha_private.ticket_central_intakes set status='pending',email_confirmed_at=$3
+        where organization_key=$1 and id=$2 and status='unconfirmed'`, [input.organizationKey, row.intake_id, input.occurredAt]);
+      await tx.query(`delete from alpha_private.ticket_central_intake_confirmations where organization_key=$1 and intake_id=$2`,
+        [input.organizationKey, row.intake_id]);
       await tx.query(
-        `insert into alpha_private.ticket_central_intake_acknowledgments
-           (organization_key,intake_id,idempotency_key,status,available_at,created_at)
-         values ($1,$2,$3,'pending',$4,$4)`,
-        [organizationKey, id, input.operationId, occurredAt]);
-      return { kind: 'received', publicReference };
+        `insert into alpha_private.ticket_central_intake_events
+           (id,organization_key,intake_id,event_type,actor_kind,occurred_at,metadata)
+         values ($1,$2,$3,'inquiry_email_confirmed','anonymous',$4,'{}'::jsonb)`,
+        [randomUUID(), input.organizationKey, row.intake_id, input.occurredAt]);
+      return { kind: 'confirmed', publicReference: row.public_reference };
+    });
+  }
+
+  async reissueCode(input: {
+    organizationKey: string; browserTokenHash: string; codeHash: (intakeId: string) => string;
+    email: string | null; occurredAt: string; codeExpiresAt: string;
+    limits: { maxSends: number; maxEmailChanges: number; resendWaitMs: number };
+  }): Promise<CentralIntakeReissueOutcome> {
+    return this.db.transaction(async tx => {
+      const { rows } = await tx.query<ConfirmationDbRow & { email: string; sends: number; email_changes: number; last_sent_at: Date | string }>(
+        `select c.intake_id,c.code_hash,c.code_expires_at,c.failed_attempts,c.expires_at,c.sends,c.email_changes,c.last_sent_at,
+                i.status,i.public_reference,i.email
+           from alpha_private.ticket_central_intake_confirmations c
+           join alpha_private.ticket_central_intakes i on i.organization_key=c.organization_key and i.id=c.intake_id
+          where c.organization_key=$1 and c.browser_token_hash=$2
+          for update of c, i`, [input.organizationKey, input.browserTokenHash]);
+      const row = rows[0];
+      const now = Date.parse(input.occurredAt);
+      if (!row || row.status !== 'unconfirmed' || Date.parse(iso(row.expires_at)) <= now) return 'unavailable';
+      const changing = input.email !== null && input.email !== row.email;
+      if (row.sends >= input.limits.maxSends || (changing && row.email_changes >= input.limits.maxEmailChanges)) return 'limit';
+      const waitMs = Date.parse(iso(row.last_sent_at)) + input.limits.resendWaitMs - now;
+      if (waitMs > 0) return { kind: 'wait', retryAfterSeconds: Math.ceil(waitMs / 1000) };
+      await tx.query(
+        `update alpha_private.ticket_central_intake_confirmations
+            set code_hash=$3,code_expires_at=$4,failed_attempts=0,sends=sends+1,last_sent_at=$5,email_changes=email_changes+$6
+          where organization_key=$1 and intake_id=$2`,
+        [input.organizationKey, row.intake_id, input.codeHash(row.intake_id), input.codeExpiresAt, input.occurredAt, changing ? 1 : 0]);
+      if (changing) {
+        await tx.query(`update alpha_private.ticket_central_intakes set email=$3 where organization_key=$1 and id=$2 and status='unconfirmed'`,
+          [input.organizationKey, row.intake_id, input.email]);
+      }
+      return { kind: 'reissued', intakeId: row.intake_id, email: changing ? input.email! : row.email, publicReference: row.public_reference };
     });
   }
 
@@ -178,7 +277,7 @@ export class PostgresTicketCentralIntakeStore implements TicketCentralIntakeStor
       if (!scope || scope.principal.kind !== 'pm') return 'forbidden';
       const { rows } = await tx.query<CentralIntakeDbRow>(
         `select i.kind,i.id,i.public_reference,i.full_name,i.email,i.company,i.title,i.description,i.requested_deadline,i.submitted_at,
-                i.status,coalesce(i.accepted_at,i.declined_at) as handled_at,o.status as outcome_email_status,
+                i.status,coalesce(i.accepted_at,i.declined_at) as handled_at,o.status as outcome_email_status,i.email_confirmed_at,
                 t.id as accepted_ticket_id,t.reference as accepted_ticket_reference,
                 t.project_id as accepted_project_id,t.project_display_name as accepted_project_name,
                 coalesce((select jsonb_agg(jsonb_build_object('id',e.id,'author',e.actor_kind,'body',e.metadata->>'body','createdAt',e.occurred_at)
@@ -427,7 +526,8 @@ export class PostgresTicketCentralIntakeStore implements TicketCentralIntakeStor
         throw new Error('Central inquiry state is invalid.');
       }
 
-      await tx.query(`update alpha_private.ticket_central_intakes set email=$3 where organization_key=$1 and id=$2`,
+      // A PM-typed address is not one the sender has proven, so it is no longer "confirmed".
+      await tx.query(`update alpha_private.ticket_central_intakes set email=$3,email_confirmed_at=null where organization_key=$1 and id=$2`,
         [input.organizationKey, input.intakeId, input.email]);
       // The address the sender typed stays in the history.
       await tx.query(

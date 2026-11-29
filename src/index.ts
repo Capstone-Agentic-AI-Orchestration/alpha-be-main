@@ -247,7 +247,9 @@ app.use('/api/client', ticketClient?.router ?? createTicketClientUnavailableRout
 app.use('/api/public/ticket-intakes', IS_CLOUD && ALPHA_TICKETING_TRIAGE_ENABLED
   ? createTicketPublicIntakeCloudRouter(database(), { sessionSecret: ALPHA_SESSION_SECRET,
       organizationKey: ALPHA_ORG, originAllowed: isAllowedOrigin,
-      acknowledgmentsEnabled: ALPHA_TICKETING_ACK_EMAIL_ENABLED })
+      acknowledgmentsEnabled: ALPHA_TICKETING_ACK_EMAIL_ENABLED,
+      // The client-access Resend sender also emails the code that confirms a website inquiry's address.
+      inquiryCodeMailer: resendTicketEmailProvider, webOrigin: clientWebOrigin })
   : createTicketPublicIntakeUnavailableRouter());
 
 /**

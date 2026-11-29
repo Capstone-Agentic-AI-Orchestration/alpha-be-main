@@ -82,6 +82,7 @@ function safePage(value: unknown) {
       title: row.title, description: row.description, requestedDeadline: row.requestedDeadline,
       submittedAt: row.submittedAt, clarificationMessages: safeClarificationMessages,
       status: row.status ?? 'pending', handledAt: row.handledAt ?? null, outcomeEmailStatus: row.outcomeEmailStatus ?? null,
+      emailConfirmedAt: typeof row.emailConfirmedAt === 'string' && Number.isFinite(Date.parse(row.emailConfirmedAt)) ? row.emailConfirmedAt : null,
       ...acceptedOutcome(row) };
   });
   return { items, nextCursor: page.nextCursor };

@@ -282,6 +282,102 @@ describe('correcting a mistyped inquiry email', () => {
   });
 });
 
+describe('confirming a website inquiry email with a code', () => {
+  const request = { origin: 'https://alpha.example.test', remoteAddress: '192.0.2.10' };
+  let clock: Date;
+  let sent: { to: string; text: string }[];
+  let coded: ReturnType<typeof createTicketCentralIntakeService>;
+  const lastCode = () => /code is (\d{6})/.exec(sent.at(-1)!.text)![1];
+  const wrong = (code: string) => String((Number(code) + 1) % 1_000_000).padStart(6, '0');
+  beforeEach(() => {
+    clock = new Date(submittedAt);
+    sent = [];
+    coded = createTicketCentralIntakeService({
+      store: new PostgresTicketCentralIntakeStore(db), organizationKey,
+      guard: { async admitRequest() {
+        return { entryId: organizationKey, rateSubjectKey: 'b'.repeat(64),
+          issuedAt: clock.toISOString(), expiresAt: new Date(clock.getTime() + 60_000).toISOString() };
+      } },
+      fingerprintKeys: [{ id: 'test-fingerprint-v1', secret: new Uint8Array(32).fill(9) }],
+      maxRequestAgeMs: 300_000, now: () => clock,
+      confirmation: { key: new Uint8Array(32).fill(4), webOrigin: 'https://alpha.example.test',
+        mailer: { canSendTo: email => email !== 'blocked@example.test',
+          async sendContent(to, _subject, text) { sent.push({ to, text }); } } },
+    });
+  });
+
+  it('keeps the inquiry from the PM until the emailed code is entered', async () => {
+    const receipt = await coded.submit({ ...inquiry, email: 'James.Reyes@Gmail.com' }, request);
+    expect(receipt.confirmation).toMatchObject({ email: 'james.reyes@gmail.com', emailSent: true, token: expect.any(String) });
+    expect(sent).toHaveLength(1);
+    expect(sent[0].to).toBe('james.reyes@gmail.com');
+    expect(sent[0].text).toContain('#/inquiry/confirm?inquiry=');
+    await expect(coded.listPending(workspaceA, pmA, {})).resolves.toMatchObject({ items: [] });
+    // The code email is the receipt: no separate acknowledgment is queued.
+    expect((await db.query('select 1 from alpha_private.ticket_central_intake_acknowledgments')).rows).toEqual([]);
+
+    const token = receipt.confirmation!.token;
+    await expect(coded.confirm({ schemaVersion: 1, token, code: wrong(lastCode()) })).rejects.toMatchObject({ code: 'code_invalid' });
+    await expect(coded.confirm({ schemaVersion: 1, token, code: lastCode() }))
+      .resolves.toEqual({ confirmed: true, publicReference: receipt.publicReference });
+    const page = await coded.listPending(workspaceA, pmA, {});
+    expect(page.items).toHaveLength(1);
+    expect(page.items[0]).toMatchObject({ email: 'james.reyes@gmail.com', emailConfirmedAt: submittedAt.toISOString() });
+    // Used once: the same token cannot confirm again.
+    await expect(coded.confirm({ schemaVersion: 1, token, code: lastCode() })).rejects.toMatchObject({ code: 'confirmation_unavailable' });
+  });
+
+  it('lets the sender fix a mistyped address and confirm with the new code', async () => {
+    const receipt = await coded.submit({ ...inquiry, email: 'james.reyes@gmial.com' }, request);
+    const token = receipt.confirmation!.token;
+    const firstCode = lastCode();
+    await expect(coded.changeEmail({ schemaVersion: 1, token, email: 'james.reyes@gmail.com' })).rejects.toMatchObject({ code: 'resend_wait' });
+    clock = new Date(submittedAt.getTime() + 31_000);
+    await expect(coded.changeEmail({ schemaVersion: 1, token, email: 'james.reyes@gmail.com' }))
+      .resolves.toEqual({ email: 'james.reyes@gmail.com', emailSent: true });
+    expect(sent.at(-1)!.to).toBe('james.reyes@gmail.com');
+    const newCode = lastCode();
+    if (newCode !== firstCode) {
+      await expect(coded.confirm({ schemaVersion: 1, token, code: firstCode })).rejects.toMatchObject({ code: 'code_invalid' });
+    }
+    await expect(coded.confirm({ schemaVersion: 1, token, code: newCode })).resolves.toMatchObject({ confirmed: true });
+    expect((await coded.listPending(workspaceA, pmA, {})).items[0].email).toBe('james.reyes@gmail.com');
+  });
+
+  it('confirms from the email link, locks after five wrong codes and expires codes', async () => {
+    const receipt = await coded.submit(inquiry, request);
+    const { rows } = await db.query<{ id: string }>('select id from alpha_private.ticket_central_intakes');
+    const inquiryId = rows[0].id;
+    const code = lastCode();
+    for (let attempt = 1; attempt < 5; attempt++) {
+      await expect(coded.confirm({ schemaVersion: 1, inquiry: inquiryId, code: wrong(code) })).rejects.toMatchObject({ code: 'code_invalid' });
+    }
+    await expect(coded.confirm({ schemaVersion: 1, inquiry: inquiryId, code: wrong(code) })).rejects.toMatchObject({ code: 'code_locked' });
+    await expect(coded.confirm({ schemaVersion: 1, inquiry: inquiryId, code })).rejects.toMatchObject({ code: 'code_locked' });
+    // A new code clears the lock; an old code expires after 15 minutes.
+    clock = new Date(submittedAt.getTime() + 31_000);
+    await coded.resendCode({ schemaVersion: 1, token: receipt.confirmation!.token });
+    clock = new Date(submittedAt.getTime() + 31_000 + 15 * 60_000);
+    await expect(coded.confirm({ schemaVersion: 1, inquiry: inquiryId, code: lastCode() })).rejects.toMatchObject({ code: 'code_expired' });
+    clock = new Date(clock.getTime() + 31_000);
+    await coded.resendCode({ schemaVersion: 1, token: receipt.confirmation!.token });
+    await expect(coded.confirm({ schemaVersion: 1, inquiry: inquiryId, code: lastCode() })).resolves.toMatchObject({ confirmed: true });
+  });
+
+  it('gives a retry a fresh token without a second email, and skips the code when it cannot be emailed', async () => {
+    const first = await coded.submit(inquiry, request);
+    const retry = await coded.submit(inquiry, request);
+    expect(sent).toHaveLength(1);
+    expect(retry.confirmation!.token).not.toBe(first.confirmation!.token);
+    await expect(coded.confirm({ schemaVersion: 1, token: first.confirmation!.token, code: lastCode() })).rejects.toMatchObject({ code: 'confirmation_unavailable' });
+    await expect(coded.confirm({ schemaVersion: 1, token: retry.confirmation!.token, code: lastCode() })).resolves.toMatchObject({ confirmed: true });
+
+    const blocked = await coded.submit({ ...inquiry, operationId: '00000000-0000-4000-8000-000000000031', email: 'blocked@example.test' }, request);
+    expect(blocked.confirmation).toBeUndefined();
+    expect((await coded.listPending(workspaceA, pmA, {})).items.map(item => item.email)).toContain('blocked@example.test');
+  });
+});
+
 describe('authenticated project proposals',()=>{
  it('isolates ownership, validates identity fields, and keeps submission retries idempotent',async()=>{
   const {proposals,receipt}=await submitProposal();
