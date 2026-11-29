@@ -33,7 +33,10 @@ import { isFinalSquadMember } from './squadPosition.js';
 import { workspaceQueue } from './workspaceQueue.js';
 import { runVerification, shouldRunRepositoryVerification, type VerificationResult } from './verificationService.js';
 import { describeRepositoryExecution } from './repositoryExecution.js';
-import { siblingReadRoots } from './orchestrationWorkspace.js';
+import { repositoryWorkspaceForTask, siblingReadRoots } from './orchestrationWorkspace.js';
+import { discardUncommittedByproducts, leaveOutRunByproducts } from './runByproducts.js';
+import { taskChangeBaseline } from './orchestrationCheckpoints.js';
+import { codeTaskAllowsPath } from '../utils/pathScope.js';
 import { logInfo, logError } from '../utils/logger.js';
 import { PrototypeRun, PrototypeRunStage, StageId, Issue, RunActivity, RunActivityKind, SquadMemberAssignment } from '../models/index.js';
 import { ALPHA_CLOUD_RUN_ACTIVITY, ALPHA_ORCHESTRATION_TRANSPORT_RETRIES, RUNS_DIR } from '../config/env.js';
@@ -171,6 +174,7 @@ export function appendOrchestrationTaskPolicy(
       : '',
     `Required checks: ${orchestration.taskPackage.reportCorrection ? 'None for this report-format correction; do not run commands.' : orchestration.taskPackage.task.requiredChecks.length ? orchestration.taskPackage.task.requiredChecks.join(', ') : 'No task-specific scripts; the repository’s configured conventional checks will be discovered.'}`,
     `Where the change belongs: ${orchestration.taskPackage.task.scope.includePaths.length ? orchestration.taskPackage.task.scope.includePaths.join(', ') : 'not specified'}. You may also change other files in this repository that the change needs, except excluded paths, secrets, dependency folders and git internals.`,
+    'You may install, start, build and test any app in this build, including one in a forbidden path (for example, start the API and test your screen against it). Only your changes are committed: Alpha leaves out what running other apps creates (lockfiles, build output, caches). Do not edit source files in a forbidden path; if your work needs a change there, report it as a blocker naming the file and the change.',
     orchestration.taskPackage.task.scope.excludePaths.length
       ? `Forbidden path patterns:\n${orchestration.taskPackage.task.scope.excludePaths.map(item => `- ${item}`).join('\n')}`
       : '',
@@ -1164,6 +1168,34 @@ ${issue.description}${planSection}${assignmentSection}${handoffSection}
 ${instructions}${remoteSection}${hostingSection}`;
   }
 
+  /**
+   * Before a build task's work is committed: leave out what running other apps created outside
+   * the task's paths, measured from where the task began, and clear the same by-products left
+   * uncommitted in the build's other repositories. A failure here never stops the commit; the
+   * acceptance gate still checks every committed path.
+   */
+  private async leaveOutByproducts(runId: string, cwd: string, orchestration: NonNullable<StartRunParams['orchestration']>, startCommit?: string): Promise<void> {
+    const snapshot = sqliteService.getOrchestrationSnapshot(orchestration.orchestrationRunId);
+    const task = orchestration.taskPackage.task;
+    // The same starting point the acceptance gate measures the task's changes from.
+    const taskStart = (snapshot && taskChangeBaseline(snapshot, orchestration.taskId, repositoryWorkspaceForTask(snapshot, orchestration.taskId)?.baseCommit)) ?? startCommit;
+    try {
+      if (taskStart) {
+        const implementation = isImplementationTask(task.kind);
+        const leftOut = await leaveOutRunByproducts({ cwd, startCommit: taskStart, allowed: filePath => implementation && codeTaskAllowsPath(task.scope, filePath) });
+        for (const filePath of leftOut) this.appendLog(runId, 'review', `Left out ${filePath}: created while running or testing outside this task's paths.`);
+      }
+      const own = path.resolve(cwd);
+      for (const workspace of snapshot?.run.repositoryWorkspaces ?? []) {
+        if (!workspace.worktreePath || path.resolve(workspace.worktreePath) === own || !fs.existsSync(workspace.worktreePath)) continue;
+        const discarded = await discardUncommittedByproducts(workspace.worktreePath);
+        for (const filePath of discarded) this.appendLog(runId, 'review', `Cleared ${filePath} in ${workspace.repository}: created while running or testing it.`);
+      }
+    } catch (error) {
+      logError('Could not leave out run by-products before the commit:', (error as Error).message);
+    }
+  }
+
   private async handleProcessExit(
     runId: string,
     cwd: string,
@@ -1342,6 +1374,7 @@ ${instructions}${remoteSection}${hostingSection}`;
            * pull request for a change that was already under review.
            */
           const mayPush = !orchestration && access === 'write';
+          if (orchestration) await this.leaveOutByproducts(runId, cwd, orchestration, startCommit);
           const committed = await githubService.commitAndPush(cwd, branchName, commitMsg, mayPush);
           checkpointCommit = await getHeadCommit(cwd);
           let commitNote: string;
