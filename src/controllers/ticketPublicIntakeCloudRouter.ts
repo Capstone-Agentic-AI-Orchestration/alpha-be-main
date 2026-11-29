@@ -8,10 +8,15 @@ import { PostgresTicketCentralIntakeStore } from '../store/ticketCentralIntakePo
 import { createTicketCentralIntakePublicRouter } from './ticketCentralIntakePublicController.js';
 import { createTicketPublicIntakeRouteBoundary } from './ticketPublicIntakeRouteFactory.js';
 import { route } from './asyncRoute.js';
+import type { InquiryCodeMailer } from '../services/inquiryEmailCode.js';
 
 export function createTicketPublicIntakeCloudRouter(db: TransactionalSql, config: {
   sessionSecret: string; organizationKey?: string; originAllowed: (origin: string) => boolean;
   acknowledgmentsEnabled?: boolean;
+  /** Emails the 6-digit code that confirms a website inquiry's address. Without it, inquiries skip confirmation. */
+  inquiryCodeMailer?: InquiryCodeMailer | null;
+  /** The client web app's address, for the confirm link in the code email. */
+  webOrigin?: string | null;
 }) {
   const router = Router();
   const store = new PostgresTicketPublicIntakeStore(db, config.acknowledgmentsEnabled === true);
@@ -26,6 +31,8 @@ export function createTicketPublicIntakeCloudRouter(db: TransactionalSql, config
       organizationKey: config.organizationKey,
       fingerprintKeys: [{ id: 'central-session-derived-v1', secret: key('alpha-ticket-central-intake-dedupe-v1') }],
       maxRequestAgeMs: 300_000,
+      ...(config.inquiryCodeMailer ? { confirmation: { key: key('alpha-ticket-central-intake-code-v1'),
+        mailer: config.inquiryCodeMailer, webOrigin: config.webOrigin ?? null } } : {}),
     });
     router.use(createTicketCentralIntakePublicRouter(central, req => req.socket.remoteAddress ?? null, true));
   } else {

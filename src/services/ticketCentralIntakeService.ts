@@ -2,7 +2,10 @@ import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { isTransactionOutcomeUnknown } from '../store/transactionOutcome.js';
 import type { PublicTicketIntakeGuard } from '../store/ticketPublicIntakeStore.js';
-import type { CentralIntakeCursor, CentralIntakeFingerprint, CentralIntakeRatePolicy, TicketCentralIntakeStore } from '../store/ticketCentralIntakeStore.js';
+import type { CentralIntakeConfirmOutcome, CentralIntakeCursor, CentralIntakeFingerprint, CentralIntakeRatePolicy,
+  CentralIntakeReissueOutcome, TicketCentralIntakeStore } from '../store/ticketCentralIntakeStore.js';
+import { INQUIRY_CODE_POLICY, inquiryCodeEmail, inquiryCodeHashes, inquiryConfirmUrl, newBrowserToken, newInquiryCode,
+  type InquiryCodeMailer } from './inquiryEmailCode.js';
 import { parsePublicTicketInquiry, type PublicTicketInquiryInput } from '../ticketing/intake.js';
 import { PublicTicketIntakeError, type PublicTicketIntakeRequestContext } from '../ticketing/publicIntake.js';
 import { TicketWorkflowError } from '../ticketing/workflow.js';
@@ -28,10 +31,18 @@ function encodeCursor(cursor: CentralIntakeCursor): string {
   return Buffer.from(JSON.stringify(cursor)).toString('base64url');
 }
 
+/** What the submitting browser needs to finish confirming its email. */
+export interface InquiryConfirmationReceipt { token: string; email: string; emailSent: boolean }
+
 export function createTicketCentralIntakeService(input: {
   store: TicketCentralIntakeStore; guard: PublicTicketIntakeGuard; organizationKey: string;
   fingerprintKeys: readonly { id: string; secret: Uint8Array }[]; maxRequestAgeMs: number;
   now?: () => Date; nextId?: () => string;
+  /**
+   * When set, a website inquiry stays 'unconfirmed' until its sender enters the
+   * emailed 6-digit code. Without it (no email sender), inquiries go straight to the PM.
+   */
+  confirmation?: { key: Uint8Array; mailer: InquiryCodeMailer; webOrigin: string | null };
 }) {
   let keys: { id: string; secret: Uint8Array }[] = [];
   try {
@@ -46,9 +57,41 @@ export function createTicketCentralIntakeService(input: {
     && Number.isSafeInteger(input.maxRequestAgeMs) && input.maxRequestAgeMs > 0 && input.maxRequestAgeMs <= 3600000;
   const now = input.now ?? (() => new Date());
   const nextId = input.nextId ?? randomUUID;
+  const confirmation = input.confirmation && input.confirmation.key.byteLength >= 32 ? input.confirmation : null;
+  const hashes = confirmation ? inquiryCodeHashes(confirmation.key) : null;
+  const later = (from: Date, ms: number) => new Date(from.getTime() + ms).toISOString();
+
+  /** Email the code. A failed send is reported to the browser, which can ask for another. */
+  async function sendCode(email: string, publicReference: string, code: string, intakeId: string): Promise<boolean> {
+    if (!confirmation) return false;
+    const message = inquiryCodeEmail({ code, publicReference, confirmUrl: inquiryConfirmUrl(confirmation.webOrigin, intakeId, code) });
+    try { await confirmation.mailer.sendContent(email, message.subject, message.text, `inquiry-code-${randomUUID()}`); return true; }
+    catch { return false; }
+  }
+
+  /** A new code for an unconfirmed inquiry, optionally to a corrected address. */
+  async function reissue(token: string, email: string | null): Promise<{ email: string; emailSent: boolean }> {
+    if (!confirmation || !hashes) throw new PublicTicketIntakeError('confirmation_unavailable');
+    if (email !== null && confirmation.mailer.canSendTo?.(email) === false) throw new PublicTicketIntakeError('invalid_request');
+    const instant = now();
+    const code = newInquiryCode();
+    let result: CentralIntakeReissueOutcome | undefined;
+    try {
+      result = await input.store.reissueCode?.({ organizationKey: input.organizationKey, browserTokenHash: hashes.token(token),
+        codeHash: id => hashes.code(id, code), email, occurredAt: instant.toISOString(),
+        codeExpiresAt: later(instant, INQUIRY_CODE_POLICY.codeTtlMs), limits: INQUIRY_CODE_POLICY });
+    } catch { throw new PublicTicketIntakeError('unavailable'); }
+    if (!result || result === 'unavailable') throw new PublicTicketIntakeError('confirmation_unavailable');
+    if (result === 'limit') throw new PublicTicketIntakeError('resend_limit');
+    if (result.kind === 'wait') throw new PublicTicketIntakeError('resend_wait', result.retryAfterSeconds);
+    return { email: result.email, emailSent: await sendCode(result.email, result.publicReference, code, result.intakeId) };
+  }
+  const tokenSchema = z.string().min(20).max(200).regex(/^[A-Za-z0-9_-]+$/);
 
   return {
-    async submit(raw: unknown, request: PublicTicketIntakeRequestContext): Promise<{ received: true; publicReference: string }> {
+    async submit(raw: unknown, request: PublicTicketIntakeRequestContext): Promise<{
+      received: true; publicReference: string; confirmation?: InquiryConfirmationReceipt;
+    }> {
       if (!configured) throw new PublicTicketIntakeError('unavailable');
       if (!request || typeof request.origin !== 'string' || typeof request.remoteAddress !== 'string'
         || request.origin.length < 1 || request.origin.length > 2048 || request.remoteAddress.length < 1
@@ -78,9 +121,53 @@ export function createTicketCentralIntakeService(input: {
       }));
       const id = nextId();
       const publicReference = `INQ-${createHash('sha256').update(`${input.organizationKey}:${id}`).digest('hex').slice(0, 32).toUpperCase()}`;
-      const outcome = await input.store.submit(input.organizationKey, id, publicReference, parsed, fingerprints, occurredAt);
+      // Confirm by code only when a code can actually be emailed to this address.
+      const token = confirmation && hashes && (confirmation.mailer.canSendTo?.(parsed.email) ?? true) ? newBrowserToken() : null;
+      const code = token ? newInquiryCode() : null;
+      const seed = token && code && hashes ? {
+        browserTokenHash: hashes.token(token), codeHash: (intakeId: string) => hashes.code(intakeId, code),
+        codeExpiresAt: later(occurred, INQUIRY_CODE_POLICY.codeTtlMs), expiresAt: later(occurred, INQUIRY_CODE_POLICY.inquiryTtlMs),
+      } : undefined;
+      const outcome = await input.store.submit(input.organizationKey, id, publicReference, parsed, fingerprints, occurredAt, seed);
       if (outcome.kind === 'conflict') throw new PublicTicketIntakeError('operation_conflict');
-      return { received: true, publicReference: outcome.publicReference };
+      if (!token || !code || outcome.status !== 'unconfirmed') return { received: true, publicReference: outcome.publicReference };
+      // A retry keeps the code already sent; only a new inquiry gets its first code now.
+      const emailSent = outcome.created ? await sendCode(outcome.email, outcome.publicReference, code, outcome.intakeId) : true;
+      return { received: true, publicReference: outcome.publicReference, confirmation: { token, email: outcome.email, emailSent } };
+    },
+
+    /** The sender's code, typed on the inquiry page (with its token) or from the email link (with the inquiry's id). */
+    async confirm(raw: unknown): Promise<{ confirmed: true; publicReference: string }> {
+      if (!confirmation || !hashes || !input.store.confirmEmail) throw new PublicTicketIntakeError('confirmation_unavailable');
+      const parsed = z.object({ schemaVersion: z.literal(1), code: z.string().regex(/^\d{6}$/),
+        token: tokenSchema.optional(), inquiry: z.string().min(1).max(200).optional() }).strict().safeParse(raw);
+      if (!parsed.success || Boolean(parsed.data.token) === Boolean(parsed.data.inquiry)) throw new PublicTicketIntakeError('invalid_request');
+      const { code, token, inquiry } = parsed.data;
+      let result: CentralIntakeConfirmOutcome;
+      try {
+        result = await input.store.confirmEmail({ organizationKey: input.organizationKey,
+          lookup: token ? { browserTokenHash: hashes.token(token) } : { intakeId: inquiry! },
+          codeHash: intakeId => hashes.code(intakeId, code), occurredAt: now().toISOString(),
+          maxFailedAttempts: INQUIRY_CODE_POLICY.maxFailedAttempts });
+      } catch { throw new PublicTicketIntakeError('unavailable'); }
+      if (result === 'wrong_code') throw new PublicTicketIntakeError('code_invalid');
+      if (result === 'locked') throw new PublicTicketIntakeError('code_locked');
+      if (result === 'code_expired') throw new PublicTicketIntakeError('code_expired');
+      if (result === 'unavailable') throw new PublicTicketIntakeError('confirmation_unavailable');
+      return { confirmed: true, publicReference: result.publicReference };
+    },
+
+    async resendCode(raw: unknown): Promise<{ email: string; emailSent: boolean }> {
+      const parsed = z.object({ schemaVersion: z.literal(1), token: tokenSchema }).strict().safeParse(raw);
+      if (!parsed.success) throw new PublicTicketIntakeError('invalid_request');
+      return reissue(parsed.data.token, null);
+    },
+
+    /** The sender fixes a mistyped address before confirming; a new code goes to the new address. */
+    async changeEmail(raw: unknown): Promise<{ email: string; emailSent: boolean }> {
+      const parsed = z.object({ schemaVersion: z.literal(1), token: tokenSchema, email: z.string().trim().max(254).email() }).strict().safeParse(raw);
+      if (!parsed.success) throw new PublicTicketIntakeError('invalid_request');
+      return reissue(parsed.data.token, parsed.data.email.toLowerCase());
     },
 
     async listPending(workspaceId: string, subject: TicketSubject, raw: { after?: unknown; limit?: unknown; filter?: unknown; client?: unknown }) {
