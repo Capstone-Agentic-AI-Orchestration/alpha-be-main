@@ -1276,6 +1276,7 @@ ${instructions}${remoteSection}${hostingSection}`;
           verificationEvidence: {
             status: verification.status,
             missingScripts: verification.missingScripts,
+            ...(verification.refusal ? { refusal: verification.refusal } : {}),
             preparation: verification.preparation ? {
               display: verification.preparation.command.display,
               exitCode: verification.preparation.exitCode,

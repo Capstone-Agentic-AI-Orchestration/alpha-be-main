@@ -61,6 +61,13 @@ describe('orchestration recovery classification and report retry', () => {
     })).toBe('workspace');
   });
 
+  it('classifies a bounded verification preflight refusal as configuration, not project-code repair', () => {
+    expect(classifyRecoveryCategory({
+      reason: 'Alpha refused bounded verification during script preflight. No check commands ran.',
+      taskKind: 'backend', hasTask: true, hasReportError: false, finalValidation: false
+    })).toBe('configuration');
+  });
+
   it('redacts credentials and local paths from chat-safe recovery details', () => {
     const safe = safeRecoverySummary('Request failed for https://builder:supersecret@example.test/api with Authorization: Bearer ghp_12345678901234567890 at C:\\Users\\Francis\\repo');
     expect(safe).not.toContain('supersecret');

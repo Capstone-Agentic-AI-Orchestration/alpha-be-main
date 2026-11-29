@@ -24,8 +24,20 @@ const ERROR_PATTERNS: readonly RegExp[] = [
 ];
 const isErrorLine = (line: string) => ERROR_PATTERNS.some(pattern => pattern.test(line.trim()));
 const NOISE = /npm warn|deprecated|ts-jest\[config\] \(WARN\)|ExperimentalWarning|^\s*$/i;
+const TOOL_OUTPUT = /^\s*\[Tool (?:Call|Result)\]/i;
+const STRUCTURED_OUTPUT = /^\s*(?:\{\s*"(?:content|structured_content|status|commands|summary)"|\[\s*\{)/i;
 // eslint-disable-next-line no-control-regex
 const ANSI = /\u001b\[[0-9;]*m/g;
+
+/** Short human-readable log context; tool protocol envelopes are not failure evidence. */
+export function readableFailureContext(logs: readonly string[], maxChars = 1_200): string {
+  const lines = logs.filter(raw => {
+    const line = raw.trim();
+    return line && !TOOL_OUTPUT.test(line) && !STRUCTURED_OUTPUT.test(line) && !NOISE.test(line);
+  });
+  const tail = lines.slice(-8).map(line => line.length > 300 ? line.slice(0, 300) + '…' : line).join('\n');
+  return tail.length > maxChars ? tail.slice(-maxChars).trimStart() : tail;
+}
 
 function failingCommandLines(logs: readonly string[]): Map<string, string[]> {
   const lines = new Map<string, string[]>();
