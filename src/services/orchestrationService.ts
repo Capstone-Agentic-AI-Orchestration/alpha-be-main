@@ -42,8 +42,8 @@ import {
   ALPHA_ORCHESTRATION_MAX_COST_USD,
   ALPHA_ORCHESTRATION_MAX_TOKENS
 } from '../config/env.js';
-import { AUTO_REPAIR_ATTEMPT_LIMIT, MAX_REPAIR_ATTEMPTS_PER_EPISODE, MAX_RECOVERY_GUIDANCE_CHARS, MAX_REPORT_FORMAT_CORRECTIONS, hasRepeatedRecoveryFailure, reportFormatCorrectionCount, safeRecoveryGuidance, workAttemptCount, totalWorkAttemptCount } from './orchestrationRecoveryPolicy.js';
-import { verificationFailureEvidence } from './verificationEvidence.js';
+import { AUTO_REPAIR_ATTEMPT_LIMIT, MAX_REPAIR_ATTEMPTS_PER_EPISODE, MAX_RECOVERY_GUIDANCE_CHARS, MAX_REPORT_FORMAT_CORRECTIONS, hasRepeatedRecoveryFailure, reportFormatCorrectionCount, safeRecoveryGuidance, safeRecoverySummary, workAttemptCount, totalWorkAttemptCount } from './orchestrationRecoveryPolicy.js';
+import { readableFailureContext, verificationFailureEvidence } from './verificationEvidence.js';
 
 // The reviewer reads every accepted patch in one prompt, sent through stdin. 64 KiB
 // stopped a first feature build on a starter project (72 KB of real code), so the
@@ -135,7 +135,7 @@ export function describeRunnerFailure(run: Pick<PrototypeRun, 'activities' | 'te
   const errors = activities.filter(item => item.kind === 'error').map(item => item.message ?? '');
   const ranOutOfTime = [...errors, ...logs.slice(-10)].some(line => /timed? ?out/i.test(line));
   const lastUpdate = [...activities].reverse().find(item => item.kind === 'assistant' && item.message?.trim() && !item.message.trim().startsWith('{'))?.message?.trim();
-  const readable = logs.slice(-30)
+  const readable = logs.slice(-30).filter(line => !/^\s*\[Tool Result\]/i.test(line))
     .filter(line => line.trim() && !/(?:^|\[)T?ool Call\]|^\s*[{[]"|^\s*@'|"command"\s*:/.test(line))
     .map(line => line.length > 300 ? line.slice(0, 300) + '…' : line);
   const tail = readable.slice(-8).join('\n').slice(-1_200);
@@ -1251,17 +1251,20 @@ export class OrchestrationService {
       if (snapshot.run.status !== 'executing' || snapshot.run.currentTaskId !== task.id ||
           attempt.status !== 'running' || attempt.prototypeRunId !== run.id) return snapshot;
       const failedStage = run.stages.find(stage => stage.status === 'failed');
+      const verificationRefusal = run.verificationEvidence?.refusal;
       const isVerificationFailure = failedStage?.id === 'tests'
         && (run.verificationEvidence?.status === 'failed' || /verification failed|could not prepare .*dependencies/i.test(run.testSummary ?? ''));
       const isRepairableImplementationFailure = failedStage?.id === 'implementation' && isImplementationTask(task.kind) &&
         !NON_REPAIRABLE_AGENT_FAILURE.test(failedStage.logs.slice(-30).join('\n'));
       // The failing commands' error lines, first, so the repair sees them before any noise is cut.
-      const verificationOutput = failedStage ? verificationFailureEvidence(failedStage.logs) || failedStage.logs.slice(-30).join('\n').slice(-1_600) : '';
-      const reason = isVerificationFailure
+      const verificationOutput = failedStage ? verificationFailureEvidence(failedStage.logs) || readableFailureContext(failedStage.logs, 1_600) : '';
+      const reason = verificationRefusal
+        ? `Alpha refused bounded verification during script preflight. No check commands ran. This is a verification configuration issue, not a code failure. ${safeRecoverySummary(verificationRefusal.message)}`
+        : isVerificationFailure
         ? [run.testSummary || 'The repository verification check failed.', verificationOutput].filter(Boolean).join('\n')
         : describeRunnerFailure(run, failedStage?.logs ?? []);
       return this.failActiveAttempt(snapshot, task.id, attempt.id, reason,
-        (isVerificationFailure || isRepairableImplementationFailure || /Process timed out/i.test(run.testSummary ?? '')) && isImplementationTask(task.kind));
+        !verificationRefusal && (isVerificationFailure || isRepairableImplementationFailure || /Process timed out/i.test(run.testSummary ?? '')) && isImplementationTask(task.kind));
     }));
   }
 

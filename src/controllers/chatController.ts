@@ -2,7 +2,7 @@ import { chatBuildDecisionSchema } from '../services/chatBuildDecision.js';
 import { Request, Response, Router } from 'express';
 import { route } from './asyncRoute.js';
 import { agentStore, chatStore, issueStore, projectStore } from '../store/stores.js';
-import { isAskThreadId, isBoardThreadId } from '../services/boardThreads.js';
+import { isAskThreadId } from '../services/boardThreads.js';
 import { ensureBoardThread } from '../services/boardThreadService.js';
 import { chatService, ChatRouteError, MAX_CHAT_SKILLS } from '../services/chatService.js';
 import { sqliteService } from '../services/sqliteService.js';
@@ -86,8 +86,9 @@ chatRouter.get('/chat/threads', route(async (req: Request, res: Response) => {
     workspaceRegistry.scope(
       'chat_threads',
       (await chatStore().listThreads(req.workspace!.workspaceId, req.workspace!.userId))
-        // Task build and Ask Alpha conversations belong to the board, not the Chat list.
-        .filter(thread => !isBoardThreadId(thread.id)),
+        // Build conversations are first-class chats; only the board's answer-only Ask Alpha
+        // thread stays out of the ordinary conversation list.
+        .filter(thread => !isAskThreadId(thread.id)),
       req.workspace!.workspaceId
     )
   );

@@ -6,8 +6,8 @@ import path from 'node:path';
 
 /**
  * The board's private conversations: one per task for builds, one per project
- * for Ask Alpha. They stay private to their owner, stay out of the Chat list,
- * are idempotent, and Ask Alpha never starts a build.
+ * for Ask Alpha. Task build threads are visible in Chat; Ask Alpha stays out
+ * of the ordinary list. Both stay private to their owner and are idempotent.
  *
  * A developer, because on main only developers hold chat permissions; board
  * builds keep that rule.
@@ -150,7 +150,7 @@ describe('POST /projects/:projectId/board-thread', () => {
     expect(second.body.id).toBe(first.body.id);
   });
 
-  it('keeps board threads out of the Chat list while their messages stay readable to the owner', async () => {
+  it('shows private task build chats in Chat and keeps Ask Alpha out of the list', async () => {
     const { app } = await startApi();
     const { project, issue } = await seedTask((await import('../services/sqliteService.js')).sqliteService);
     await call(app, 'POST', '/api/chat/threads', { id: 'th-visible', title: 'Visible chat' });
@@ -158,7 +158,9 @@ describe('POST /projects/:projectId/board-thread', () => {
     const ask = await call(app, 'POST', '/api/projects/' + project.id + '/board-thread', {});
 
     const list = await call(app, 'GET', '/api/chat/threads');
-    expect(list.body.map((thread: any) => thread.id)).toEqual(['th-visible']);
+    expect(list.body.map((thread: any) => thread.id)).toContain('th-visible');
+    expect(list.body.map((thread: any) => thread.id)).toContain(task.body.id);
+    expect(list.body.map((thread: any) => thread.id)).not.toContain(ask.body.id);
     expect((await call(app, 'GET', '/api/chat/threads/' + task.body.id + '/messages')).status).toBe(200);
     expect(ask.body.id).toMatch(/^task-ask-/);
   });

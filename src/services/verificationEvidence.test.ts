@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { verificationFailureEvidence } from './verificationEvidence.js';
+import { readableFailureContext, verificationFailureEvidence } from './verificationEvidence.js';
 
 const install = 'npm ci --no-audit --no-fund --prefer-offline';
 const logs = [
@@ -40,5 +40,15 @@ describe('what a repair attempt is told about a failed check', () => {
     const evidence = verificationFailureEvidence(['$ npm run test (exit 1)', '[npm run test] something odd happened']);
     expect(evidence).toBe('npm run test failed:\n  something odd happened');
     expect(verificationFailureEvidence(['$ npm run test (exit 0)', '[npm run test] fine'])).toBe('');
+  });
+
+  it('omits raw tool-result envelopes from human failure context', () => {
+    const text = readableFailureContext([
+      '[Tool Result] {"content":[{"type":"text","text":"opaque payload"}],"structured_content":null}',
+      'Alpha refused bounded verification during script preflight.',
+      '{"commands":[],"missingScripts":[]}'
+    ]);
+    expect(text).toBe('Alpha refused bounded verification during script preflight.');
+    expect(text).not.toContain('structured_content');
   });
 });

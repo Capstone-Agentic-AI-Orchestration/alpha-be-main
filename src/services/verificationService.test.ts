@@ -170,4 +170,15 @@ describe('verificationService', () => {
     expect(result.summary).toContain('No configured verification commands');
     expect(spawnProcess).not.toHaveBeenCalled();
   });
+
+  it('records a bounded script-policy refusal separately and does not start commands', async () => {
+    const cwd = fixture({ test: 'npm run test' });
+
+    const result = await runVerification({ runId: 'run-refused', cwd });
+
+    expect(result.status).toBe('failed');
+    expect(result.refusal).toMatchObject({ code: 'bounded_script_policy', phase: 'preflight', scripts: ['test'] });
+    expect(result.summary).toContain('No repository check commands were started.');
+    expect(spawnProcess).not.toHaveBeenCalled();
+  });
 });

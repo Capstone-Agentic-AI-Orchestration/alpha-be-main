@@ -619,6 +619,45 @@ describe('deterministic orchestration orchestrator', () => {
     expect(snapshot.run.stoppedReason).toContain('Review the latest failure details');
   });
 
+  it('does not spend code-repair attempts on a bounded verification preflight refusal', async () => {
+    directory = fs.mkdtempSync(path.join(os.tmpdir(), 'alpha-orchestration-verification-refusal-'));
+    store = new SQLiteService({ dbPath: path.join(directory, 'alpha.db'), seedDefaults: false });
+    const launches: OrchestrationLaunchRequest[] = [];
+    const orchestrator = new OrchestrationService(store, {
+      async launch(request) { launches.push(request); return { prototypeRunId: `prototype-${request.attemptId}` }; }
+    });
+    const input = {
+      workspaceId: 'workspace-test', projectId: 'project-test', issueId: 'issue-test', repository: 'example/tasks',
+      requestKey: 'request-verification-refusal', requestFingerprint: 'fingerprint-verification-refusal', createdBy: 'user-test',
+      executorId: 'desktop-test', eligibleAgents: [{ id: 'backend-agent', role: 'Backend Agent' }] as const, plan
+    };
+
+    let snapshot = await startAndApprove(orchestrator, input);
+    const first = launches[0];
+    snapshot = (await orchestrator.handleRunnerFailed({
+      id: `prototype-${first.attemptId}`, workspaceId: input.workspaceId,
+      orchestrationRunId: snapshot.run.id, orchestrationTaskId: first.taskId,
+      orchestrationAttemptId: first.attemptId, status: 'failed',
+      testSummary: 'Alpha refused bounded verification before running checks.',
+      verificationEvidence: {
+        status: 'failed', missingScripts: [], commands: [],
+        refusal: { code: 'bounded_script_policy', phase: 'preflight', message: 'Cyclic test script reference.', scripts: ['test'] }
+      },
+      stages: [{ id: 'tests', status: 'failed', logs: [
+        'Alpha refused bounded verification before running checks.',
+        '[Tool Result] {"content":[{"text":"large raw payload"}],"structured_content":null}'
+      ] }]
+    } as any))!;
+
+    expect(snapshot.run.status).toBe('blocked');
+    expect(snapshot.tasks.find(task => task.id === first.taskId)?.attemptCount).toBe(1);
+    expect(launches).toHaveLength(1);
+    const failure = snapshot.attempts.find(attempt => attempt.id === first.attemptId)?.failureReason ?? '';
+    expect(failure).toContain('verification configuration issue');
+    expect(failure).not.toContain('structured_content');
+    expect(failure).not.toContain('large raw payload');
+  });
+
   it('cancels the orchestration and ignores completion after cancellation', async () => {
     directory = fs.mkdtempSync(path.join(os.tmpdir(), 'alpha-orchestration-cancel-event-'));
     store = new SQLiteService({ dbPath: path.join(directory, 'alpha.db'), seedDefaults: false });

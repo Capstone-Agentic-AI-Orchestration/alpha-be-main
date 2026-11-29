@@ -186,7 +186,7 @@ orchestrationRouter.get('/issues/build-status', desktopOnly, route(async (req: R
       const latestRequest = [...requests].reverse().find(item => item.issueId === issue.id && item.ownerId === req.workspace!.userId);
       const request = latestRequest && !['accepted', 'cancelled'].includes(latestRequest.status) ? latestRequest : undefined;
       return { ...(build ?? { issueId: issue.id, projectId: issue.projectId, runId: '', status: 'none', updatedAt: issue.updatedAt }),
-        blocker, request: request ? { id: request.id, status: request.status, reason: request.reason } : undefined,
+        blocker, request: request ? { id: request.id, status: request.status, reason: request.reason, threadId: request.threadId } : undefined,
         fresh: true, observedAt: new Date().toISOString() };
     });
   });

@@ -437,6 +437,8 @@ export interface RunUsage {
 export interface RunVerificationEvidence {
   status: 'passed' | 'failed' | 'skipped' | 'cancelled';
   missingScripts: string[];
+  /** Structured preflight refusal: no repository check command was started. */
+  refusal?: { code: 'bounded_script_policy'; phase: 'preflight'; message: string; scripts: string[] };
   preparation?: {
     display: string;
     exitCode: number | null;

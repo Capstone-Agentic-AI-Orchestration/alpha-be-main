@@ -32,6 +32,8 @@ export interface VerificationResult {
   preparation?: VerificationCommandResult;
   /** Requested scripts missing from the repository manifest, never treated as passed. */
   missingScripts: string[];
+  /** A safety preflight declined to start checks; this is distinct from a command failing. */
+  refusal?: { code: 'bounded_script_policy'; phase: 'preflight'; message: string; scripts: string[] };
   summary: string;
 }
 
@@ -180,7 +182,12 @@ export async function runVerification(options: {
   }
   const problems = commands.map(command => verificationScriptProblem(scripts, command.script, undefined, undefined, options.cwd)).filter(Boolean);
   if (problems.length) {
-    return { status: 'failed', commands: [], missingScripts, summary: 'Bounded verification refused: ' + problems.join(' ') };
+    const message = problems.join(' ');
+    return {
+      status: 'failed', commands: [], missingScripts,
+      refusal: { code: 'bounded_script_policy', phase: 'preflight', message, scripts: commands.map(command => command.script) },
+      summary: `Alpha refused bounded verification before running checks: ${message} No repository check commands were started.`
+    };
   }
 
   let preparation: VerificationCommandResult | undefined;
