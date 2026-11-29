@@ -9,6 +9,7 @@ import { runWithWorkspace } from './workspaceContext.js';
 import type { Issue, IssueStatus } from '../models/index.js';
 import { BOARD_SHARE_WARNING, shareCard, shareCardForReply } from './boardShareQueue.js';
 import { isManagedTask } from './managedTaskExecution.js';
+import { assigneeChangeRefusal, sameLogin, type TaskActor } from './taskAssignment.js';
 
 /**
  * The board's card rules, in one place.
@@ -187,14 +188,37 @@ async function issueParentError(
 }
 
 /**
+ * Who may set a card's assignee: project managers and admins anyone, others
+ * only themselves on an unassigned card, or clearing their own. On the cloud,
+ * where the member list is complete, a new assignee must be an active member;
+ * a desktop's local list may hold only its own person, so it relies on the
+ * board offering members only.
+ */
+async function checkAssignee(workspaceId: string, actor: TaskActor | undefined, current: unknown, next: unknown): Promise<void> {
+  if (!actor) return;
+  const refusal = assigneeChangeRefusal(actor, current, next);
+  if (refusal) throw new BoardRuleError(refusal, 403);
+  const target = typeof next === 'string' ? next.trim() : '';
+  if (!IS_CLOUD || !target || sameLogin(target, current)) return;
+  const members = await workspaceRegistry.listMembers(workspaceId);
+  if (!members.some(member => member.status === 'active' && member.role !== 'client' && sameLogin(member.userId, target))) {
+    throw new BoardRuleError(`${target} is not an active member of this workspace.`, 400);
+  }
+}
+
+/**
  * Check and normalise a new card. The caller has already checked that the
  * project is one the caller may use. Identifier and comments are the
- * daemon's, never the caller's.
+ * daemon's, never the caller's. With an actor, the assignee is checked too.
  */
-export async function prepareCardCreate(workspaceId: string, body: Record<string, any>): Promise<Record<string, any>> {
+export async function prepareCardCreate(workspaceId: string, body: Record<string, any>, actor?: TaskActor): Promise<Record<string, any>> {
   const { identifier: _ignored, comments: _alsoIgnored, ...rest } = body ?? {};
   if (rest.assignedSquadId) throw new BoardRuleError(SQUADS_REMOVED, 410);
   delete rest.assignedSquadId;
+  if (has(rest, 'assignedHuman')) {
+    await checkAssignee(workspaceId, actor, undefined, rest.assignedHuman);
+    rest.assignedHuman = typeof rest.assignedHuman === 'string' && rest.assignedHuman.trim() ? rest.assignedHuman.trim() : undefined;
+  }
   if (!rest.projectId || typeof rest.projectId !== 'string') {
     throw new BoardRuleError('A project is required for a task in this workspace.', 400);
   }
@@ -262,8 +286,12 @@ export async function createCard(
  * checked access to the card's project and, when the card moves, to the new
  * project.
  */
-export async function prepareCardUpdate(workspaceId: string, before: Issue, body: Record<string, any>): Promise<Record<string, any>> {
+export async function prepareCardUpdate(workspaceId: string, before: Issue, body: Record<string, any>, actor?: TaskActor): Promise<Record<string, any>> {
   const updates: Record<string, any> = body && typeof body === 'object' ? body : {};
+  if (has(updates, 'assignedHuman')) {
+    await checkAssignee(workspaceId, actor, before.assignedHuman, updates.assignedHuman);
+    if (typeof updates.assignedHuman === 'string') updates.assignedHuman = updates.assignedHuman.trim();
+  }
   if (has(updates, 'dueDate')) {
     const dueDateError = issueDueDateError(updates.dueDate);
     if (dueDateError) throw new BoardRuleError(dueDateError, 400);

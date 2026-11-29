@@ -5,6 +5,8 @@ import {
 } from '../services/boardRunService.js';
 import { runWithWorkspace } from '../services/workspaceContext.js';
 import { workspaceRegistry } from '../services/workspaceRegistry.js';
+import { buildAssignmentRefusal } from '../services/taskAssignment.js';
+import { issueStore } from '../store/stores.js';
 import { route } from './asyncRoute.js';
 import { desktopOnly } from './desktopOnly.js';
 import { requireProjectWorkspace, requireWorkspaceCapability } from './workspaceContext.js';
@@ -45,6 +47,13 @@ boardRunRouter.post('/projects/:projectId/board-runs', desktopOnly, route(async 
       || issueIds.some(id => typeof id !== 'string') || typeof maxTasks !== 'number' || typeof preApprovePlans !== 'boolean'
       || !limitOk(maxTokens) || !limitOk(maxCostUsd)) {
     return res.status(400).json({ error: `Send the chat, 1 to ${BOARD_RUN_MAX_TASKS} tasks, a task limit, optional token and cost limits, and whether plans are approved up front.` });
+  }
+  // A run builds only tasks assigned to the person starting it.
+  const tasks = await issueStore().list(req.workspace!.workspaceId);
+  for (const id of issueIds as string[]) {
+    const task = tasks.find(item => item.id === id && item.projectId === req.params.projectId);
+    const notYours = task ? buildAssignmentRefusal(task, req.workspace!.userId) : null;
+    if (notYours) return res.status(403).json({ error: notYours });
   }
   try {
     const run = await runWithWorkspace(req.workspace!.workspaceId, () => startBoardRun({

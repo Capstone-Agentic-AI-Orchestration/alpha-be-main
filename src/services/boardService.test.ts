@@ -59,6 +59,20 @@ describe('board card rules', () => {
     await expect(prepareCardUpdate('ws', card, { status: 'in_progress' })).resolves.toMatchObject({ status: 'in_progress' });
   });
 
+  it('lets a project manager assign anyone, and a developer only take an open card or release their own', async () => {
+    const pm = { login: 'lead', role: 'pm' as const };
+    const dev = { login: 'Lloyd1020', role: 'dev' as const };
+    await expect(prepareCardUpdate('ws', { ...card, assignedHuman: 'ana' }, { assignedHuman: 'ben' }, pm)).resolves.toMatchObject({ assignedHuman: 'ben' });
+    await expect(prepareCardUpdate('ws', card, { assignedHuman: ' lloyd1020 ' }, dev)).resolves.toMatchObject({ assignedHuman: 'lloyd1020' });
+    await expect(prepareCardUpdate('ws', { ...card, assignedHuman: 'Lloyd1020' }, { assignedHuman: '' }, dev)).resolves.toMatchObject({ assignedHuman: '' });
+    await expect(prepareCardUpdate('ws', { ...card, assignedHuman: 'ana' }, { assignedHuman: 'Lloyd1020' }, dev)).rejects.toMatchObject({ status: 403 });
+    await expect(prepareCardUpdate('ws', card, { assignedHuman: 'ana' }, dev)).rejects.toMatchObject({ status: 403 });
+    await expect(prepareCardCreate('ws', { projectId: 'project-1', title: 'New', assignedHuman: 'ana' }, dev)).rejects.toMatchObject({ status: 403 });
+    await expect(prepareCardCreate('ws', { projectId: 'project-1', title: 'New', assignedHuman: 'ana' }, pm)).resolves.toMatchObject({ assignedHuman: 'ana' });
+    // Other edits by a developer on someone else's card are unaffected.
+    await expect(prepareCardUpdate('ws', { ...card, assignedHuman: 'ana' }, { assignedHuman: 'ana', title: 'Renamed' }, dev)).resolves.toMatchObject({ title: 'Renamed' });
+  });
+
   it('never files a build card on GitHub because it moved, but keeps one already there in step', () => {
     const build = { ...card, labels: ['alpha:chat-build', 'alpha:task-orchestration'] } as Issue;
     expect(publishesNothing(build)).toBe(true);

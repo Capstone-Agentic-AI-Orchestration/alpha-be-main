@@ -21,6 +21,7 @@ import { IS_CLOUD } from '../config/env.js';
 import { supabaseService } from '../services/supabaseService.js';
 import { retryChatSync } from '../services/chatSyncService.js';
 import { chatAttachmentService, MAX_CHAT_ATTACHMENT_BYTES } from '../services/chatAttachmentService.js';
+import { buildAssignmentRefusal } from '../services/taskAssignment.js';
 import { currentUsageEntries } from '../services/chatUsage.js';
 import { MEMORY_LIMITS } from '../config/constants.js';
 
@@ -582,9 +583,13 @@ chatRouter.post('/chat/messages', desktopOnly, async (req: Request, res: Respons
     }
     const scopedProjectId = existingThread?.projectId ?? projectId ?? undefined;
     if (scopedProjectId && !requireProjectWorkspace(req, res, scopedProjectId)) return;
+    /** Why this caller may not build the attached task: only its assignee may. */
+    let taskBuildRefusal: string | null = null;
     if (issueId) {
       if (!scopedProjectId) return res.status(400).json({ error: "Choose the task's project before starting its build" });
       if (!requireEntityWorkspace(req, res, 'issues', issueId)) return;
+      const task = await issueStore().get(req.workspace!.workspaceId, issueId);
+      taskBuildRefusal = task ? buildAssignmentRefusal(task, req.workspace!.userId) : null;
     }
     if (existingThread && !existingThread.projectId && scopedProjectId) {
       const scopedThread = sqliteService.setChatThreadProject(threadId, scopedProjectId);
@@ -605,7 +610,7 @@ chatRouter.post('/chat/messages', desktopOnly, async (req: Request, res: Respons
     const override = parseChatOverride(content).override;
     const askThread = isAskThreadId(threadId);
     if (askThread && (intent === 'build' || override === 'build' || issueId || decision)) {
-      return res.status(400).json({ error: 'Ask Alpha answers questions only. Start a build from a task card.' });
+      return res.status(400).json({ error: 'Ask Alpha answers questions only. Start a build from the task in chat.' });
     }
     /**
      * The board tasks an Ask Alpha question is about. The Orchestrator reads
@@ -631,6 +636,7 @@ chatRouter.post('/chat/messages', desktopOnly, async (req: Request, res: Respons
     if (forcedBuild && !workspaceRegistry.can(req.workspace!.role, 'agent.run')) {
       return res.status(403).json({ error: 'Your workspace role cannot start builds. Ask a developer or admin to run this task.' });
     }
+    if (forcedBuild && taskBuildRefusal) return res.status(403).json({ error: taskBuildRefusal });
     const buildRequest = isInternal && forcedBuild
       ? { context: req.workspace!, repositories: requestedRepositories, issueId: issueId || undefined }
       : undefined;
@@ -638,7 +644,8 @@ chatRouter.post('/chat/messages', desktopOnly, async (req: Request, res: Respons
       ? {
           context: req.workspace!,
           repositories: requestedRepositories,
-          canBuild: workspaceRegistry.can(req.workspace!.role, 'agent.run'),
+          // Alpha still answers about someone else's task, but does not build it.
+          canBuild: workspaceRegistry.can(req.workspace!.role, 'agent.run') && !taskBuildRefusal,
           answerOnly,
           ...(askScope ? { scopeIssueIds: askScope } : {}),
           // A task handed over from the board: Alpha answers about it, and builds it in place if it decides to build.

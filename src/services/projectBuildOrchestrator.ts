@@ -1,4 +1,5 @@
 import { featureSpecSourceHash, plannerRequirementsFromSpec, specPlanningBrief } from './featureSpecContract.js';
+import { buildAssignmentRefusal } from './taskAssignment.js';
 import { sameRepository } from '../utils/repositoryName.js';
 import { manualChecklistRequirements } from './issueChecklist.js';
 import { boardCardSpec, isBuildRecord, selectBoardCards, type BoardCardSelection } from './boardCardBuild.js';
@@ -428,6 +429,9 @@ async function startOrchestratedProjectBuild(input: {
     if (issue.projectId !== project.id) return blocked('That issue is not part of this project. Open it from the project board and try again.', project, repository);
     if (issue.status === 'done') return blocked(`${issue.identifier} is already done. Reopen it before starting another build.`, project, repository);
     if (issue.archivedAt) return blocked(`${issue.identifier} is archived. Restore it to the board before starting a build.`, project, repository);
+    // Whoever a task is assigned to builds it, from chat, the board or a board run alike.
+    const notYours = buildAssignmentRefusal(issue, context.userId);
+    if (notYours) return blocked(notYours, project, repository);
   }
   // An approved feature spec fixes the requirements; a draft one does not guide the build.
   const specRecord = linkedIssueId && issue ? runWithWorkspace(workspaceId, () => sqliteService.getFeatureSpec(issue!.id)) : null;
@@ -714,7 +718,9 @@ async function startOrchestratedProjectBuild(input: {
         ...(fromBoard ? [] : ['', `Source conversation: ${input.threadId}`])
       ].join('\n'),
         status: 'todo', priority: 'medium',
-        labels: ['alpha:chat-build', 'alpha:task-orchestration', idempotencyLabel], createdBy: context.userId
+        labels: ['alpha:chat-build', 'alpha:task-orchestration', idempotencyLabel], createdBy: context.userId,
+        // The task a chat build files belongs to the person who started the build.
+        assignedHuman: context.userId
       });
       workspaceRegistry.bind('issues', issue.id, workspaceId);
       await shareCard(issue);
