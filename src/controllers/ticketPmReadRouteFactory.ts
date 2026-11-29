@@ -55,6 +55,8 @@ import { createPmClientRemovalRouter } from './clientRemovalController.js';
 import { ClientRemoval, type ClientIdentityRetirement } from '../services/clientRemoval.js';
 import { archiveProject } from '../services/projectArchiveService.js';
 import { projectStore } from '../store/stores.js';
+import { createPmNotificationRouter } from './pmNotificationController.js';
+import { PmNotifications } from '../services/pmNotifications.js';
 
 /**
  * Production composition for the existing PM Tickets page.
@@ -163,6 +165,8 @@ export function createTicketPmReadRouteBoundary(
       projects: projectStore, archive: archiveProject, identity: clientIdentity ?? null,
     }), relayRequest));
   }
+  // The PM bell's "client created their account" notices; before /:ticketId, which would read "notifications" as a ticket.
+  router.use(createPmNotificationRouter(new PmNotifications(db), relayRequest));
   router.use(createTicketQueueRouter(queue, relayRequest));
   router.use(createTicketReadRouter({ ...reads,
     async detail(target, subject) {

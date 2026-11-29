@@ -49,6 +49,8 @@ describe('PM read-only ticket route composition', () => {
     for (const routes of [readOnly, triage]) {
       expect(routes).toContain('/clients');
       expect(routes.indexOf('/clients')).toBeLessThan(routes.indexOf('/:ticketId'));
+      expect(routes.indexOf('/notifications')).toBeGreaterThan(-1);
+      expect(routes.indexOf('/notifications')).toBeLessThan(routes.indexOf('/:ticketId'));
     }
     expect(triage).not.toContain('/:ticketId/scope');
     expect(db.query).not.toHaveBeenCalled();
