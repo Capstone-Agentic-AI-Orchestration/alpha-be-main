@@ -7,6 +7,7 @@ import {
   FRONTEND_STACKS,
   MONOREPO_BACKEND_STACKS,
   MONOREPO_FRONTEND_STACKS,
+  SCAFFOLD_STYLINGS,
   SUPPORTED_STACKS
 } from '../services/scaffoldBuilder.js';
 import { getScaffoldOptions } from '../services/scaffoldOptions.js';
@@ -441,8 +442,9 @@ githubRouter.get('/github/scaffold-options', async (req: Request, res: Response)
  * POST /api/github/repos/scaffold
  *
  * Create an organization repository that starts with a project structure.
- * Body: { projectId, repoName, stack, org?, visibility?, shape?, includeDocker? }; a paired or
- * monorepo shape takes { frontendStack, backendStack } instead of `stack`.
+ * Body: { projectId, repoName, stack, org?, visibility?, shape?, includeDocker?, styling? }; a paired or
+ * monorepo shape takes { frontendStack, backendStack } instead of `stack`. `styling` is a frontend's
+ * baseline: tailwind (default) or css.
  *
  * The organization is resolved from the project, not from the caller: the first
  * repository may set it, every later one inherits it. `org` is required at this
@@ -452,7 +454,7 @@ githubRouter.get('/github/scaffold-options', async (req: Request, res: Response)
  */
 githubRouter.post('/github/repos/scaffold', async (req: Request, res: Response) => {
   if (!requireWorkspaceCapability(req, res, 'project.provision_repository')) return;
-  const { projectId, repoName, stack, org, visibility, shape, includeDocker, deploy, frontendStack, backendStack } =
+  const { projectId, repoName, stack, org, visibility, shape, includeDocker, deploy, frontendStack, backendStack, styling } =
     req.body ?? {};
   const paired = shape === 'paired';
   const monorepo = shape === 'monorepo';
@@ -484,6 +486,9 @@ githubRouter.post('/github/repos/scaffold', async (req: Request, res: Response) 
   if (visibility && !['private', 'public'].includes(visibility)) {
     return res.status(400).json({ error: 'visibility must be private or public.' });
   }
+  if (styling !== undefined && (typeof styling !== 'string' || !(SCAFFOLD_STYLINGS as string[]).includes(styling))) {
+    return res.status(400).json({ error: `"styling" must be one of: ${SCAFFOLD_STYLINGS.join(', ')}.` });
+  }
 
   if (!requireEntityWorkspace(req, res, 'projects', projectId)) return;
   const project = await projectStore().get(req.workspace!.workspaceId, projectId);
@@ -514,6 +519,7 @@ githubRouter.post('/github/repos/scaffold', async (req: Request, res: Response) 
       visibility: visibility ?? 'private',
       includeDocker: Boolean(includeDocker),
       workspaceId: req.workspace!.workspaceId,
+      ...(styling ? { styling } : {}),
       // Not the project's description: that is the team's ground rules for agents, often long and
       // never for clients, and it would land in the repository's description and README -- in public
       // repositories too. GitHub also refuses a multi-line description outright (422).

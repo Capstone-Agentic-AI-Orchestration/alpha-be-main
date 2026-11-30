@@ -34,6 +34,8 @@ export interface CreateScaffoldedRepoInput {
   repoShape?: string;
   includeDocker?: boolean;
   description?: string;
+  /** A frontend's styling baseline: tailwind (default) or css. Backend stacks ignore it. */
+  styling?: string;
   /** Defaults to repoName. Seeds the README title and package name. */
   serviceName?: string;
   /**
@@ -365,6 +367,7 @@ export async function createScaffoldedRepository(
     stack: canonicalStack,
     repoShape,
     includeDocker,
+    ...(input.styling ? { styling: input.styling } : {}),
     ...(description ? { description } : {})
   });
   // Also before GitHub: a repository that cannot get its CI is not created.
@@ -536,6 +539,7 @@ export async function createMonorepoRepository(input: CreateMonorepoInput): Prom
     frontendStack: input.frontendStack,
     backendStack: input.backendStack,
     includeDocker,
+    ...(input.styling ? { styling: input.styling } : {}),
     ...(description ? { description } : {})
   });
   const stacks: Record<MonorepoAppId, CanonicalStack> = {

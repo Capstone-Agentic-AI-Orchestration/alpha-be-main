@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { MONOREPO_APPS } from './monorepoLayout.js';
+import { designStackLines } from './designStack.js';
 
 const PLANNING_SKIPPED_DIRS = new Set(['.git', 'node_modules', '.next', 'dist', 'build', 'coverage', '.turbo', '.cache', 'out', 'vendor']);
 const SOURCE_FILE_PATTERN = /\.(?:[cm]?[jt]sx?|vue|svelte|py|go|rs|java|kt|swift|rb|php|cs|dart|sql|css|scss|html)$/i;
@@ -52,5 +53,9 @@ export function repositoryFileOverview(repositoryDir: string): string {
   const scaffoldNote = sourceFiles.length <= scaffoldLimit
     ? `\n\nThis repository looks like a starter scaffold: it has ${sourceFiles.length} application source ${sourceFileWord} (${sourceFiles.join(', ') || 'none'}). Plan to create the requested features. Do not assume existing screens, endpoints, API clients, data models, or workflows.`
     : '';
-  return `Repository files (${total} total, ${sourceFiles.length} application source files):\n${listed.join('\n')}${more}${monorepoNote}${scaffoldNote}`;
+  const design = designStackLines(repositoryDir);
+  const designNote = design.length
+    ? `\n\nStyling and motion, per web app (frontend tasks build with these, and name them in their acceptance criteria):\n${design.map(line => '- ' + line).join('\n')}`
+    : '';
+  return `Repository files (${total} total, ${sourceFiles.length} application source files):\n${listed.join('\n')}${more}${monorepoNote}${scaffoldNote}${designNote}`;
 }

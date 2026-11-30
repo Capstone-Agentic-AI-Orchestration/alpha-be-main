@@ -248,6 +248,20 @@ describe('official agent instruction upgrades', () => {
     expect(svc.getAgents().find(agent => agent.templateKey === 'github-finalization')).toMatchObject({ templateVersion: versionOf('github-finalization'), autonomyLevel: 'Supervised', skills: [], mcpServers: ['alpha-github'] });
     expect(svc.getAgents()).toHaveLength(11);
   });
+  it('upgrades an unedited v7 Frontend Agent to the design, motion and web research rules', async () => {
+    const first = await startDaemon(); first.close();
+    const db = new Database(dbPath());
+    db.prepare('UPDATE agents SET template_version = 7, system_prompt = ? WHERE template_key = ?').run(PREVIOUS_TEMPLATE_PROMPTS.frontend.at(-1), 'frontend');
+    const { id } = db.prepare('SELECT id FROM agents WHERE template_key = ?').get('frontend') as { id: string };
+    fs.rmSync(path.join(tmp, 'agents', id + '.md'), { force: true });
+    db.close();
+    const svc = await startDaemon();
+    const frontend = svc.getAgents().find(agent => agent.templateKey === 'frontend');
+    expect(frontend).toMatchObject({ templateVersion: 8 });
+    expect(frontend?.systemPrompt).toContain('prefers-reduced-motion');
+    expect(frontend?.systemPrompt).toContain('Never mix in a second styling system');
+    expect(frontend?.systemPrompt).toContain('package_info');
+  });
   /** Put three official agents back on version 1, the way an older install left them. */
   async function installWithV1Agents(edit: (agentsDir: string) => void) {
     const first = await startDaemon();

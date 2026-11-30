@@ -77,6 +77,26 @@ export function normalizeRepoShape(repoShape: string | null | undefined): Canoni
   }
 }
 
+/**
+ * How a new frontend is styled. The starter page used to be an unstyled <h1>, and the frontend
+ * agent, told to follow the existing design system and not to add dependencies, matched it with
+ * plain HTML. Every new frontend now starts from a real baseline: Tailwind CSS by default, or a
+ * plain stylesheet of design tokens. An existing repository keeps whatever it uses.
+ */
+export type ScaffoldStyling = 'tailwind' | 'css';
+export const SCAFFOLD_STYLINGS: ScaffoldStyling[] = ['tailwind', 'css'];
+export const STYLING_LABELS: Record<ScaffoldStyling, string> = { tailwind: 'Tailwind CSS', css: 'Plain CSS' };
+
+export function normalizeScaffoldStyling(styling: string | null | undefined): ScaffoldStyling {
+  const value = (styling ?? '').trim().toLowerCase();
+  if (!value || value === 'tailwind' || value === 'tailwindcss' || value === 'tailwind-css') return 'tailwind';
+  if (value === 'css' || value === 'plain-css' || value === 'plain css' || value === 'vanilla-css') return 'css';
+  throw new Error(`Unknown styling "${styling}". Use ${SCAFFOLD_STYLINGS.join(' or ')}.`);
+}
+
+/** Tailwind 4, with the official plugin for each bundler. */
+const TAILWIND_VERSION = '^4.3.5';
+
 export interface BuildScaffoldOptions {
   /** Human-readable service name. Also seeds the package name and README title. */
   serviceName: string;
@@ -86,6 +106,8 @@ export interface BuildScaffoldOptions {
   repoShape?: string;
   /** Optional prose for the README, usually the project description. */
   description?: string;
+  /** A frontend's styling baseline (see ScaffoldStyling). Ignored for backend stacks. */
+  styling?: string;
 }
 
 /**
@@ -185,7 +207,7 @@ const REACT_DEV_PORT = 5173;
 /** One above the backend's, so `next dev`/`next start` do not collide with it locally. */
 const NEXTJS_DEV_PORT = 3001;
 
-function buildPackageJson(packageName: string, stack: CanonicalStack): string {
+function buildPackageJson(packageName: string, stack: CanonicalStack, styling: ScaffoldStyling = 'tailwind'): string {
   let scripts: Record<string, string>;
 
   if (stack === 'nextjs') {
@@ -277,6 +299,10 @@ function buildPackageJson(packageName: string, stack: CanonicalStack): string {
     // Next brings its own bundler; a plain React app has none until given one.
     pkg.devDependencies['vite'] = '^6.0.0';
     pkg.devDependencies['@vitejs/plugin-react'] = '^4.3.4';
+    if (styling === 'tailwind') {
+      pkg.devDependencies['tailwindcss'] = TAILWIND_VERSION;
+      pkg.devDependencies['@tailwindcss/vite'] = TAILWIND_VERSION;
+    }
   }
 
   if (stack === 'nextjs') {
@@ -284,6 +310,10 @@ function buildPackageJson(packageName: string, stack: CanonicalStack): string {
     // advisory (GHSA-qx2v-qp2m-jg93), which fails the generated CI's
     // `npm audit --audit-level=high` on the first push.
     pkg.dependencies['next'] = '^16.3.6';
+    if (styling === 'tailwind') {
+      pkg.devDependencies['tailwindcss'] = TAILWIND_VERSION;
+      pkg.devDependencies['@tailwindcss/postcss'] = TAILWIND_VERSION;
+    }
   }
 
   if (stack === 'nodejs') {
@@ -570,10 +600,22 @@ function buildReadme(
   serviceName: string,
   stack: CanonicalStack,
   description: string | undefined,
-  includeDocker: boolean
+  includeDocker: boolean,
+  styling: ScaffoldStyling = 'tailwind'
 ): string {
   const sourceLine = SOURCE_LAYOUT_BY_STACK[stack];
   const structure = [sourceLine, 'tests/unit/   Unit tests'];
+  const frontend = stack === 'react' || stack === 'nextjs';
+  const stylesheet = stack === 'nextjs' ? 'src/app/globals.css' : 'src/index.css';
+  const stylingSection = !frontend ? [] : [
+    '## Styling',
+    '',
+    styling === 'tailwind'
+      ? `Tailwind CSS 4. The theme (brand, surface and ink colors, the font) is in \`${stylesheet}\`; use it as utilities such as \`bg-brand-600\` and \`text-ink-muted\`.`
+      : `Plain CSS. Design tokens (colors, type, spacing, radius) and ready classes (\`.container\`, \`.button\`, \`.input\`, \`.card\`) are in \`${stylesheet}\`.`,
+    'Animations respect the reduced-motion setting.',
+    ''
+  ];
 
   return [
     `# ${serviceName}`,
@@ -603,6 +645,7 @@ function buildReadme(
     ...structure,
     '```',
     '',
+    ...stylingSection,
     ...(includeDocker
       ? ['## Docker', '', '```bash', `docker build -t ${toPackageName(serviceName)} .`, '```', '']
       : []),
@@ -693,13 +736,134 @@ function buildNestMain(): string {
 
 // ─── Next.js ──────────────────────────────────────────────────────────────────
 
-function buildNextPage(serviceName: string): string {
+// ─── Styling baseline ────────────────────────────────────────────────────────
+
+/** The starter page's markup, styled with the project's baseline. One title, so the starter test still finds it. */
+function starterMarkup(title: string, styling: ScaffoldStyling, indent: string): string[] {
+  const lines = styling === 'tailwind'
+    ? [
+        '<main className="min-h-screen bg-surface text-ink antialiased">',
+        '  <section className="mx-auto flex max-w-3xl flex-col items-start gap-6 px-6 py-24 sm:py-32">',
+        '    <p className="rounded-full bg-brand-50 px-3 py-1 text-sm font-medium text-brand-700">Starter page</p>',
+        `    <h1 className="text-4xl font-semibold tracking-tight text-balance sm:text-5xl">${title}</h1>`,
+        '    <p className="max-w-prose text-lg leading-relaxed text-ink-muted">',
+        '      This page is replaced by the first feature you build.',
+        '    </p>',
+        '  </section>',
+        '</main>'
+      ]
+    : [
+        '<main className="page">',
+        '  <section className="container stack">',
+        '    <p className="badge">Starter page</p>',
+        `    <h1 className="title">${title}</h1>`,
+        '    <p className="lead">This page is replaced by the first feature you build.</p>',
+        '  </section>',
+        '</main>'
+      ];
+  return lines.map(line => indent + line);
+}
+
+const REDUCED_MOTION = [
+  '/* Respect people who ask for less motion: animations and transitions become instant. */',
+  '@media (prefers-reduced-motion: reduce) {',
+  '  *, *::before, *::after {',
+  '    animation-duration: 0.01ms !important;',
+  '    animation-iteration-count: 1 !important;',
+  '    transition-duration: 0.01ms !important;',
+  '    scroll-behavior: auto !important;',
+  '  }',
+  '}'
+];
+
+/**
+ * The app's stylesheet. Tailwind: the framework plus a small theme the starter page and the agents
+ * build on (brand, surface and ink colors, the font stack). Plain CSS: the same tokens as custom
+ * properties, base element styles, and a few ready classes for layout, buttons, inputs and cards.
+ */
+function buildStylesheet(styling: ScaffoldStyling): string {
+  if (styling === 'tailwind') {
+    return [
+      '@import "tailwindcss";',
+      '',
+      '/* Design tokens. Use them as utilities: bg-brand-600, text-ink-muted, bg-surface, font-sans. */',
+      '@theme {',
+      '  --color-brand-50: #eef2ff;',
+      '  --color-brand-100: #e0e7ff;',
+      '  --color-brand-500: #6366f1;',
+      '  --color-brand-600: #4f46e5;',
+      '  --color-brand-700: #4338ca;',
+      '  --color-surface: #f8fafc;',
+      '  --color-surface-raised: #ffffff;',
+      '  --color-ink: #0f172a;',
+      '  --color-ink-muted: #475569;',
+      '  --color-line: #e2e8f0;',
+      '  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;',
+      '}',
+      '',
+      ...REDUCED_MOTION,
+      ''
+    ].join('\n');
+  }
+  return [
+    '/* Design tokens. Build on these instead of new colors and sizes. */',
+    ':root {',
+    '  --color-brand: #4f46e5;',
+    '  --color-brand-hover: #4338ca;',
+    '  --color-brand-soft: #eef2ff;',
+    '  --color-on-brand: #ffffff;',
+    '  --color-surface: #f8fafc;',
+    '  --color-surface-raised: #ffffff;',
+    '  --color-ink: #0f172a;',
+    '  --color-ink-muted: #475569;',
+    '  --color-line: #e2e8f0;',
+    '  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;',
+    '  --text-sm: 0.875rem;',
+    '  --text-base: 1rem;',
+    '  --text-lg: 1.125rem;',
+    '  --text-3xl: clamp(2rem, 4vw + 1rem, 3rem);',
+    '  --space-2: 0.5rem;',
+    '  --space-3: 0.75rem;',
+    '  --space-4: 1rem;',
+    '  --space-6: 1.5rem;',
+    '  --space-12: 3rem;',
+    '  --radius: 0.75rem;',
+    '  --shadow: 0 1px 2px rgb(15 23 42 / 0.06), 0 4px 16px rgb(15 23 42 / 0.06);',
+    '}',
+    '',
+    '*, *::before, *::after { box-sizing: border-box; }',
+    'body { margin: 0; font-family: var(--font-sans); background: var(--color-surface); color: var(--color-ink); line-height: 1.5; -webkit-font-smoothing: antialiased; }',
+    'img, svg, video { display: block; max-width: 100%; }',
+    'button, input, select, textarea { font: inherit; }',
+    '',
+    '.page { min-height: 100vh; }',
+    '.container { max-width: 48rem; margin: 0 auto; padding: calc(var(--space-12) * 2) var(--space-6); }',
+    '.stack { display: flex; flex-direction: column; align-items: flex-start; gap: var(--space-6); }',
+    '.badge { margin: 0; padding: 0.25rem var(--space-3); border-radius: 999px; background: var(--color-brand-soft); color: var(--color-brand-hover); font-size: var(--text-sm); font-weight: 500; }',
+    '.title { margin: 0; font-size: var(--text-3xl); font-weight: 600; letter-spacing: -0.02em; line-height: 1.1; }',
+    '.lead { margin: 0; max-width: 65ch; font-size: var(--text-lg); color: var(--color-ink-muted); }',
+    '.card { padding: var(--space-6); border: 1px solid var(--color-line); border-radius: var(--radius); background: var(--color-surface-raised); box-shadow: var(--shadow); }',
+    '.button { display: inline-flex; align-items: center; gap: var(--space-2); padding: var(--space-2) var(--space-4); border: 0; border-radius: calc(var(--radius) - 0.25rem); background: var(--color-brand); color: var(--color-on-brand); font-weight: 500; cursor: pointer; transition: background-color 150ms ease; }',
+    '.button:hover { background: var(--color-brand-hover); }',
+    '.button:focus-visible, .input:focus-visible { outline: 2px solid var(--color-brand); outline-offset: 2px; }',
+    '.button:disabled { opacity: 0.5; cursor: not-allowed; }',
+    '.input { width: 100%; padding: var(--space-2) var(--space-3); border: 1px solid var(--color-line); border-radius: calc(var(--radius) - 0.25rem); background: var(--color-surface-raised); color: var(--color-ink); }',
+    '',
+    ...REDUCED_MOTION,
+    ''
+  ].join('\n');
+}
+
+/** Tailwind's PostCSS plugin, which Next.js loads from this file. */
+function buildPostcssConfig(): string {
+  return ['export default {', "  plugins: { '@tailwindcss/postcss': {} }", '};', ''].join('\n');
+}
+
+function buildNextPage(serviceName: string, styling: ScaffoldStyling): string {
   return [
     'export default function Home() {',
     '  return (',
-    '    <main>',
-    `      <h1>${serviceName}</h1>`,
-    '    </main>',
+    ...starterMarkup(serviceName, styling, '    '),
     '  );',
     '}',
     ''
@@ -711,6 +875,7 @@ function buildNextPage(serviceName: string): string {
 function buildNextLayout(serviceName: string): string {
   return [
     "import type { ReactNode } from 'react';",
+    "import './globals.css';",
     '',
     'export const metadata = {',
     `  title: '${serviceName}'`,
@@ -776,6 +941,7 @@ function buildViteMain(): string {
     "import { StrictMode } from 'react';",
     "import { createRoot } from 'react-dom/client';",
     "import { App } from './App';",
+    "import './index.css';",
     '',
     "const root = document.getElementById('root');",
     'if (!root) throw new Error(\'No #root element in index.html\');',
@@ -789,13 +955,15 @@ function buildViteMain(): string {
   ].join('\n');
 }
 
-function buildViteConfig(): string {
+function buildViteConfig(styling: ScaffoldStyling): string {
+  const tailwind = styling === 'tailwind';
   return [
     "import { defineConfig } from 'vite';",
     "import react from '@vitejs/plugin-react';",
+    ...(tailwind ? ["import tailwindcss from '@tailwindcss/vite';"] : []),
     '',
     'export default defineConfig({',
-    '  plugins: [react()],',
+    tailwind ? '  plugins: [react(), tailwindcss()],' : '  plugins: [react()],',
     '  server: {',
     '    port: 5173,',
     '    // Fail rather than silently taking the next port, so the URL printed',
@@ -810,7 +978,7 @@ function buildViteConfig(): string {
   ].join('\n');
 }
 
-function buildReactApp(serviceName: string): string {
+function buildReactApp(serviceName: string, styling: ScaffoldStyling): string {
   return [
     'export interface AppProps {',
     '  title?: string;',
@@ -818,9 +986,7 @@ function buildReactApp(serviceName: string): string {
     '',
     `export function App({ title = '${serviceName}' }: AppProps) {`,
     '  return (',
-    '    <main>',
-    '      <h1>{title}</h1>',
-    '    </main>',
+    ...starterMarkup('{title}', styling, '    '),
     '  );',
     '}',
     ''
@@ -881,14 +1047,15 @@ function buildDockerignore(): string {
 
 function buildStandaloneScaffold(options: BuildScaffoldOptions): ScaffoldFile[] {
   const stack = normalizeProjectStack(options.stack);
+  const styling = normalizeScaffoldStyling(options.styling);
   const { serviceName, description, nodeVersion = '22' } = options;
   const includeDocker = options.includeDocker ?? false;
   const packageName = toPackageName(serviceName);
 
   const files: ScaffoldFile[] = [
-    { path: 'README.md', content: buildReadme(serviceName, stack, description, includeDocker) },
+    { path: 'README.md', content: buildReadme(serviceName, stack, description, includeDocker, styling) },
     { path: '.gitignore', content: buildGitignore() },
-    { path: 'package.json', content: buildPackageJson(packageName, stack) },
+    { path: 'package.json', content: buildPackageJson(packageName, stack, styling) },
     { path: 'tsconfig.json', content: buildTsConfig(stack) },
     { path: 'jest.config.ts', content: buildJestConfig() },
     { path: 'eslint.config.mjs', content: buildEslintConfig() },
@@ -950,15 +1117,18 @@ function buildStandaloneScaffold(options: BuildScaffoldOptions): ScaffoldFile[] 
   } else if (stack === 'nextjs') {
     files.push(
       { path: 'src/app/layout.tsx', content: buildNextLayout(serviceName) },
-      { path: 'src/app/page.tsx', content: buildNextPage(serviceName) },
-      { path: 'next.config.ts', content: buildNextConfig() }
+      { path: 'src/app/page.tsx', content: buildNextPage(serviceName, styling) },
+      { path: 'src/app/globals.css', content: buildStylesheet(styling) },
+      { path: 'next.config.ts', content: buildNextConfig() },
+      ...(styling === 'tailwind' ? [{ path: 'postcss.config.mjs', content: buildPostcssConfig() }] : [])
     );
   } else if (stack === 'react') {
     files.push(
       { path: 'index.html', content: buildViteIndexHtml(serviceName) },
-      { path: 'vite.config.ts', content: buildViteConfig() },
+      { path: 'vite.config.ts', content: buildViteConfig(styling) },
       { path: 'src/main.tsx', content: buildViteMain() },
-      { path: 'src/App.tsx', content: buildReactApp(serviceName) },
+      { path: 'src/App.tsx', content: buildReactApp(serviceName, styling) },
+      { path: 'src/index.css', content: buildStylesheet(styling) },
       { path: 'tests/unit/App.spec.tsx', content: buildReactAppSpec(serviceName, '../../src/App') }
     );
   }
@@ -1009,6 +1179,8 @@ export interface BuildMonorepoScaffoldOptions {
   includeDocker?: boolean;
   nodeVersion?: string;
   description?: string;
+  /** The web app's styling baseline. */
+  styling?: string;
 }
 
 /** Exact stack ids only: a monorepo must not quietly become a different pair than the one asked for. */
@@ -1131,6 +1303,7 @@ export function buildMonorepoScaffold(options: BuildMonorepoScaffoldOptions): Sc
       serviceName: `${serviceName}-${id}`,
       stack,
       includeDocker,
+      ...(id === 'web' && options.styling ? { styling: options.styling } : {}),
       ...(options.nodeVersion ? { nodeVersion: options.nodeVersion } : {})
     }).map(file => ({ path: `${MONOREPO_APPS[id].path}/${file.path}`, content: file.content }));
 
