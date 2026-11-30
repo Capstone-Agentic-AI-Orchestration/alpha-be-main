@@ -4,9 +4,12 @@ import {
   FRONTEND_STACKS,
   MONOREPO_BACKEND_STACKS,
   MONOREPO_FRONTEND_STACKS,
+  SCAFFOLD_STYLINGS,
   STACK_LABELS,
+  STYLING_LABELS,
   SUPPORTED_STACKS,
-  type CanonicalStack
+  type CanonicalStack,
+  type ScaffoldStyling
 } from './scaffoldBuilder.js';
 
 /**
@@ -29,9 +32,13 @@ export interface ScaffoldOptions {
   standalone: StackOption[];
   paired: { frontend: StackOption[]; backend: StackOption[] };
   monorepo: { frontend: StackOption[]; backend: StackOption[] };
+  /** How a new frontend is styled, first is the default. Scaffolding only: CI does not depend on it. */
+  stylings: Array<{ id: ScaffoldStyling; label: string }>;
   /** Why nothing (or less than usual) is offered. */
   error?: string;
 }
+
+const STYLINGS = SCAFFOLD_STYLINGS.map(id => ({ id, label: STYLING_LABELS[id] }));
 
 const CACHE_MS = 5 * 60_000;
 let cached: { at: number; value: ScaffoldOptions } | null = null;
@@ -68,6 +75,7 @@ export async function getScaffoldOptions(fetchImpl: typeof fetch = fetch, now = 
       standalone: has(single, SUPPORTED_STACKS),
       paired: { frontend: has(single, FRONTEND_STACKS), backend: has(single, BACKEND_STACKS) },
       monorepo,
+      stylings: STYLINGS,
       ...(error ? { error } : {})
     };
   } catch (err) {
@@ -76,6 +84,7 @@ export async function getScaffoldOptions(fetchImpl: typeof fetch = fetch, now = 
       standalone: [],
       paired: { frontend: [], backend: [] },
       monorepo: { frontend: [], backend: [] },
+      stylings: STYLINGS,
       error: (err as Error).message
     };
   }
