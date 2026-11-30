@@ -68,7 +68,7 @@ beforeEach(async () => {
 describe('PM notices for client accounts', () => {
   it("lists each client's first activation in the last 30 days, newest first", async () => {
     const items = await notices.list('workspace-a', pm);
-    expect(items.map(item => [item.id, item.clientName, item.clientKey, item.ticketId])).toEqual([
+    expect(items.map(item => [item.id, item.clientName, item.clientKey, item.kind === 'client_account_created' ? item.ticketId : null])).toEqual([
       ['client-account:inv-ana-1', 'Ana Cruz', 'client:client-ana', 't-ana-1'],
       // No name on the contact: the company stands in.
       ['client-account:inv-ben', 'Ben Bakery', 'client:client-ben', 't-ben'],
@@ -107,5 +107,50 @@ describe('PM notices for client accounts', () => {
     await expect(notices.list('workspace-a', subject('dev'))).rejects.toMatchObject({ status: 404 });
     await expect(notices.list('workspace-a', subject('stranger'))).rejects.toMatchObject({ status: 404 });
     await expect(notices.markAllRead('workspace-a', subject('dev'))).rejects.toMatchObject({ status: 404 });
+  });
+});
+
+describe('PM notices for client stage actions', () => {
+  /** Ana's request is linked to a project she can see, so her stage events reach the bell. */
+  async function anaProject() {
+    await db.query(`insert into public.projects(id,workspace_id,name,key,status) values ('project-a','workspace-a','Booking Site','BOO','active')`);
+    await db.query(`update alpha_private.tickets set project_id='project-a',project_display_name='Booking Site',project_client_visible=true where id='t-ana-1'`);
+    await db.query(`insert into alpha_private.ticket_client_grants(workspace_id,ticket_id,client_user_id,active) values ('workspace-a','t-ana-1','client-ana',true)
+      on conflict do nothing`);
+  }
+  let event = 0;
+  async function stageEvent(actor: 'client' | 'pm', action: string, metadata: Record<string, unknown> = {}, body: string | null = null) {
+    event += 1;
+    await db.query(`insert into alpha_private.client_project_stage_events(workspace_id,project_id,client_user_id,id,actor_kind,actor_id,action,body,metadata,
+        operation_id,fingerprint,receipt,created_at)
+      values ('workspace-a','project-a','client-ana',$1,$2,$3,$4,$5,$6::jsonb,$1,$7,'{}'::jsonb,now() - make_interval(mins => $8))`,
+    [`ev-${event}`, actor, actor === 'client' ? 'client-ana' : 'pm', action, body, JSON.stringify(metadata), 'e'.repeat(64), 10 - event]);
+    return `stage-event:ev-${event}`;
+  }
+
+  it("lists a client's stage actions that need the PM, with what they did", async () => {
+    await anaProject();
+    const round = await stageEvent('client', 'round_submitted', { number: 2, extra: true });
+    await stageEvent('pm', 'build_shared', { number: 3 });
+    const approved = await stageEvent('client', 'poc_approved', { number: 1, name: 'Ana Cruz' });
+    const asked = await stageEvent('client', 'request_made', {}, 'Gift cards\n\nFor the holidays');
+    const items = (await notices.list('workspace-a', pm)).filter(item => item.kind === 'client_stage_action');
+    expect(items.map(item => [item.id, item.clientName, item.kind === 'client_stage_action' ? [item.projectName, item.label] : null])).toEqual([
+      [asked, 'Ana Cruz', ['Booking Site', 'asked for new work: Gift cards']],
+      [approved, 'Ana Cruz', ['Booking Site', 'approved POC mockup v1']],
+      [round, 'Ana Cruz', ['Booking Site', 'sent feedback round 2 (an extra round)']],
+    ]);
+    await notices.markRead('workspace-a', pm, round);
+    const after = await notices.list('workspace-a', pm);
+    expect(after.find(item => item.id === round)?.read).toBe(true);
+    expect((await notices.list('workspace-a', otherPm)).find(item => item.id === round)?.read).toBe(false);
+  });
+
+  it('drops stage actions on a project the client can no longer see', async () => {
+    await anaProject();
+    const round = await stageEvent('client', 'round_submitted', { number: 1 });
+    await db.query(`update alpha_private.tickets set project_client_visible=false where id='t-ana-1'`);
+    expect((await notices.list('workspace-a', pm)).some(item => item.id === round)).toBe(false);
+    await expect(notices.markRead('workspace-a', pm, round)).rejects.toMatchObject({ status: 404 });
   });
 });

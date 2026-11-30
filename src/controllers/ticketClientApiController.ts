@@ -378,6 +378,10 @@ export function createTicketClientApiRouter(
         stages.submitRound(target(req), subject, req.params.roundId, req.body)));
       router.post(stagePath + '/final/accept', write((req, subject) => stages.acceptFinal(target(req), subject, req.body)));
       router.post(stagePath + '/requests', write((req, subject) => stages.requestChange(target(req), subject, req.body)));
+      router.post(stagePath + '/poc/:pocId/changes', write((req, subject) =>
+        stages.requestPocChanges(target(req), subject, req.params.pocId, req.body)));
+      router.post(stagePath + '/poc/:pocId/approve', write((req, subject) =>
+        stages.approvePoc(target(req), subject, req.params.pocId, req.body)));
     }
   }
 

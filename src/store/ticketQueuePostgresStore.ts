@@ -8,6 +8,7 @@ import { PostgresTicketAuthorization } from './ticketPostgresAuthorization.js';
 import { decodeTicketWorkflow, ticketSqlIso } from './ticketPostgresCodec.js';
 import { CLIENT_GROUP_KEY_SQL, CLIENT_TICKET_ACCESS_JOINS_SQL, CLIENT_VISIBLE_PROJECT_SQL, clientContactJoinsSql, clientGroupNameSql } from './ticketClientSql.js';
 import { clientProjectPreviewSql } from './clientProjectPreviewSql.js';
+import { loadStageBadge } from './clientProjectStageStore.js';
 
 interface ConversationDbRow {
   ticket_id: string | null; message_id: string | null; author_kind: string | null;
@@ -316,7 +317,16 @@ export class PostgresTicketQueueTransaction implements TicketQueueTransaction {
        order by c.needs_pm_count desc, c.last_activity_at desc, c.client_group_key collate "C"`,
       [scope.workspaceId, scope.principal.userId],
     );
-    return rows.map(row => this.clientSummary(row));
+    const summaries = rows.map(row => this.clientSummary(row));
+    // Each project's stage turn, so a project waiting on the PM shows under "Needs you".
+    for (const summary of summaries) {
+      const clientId = summary.key.slice('client:'.length);
+      for (const project of summary.projects) {
+        const badge = await loadStageBadge(this.sql, { workspaceId: scope.workspaceId, projectId: project.projectId, clientId });
+        project.stage = { stage: badge.stage, waitingOn: badge.waitingOn, actionLabel: badge.actionLabel };
+      }
+    }
+    return summaries;
   }
 
   private clientSummary(row: ClientSummaryDbRow): TicketQueueClientSummary {

@@ -1,8 +1,8 @@
 import type { Sql } from './database.js';
 import { ticketSqlIso } from './ticketPostgresCodec.js';
 import {
-  nextAction, revisionsUsed, STAGE_LABEL,
-  type ContractStatus, type NextAction, type ProjectStage, type RequestStatus,
+  contentHash, nextAction, revisionsUsed, STAGE_LABEL,
+  type ContractStatus, type NextAction, type PocStatus, type ProjectStage, type RequestStatus,
   type RevisionClassification, type RoundStatus, type StageState,
 } from '../services/projectStageRules.js';
 
@@ -30,22 +30,44 @@ export interface ContractView {
   createdAt: string; updatedAt: string; issuedAt: string | null;
   clientSignedName: string | null; clientSignedAt: string | null; pmSignedName: string | null; pmSignedAt: string | null;
 }
+/**
+ * A verified UAT build, pinned to one deployment: what a POC mockup, a feedback
+ * round or the final delivery showed the client. The URL is the deployment's
+ * own address, so it keeps showing exactly this build.
+ */
+export interface PinnedBuild { repository: string; branch: 'uat'; deploymentId: string; commitSha: string; url: string; verifiedAt: string }
+/** The hash a client's approval or acceptance is checked against. */
+export function pinnedBuildHash(build: PinnedBuild, extra: Record<string, unknown> = {}): string {
+  return contentHash({ build: { repository: build.repository, deploymentId: build.deploymentId, commitSha: build.commitSha, url: build.url }, ...extra });
+}
+export interface PocMockupView {
+  id: string; number: number; status: PocStatus; note: string; build: PinnedBuild; buildHash: string;
+  publishedAt: string; clientNote: string | null; respondedAt: string | null; approvedName: string | null; approvedAt: string | null;
+}
 export interface RevisionItemView { id: string; position: number; body: string; classification: RevisionClassification | null; pmNote: string }
 export interface RoundView {
   id: string; number: number; status: RoundStatus; buildNote: string; previewUrl: string | null; counts: boolean | null;
   extra: boolean; openedAt: string; submittedAt: string | null; classifiedAt: string | null;
+  /** The build this round was opened on; null for rounds opened before builds were pinned. */
+  build: PinnedBuild | null; closedAt: string | null;
   items: RevisionItemView[];
 }
 /** A change request outside the contract. No price: the client is reminded it costs extra, and the PM answers. */
 export interface RequestView {
   id: string; roundId: string | null; title: string; description: string; status: RequestStatus;
-  requestedBy: 'pm' | 'client'; requestedAt: string; reply: string; answeredAt: string | null;
+  requestedBy: 'pm' | 'client'; requestedAt: string; reply: string; answeredAt: string | null; doneAt: string | null;
 }
 export interface StageSummary {
   stage: ProjectStage; stageLabel: string; revisionLimit: number; revisionsUsed: number; version: number; stageChangedAt: string;
   nextAction: NextAction | null;
   contract: ContractView | null; rounds: RoundView[]; requests: RequestView[];
-  final: { deliveredAt: string; note: string; acceptedAt: string | null; acceptedName: string | null } | null;
+  /** POC mockup versions, newest first. The approved one is the baseline for development. */
+  pocMockups: PocMockupView[];
+  final: {
+    deliveredAt: string; note: string; acceptedAt: string | null; acceptedName: string | null;
+    /** The build marked as the final delivery, and the hash its acceptance is checked against; null for older deliveries. */
+    build: PinnedBuild | null; buildHash: string | null;
+  } | null;
   clientId?: string;
 }
 export interface StageBadge { stage: ProjectStage; label: string; waitingOn: 'client' | 'pm' | null; actionLabel: string | null }
@@ -55,6 +77,7 @@ const iso = (value: Time | null) => (value === null ? null : ticketSqlIso(value)
 interface StageRow {
   stage: ProjectStage; revision_limit: number; revisions_offset: number; version: number; stage_changed_at: Time;
   final_delivered_at: Time | null; final_delivered_note: string | null; final_accepted_at: Time | null; final_accepted_name: string | null;
+  final_delivered_build: PinnedBuild | null;
 }
 interface ContractRow {
   id: string; poc_version_id: string | null; status: ContractStatus; terms: ContractTerms; content_hash: string | null;
@@ -63,12 +86,16 @@ interface ContractRow {
 }
 interface RoundRow {
   id: string; number: number; status: RoundStatus; build_note: string; preview_url: string | null; counts: boolean | null; extra: boolean;
-  opened_at: Time; submitted_at: Time | null; classified_at: Time | null;
+  opened_at: Time; submitted_at: Time | null; classified_at: Time | null; build: PinnedBuild | null; closed_at: Time | null;
+}
+interface PocRow {
+  id: string; number: number; status: PocStatus; note: string; build: PinnedBuild; build_hash: string; published_at: Time;
+  client_note: string | null; responded_at: Time | null; approved_name: string | null; approved_at: Time | null;
 }
 interface ItemRow { round_id: string; id: string; position: number; body: string; classification: RevisionClassification | null; pm_note: string }
 interface RequestRow {
   id: string; round_id: string | null; title: string; description: string; status: RequestStatus;
-  requested_by_kind: 'pm' | 'client'; requested_at: Time; reply: string; answered_at: Time | null;
+  requested_by_kind: 'pm' | 'client'; requested_at: Time; reply: string; answered_at: Time | null; done_at: Time | null;
 }
 
 const THREAD = 'workspace_id=$1 and project_id=$2 and client_user_id=$3';
@@ -79,7 +106,7 @@ export async function lockStageRow(sql: Sql, thread: StageThread, write: boolean
   await sql.query(`insert into alpha_private.client_project_stages(workspace_id,project_id,client_user_id,stage)
     values ($1,$2,$3,'poc') on conflict do nothing`, params(thread));
   const { rows } = await sql.query<StageRow>(`select stage,revision_limit,revisions_offset,version,stage_changed_at,
-      final_delivered_at,final_delivered_note,final_accepted_at,final_accepted_name
+      final_delivered_at,final_delivered_note,final_accepted_at,final_accepted_name,final_delivered_build
     from alpha_private.client_project_stages where ${THREAD} for ${write ? 'update' : 'share'}`, params(thread));
   return rows[0]!;
 }
@@ -99,7 +126,8 @@ async function loadContract(sql: Sql, thread: StageThread): Promise<ContractView
 }
 
 async function loadRounds(sql: Sql, thread: StageThread): Promise<RoundView[]> {
-  const { rows } = await sql.query<RoundRow>(`select id,number,status,build_note,preview_url,counts,extra,opened_at,submitted_at,classified_at
+  const { rows } = await sql.query<RoundRow>(`select id,number,status,build_note,preview_url,counts,extra,opened_at,submitted_at,classified_at,
+      build,closed_at
     from alpha_private.client_project_revision_rounds where ${THREAD} order by number desc`, params(thread));
   if (!rows.length) return [];
   const { rows: items } = await sql.query<ItemRow>(`select round_id,id,position,body,classification,pm_note
@@ -107,25 +135,38 @@ async function loadRounds(sql: Sql, thread: StageThread): Promise<RoundView[]> {
   return rows.map(row => ({
     id: row.id, number: row.number, status: row.status, buildNote: row.build_note, previewUrl: row.preview_url,
     counts: row.counts, extra: row.extra, openedAt: ticketSqlIso(row.opened_at),
-    submittedAt: iso(row.submitted_at), classifiedAt: iso(row.classified_at),
+    submittedAt: iso(row.submitted_at), classifiedAt: iso(row.classified_at), build: row.build, closedAt: iso(row.closed_at),
     items: items.filter(item => item.round_id === row.id).map(item => ({
       id: item.id, position: item.position, body: item.body, classification: item.classification, pmNote: item.pm_note })),
   }));
 }
 
 async function loadRequests(sql: Sql, thread: StageThread): Promise<RequestView[]> {
-  const { rows } = await sql.query<RequestRow>(`select id,round_id,title,description,status,requested_by_kind,requested_at,reply,answered_at
+  const { rows } = await sql.query<RequestRow>(`select id,round_id,title,description,status,requested_by_kind,requested_at,reply,answered_at,done_at
     from alpha_private.client_project_requests where ${THREAD} order by requested_at desc,id collate "C"`, params(thread));
   return rows.map(row => ({
     id: row.id, roundId: row.round_id, title: row.title, description: row.description, status: row.status,
     requestedBy: row.requested_by_kind, requestedAt: ticketSqlIso(row.requested_at), reply: row.reply, answeredAt: iso(row.answered_at),
+    doneAt: iso(row.done_at),
   }));
 }
 
-function stageState(row: StageRow, rounds: RoundView[], requests: RequestView[]): StageState {
-  const active = rounds.find(round => round.status !== 'classified') ?? null;
+export async function loadPocMockups(sql: Sql, thread: StageThread): Promise<PocMockupView[]> {
+  const { rows } = await sql.query<PocRow>(`select id,number,status,note,build,build_hash,published_at,client_note,responded_at,approved_name,approved_at
+    from alpha_private.client_project_poc_mockups where ${THREAD} order by number desc`, params(thread));
+  return rows.map(row => ({
+    id: row.id, number: row.number, status: row.status, note: row.note, build: row.build, buildHash: row.build_hash,
+    publishedAt: ticketSqlIso(row.published_at), clientNote: row.client_note, respondedAt: iso(row.responded_at),
+    approvedName: row.approved_name, approvedAt: iso(row.approved_at),
+  }));
+}
+
+function stageState(row: StageRow, rounds: RoundView[], requests: RequestView[], mockups: PocMockupView[]): StageState {
+  const active = rounds.find(round => round.status === 'open' || round.status === 'submitted') ?? null;
+  const poc = mockups.find(mockup => mockup.status !== 'superseded') ?? null;
   return {
     stage: row.stage,
+    poc: poc ? { status: poc.status, number: poc.number } : null,
     round: active ? { status: active.status, number: active.number } : null,
     finalDelivered: row.final_delivered_at !== null && row.final_accepted_at === null,
     requests: requests.map(request => ({ status: request.status })),
@@ -139,19 +180,27 @@ export async function loadStageSummary(sql: Sql, thread: StageThread, audience: 
   const contract = await loadContract(sql, thread);
   const rounds = await loadRounds(sql, thread);
   const requests = await loadRequests(sql, thread);
+  const pocMockups = await loadPocMockups(sql, thread);
   const forClient = audience === 'client';
   return {
     stage: row.stage, stageLabel: STAGE_LABEL[row.stage], revisionLimit: row.revision_limit,
     revisionsUsed: revisionsUsed(rounds, row.revisions_offset), version: row.version, stageChangedAt: ticketSqlIso(row.stage_changed_at),
-    nextAction: nextAction(stageState(row, rounds, requests)),
+    nextAction: nextAction(stageState(row, rounds, requests, pocMockups)),
     // Only a contract countersigned in Alpha, before contracts moved to signing in person; shown read-only.
-    contract, rounds, requests,
+    contract, rounds, requests, pocMockups,
     final: row.final_delivered_at ? {
       deliveredAt: ticketSqlIso(row.final_delivered_at), note: row.final_delivered_note ?? '',
       acceptedAt: iso(row.final_accepted_at), acceptedName: row.final_accepted_name,
+      build: row.final_delivered_build,
+      buildHash: row.final_delivered_build ? finalBuildHash(row.final_delivered_build, row.final_delivered_at) : null,
     } : null,
     ...(forClient ? {} : { clientId: thread.clientId }),
   };
+}
+
+/** What a final delivery's acceptance is checked against: the build, and when it was marked (marking it again is a new delivery). */
+export function finalBuildHash(build: PinnedBuild, deliveredAt: Time): string {
+  return pinnedBuildHash(build, { deliveredAt: ticketSqlIso(deliveredAt) });
 }
 
 /** A project card's stage chip: the stage, and whether the reader is the one being waited on. */

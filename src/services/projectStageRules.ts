@@ -8,10 +8,16 @@ import { createHash } from 'node:crypto';
 
 export type ProjectStage = 'unset' | 'poc' | 'contract' | 'development' | 'completed';
 export type ContractStatus = 'draft' | 'issued' | 'client_signed' | 'countersigned' | 'void';
-export type RoundStatus = 'open' | 'submitted' | 'classified';
+/** `closed`: the PM closed a round the client never sent. It never counts. */
+export type RoundStatus = 'open' | 'submitted' | 'classified' | 'closed';
 export type RevisionClassification = 'revision' | 'fix' | 'out_of_scope';
-/** A change request outside the contract. Alpha takes no payments: the client is reminded it costs extra, and the PM answers. */
-export type RequestStatus = 'open' | 'will_do' | 'wont_do';
+/** A change request outside the contract. Alpha takes no payments: the client is reminded it costs extra, and the PM answers. `done`: a "will do" the PM finished. */
+export type RequestStatus = 'open' | 'will_do' | 'wont_do' | 'done';
+/** A POC mockup version: shared, sent back with changes, replaced by a newer one, or approved. */
+export type PocStatus = 'published' | 'changes_requested' | 'superseded' | 'approved';
+
+/** Development includes exactly three revision rounds; later rounds cost extra. The PM cannot change it. */
+export const INCLUDED_REVISION_ROUNDS = 3;
 
 /**
  * `contract` is the in-app contract stage some projects reached before the
@@ -59,13 +65,15 @@ export function roundIsExtra(used: number, limit: number): boolean {
 
 export interface StageState {
   stage: ProjectStage;
+  /** The latest POC mockup that is not superseded, if any. */
+  poc?: { status: PocStatus; number: number } | null;
   round: { status: RoundStatus; number: number } | null;
   finalDelivered: boolean;
   requests: ReadonlyArray<{ status: RequestStatus }>;
 }
 
 export type NextActionKind =
-  | 'set_stage' | 'start_development'
+  | 'set_stage' | 'share_poc' | 'review_poc' | 'start_development'
   | 'answer_request' | 'share_build' | 'submit_round' | 'classify_round' | 'accept_final';
 export interface NextAction { who: 'client' | 'pm'; kind: NextActionKind; label: string }
 
@@ -73,8 +81,16 @@ function requestAction(requests: StageState['requests']): NextAction | null {
   return requests.some(request => request.status === 'open') ? { who: 'pm', kind: 'answer_request', label: 'Answer a change request' } : null;
 }
 
-/** The POC stage is a marker; the contract is signed in person, then the PM starts development. */
+/** Once the client approves a POC mockup and the contract is signed in person, the PM starts development. */
 const START_ACTION: NextAction = { who: 'pm', kind: 'start_development', label: 'Start development after signing in person' };
+
+/** The POC: the PM shares a mockup, the client approves it or asks for changes (as often as needed), then development can start. */
+function pocAction(poc: StageState['poc']): NextAction {
+  if (!poc) return { who: 'pm', kind: 'share_poc', label: 'Share the POC mockup' };
+  if (poc.status === 'published') return { who: 'client', kind: 'review_poc', label: `Review POC mockup v${poc.number}` };
+  if (poc.status === 'changes_requested') return { who: 'pm', kind: 'share_poc', label: 'Share an updated POC mockup' };
+  return START_ACTION;
+}
 
 function developmentAction(state: StageState): NextAction {
   if (state.round?.status === 'open') return { who: 'client', kind: 'submit_round', label: `Send your feedback on build ${state.round.number}` };
@@ -89,7 +105,8 @@ function developmentAction(state: StageState): NextAction {
 export function nextAction(state: StageState): NextAction | null {
   switch (state.stage) {
     case 'unset': return { who: 'pm', kind: 'set_stage', label: 'Choose this project’s stage' };
-    case 'poc': return START_ACTION;
+    case 'poc': return pocAction(state.poc ?? null);
+    // A project left in the old in-app Contract stage already had its POC approved in writing.
     case 'contract': return START_ACTION;
     case 'development': return developmentAction(state);
     case 'completed': return requestAction(state.requests);
