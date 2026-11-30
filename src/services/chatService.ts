@@ -1201,7 +1201,10 @@ export class ChatService extends EventEmitter {
         limitedByPerson: repositories.length > 0,
         ...(input.issueId ? { issueId: input.issueId } : {}),
         settled: input.settledDecisions ?? [],
-        ...(input.cards?.length ? { cards: input.cards } : {})
+        ...(input.cards?.length ? { cards: input.cards } : {}),
+        // Answering the question must not lose what the request came with.
+        ...(input.attachmentIds?.length ? { attachmentIds: [...input.attachmentIds] } : {}),
+        ...(input.checklist?.length ? { checklist: [...input.checklist] } : {})
       } } : {}),
       ...(blocker ? { buildBlocker: blocker } : {}),
       timestamp: new Date().toISOString()
@@ -1253,7 +1256,7 @@ export class ChatService extends EventEmitter {
    * then the original request is planned again with every answer so far, which
    * the planner treats as settled. Idempotent on the question.
    */
-  async answerDecision(input: { threadId: string; messageId: string; answer: string; routing: ChatRoutingContext; senderName: string }): Promise<SendMessageResult> {
+  async answerDecision(input: { threadId: string; messageId: string; answer: string; routing: ChatRoutingContext; senderName: string; attachmentIds?: string[] }): Promise<SendMessageResult> {
     const thread = sqliteService.getChatThreads().find(item => item.id === input.threadId);
     if (!thread) throw new ChatRouteError('Conversation not found.', 404);
     const messages = sqliteService.getChatMessages(thread.id);
@@ -1272,11 +1275,17 @@ export class ChatService extends EventEmitter {
     const answer = input.answer.trim().slice(0, 2_000);
     if (!answer) throw new ChatRouteError('Write an answer first.', 400);
 
+    // Files sent with the answer belong to it, and to the build it starts, beside the request's own.
+    const answerAttachmentIds = input.attachmentIds ?? [];
+    const answerAttachments = chatAttachmentService.promptContext(thread.id, answerAttachmentIds, answerId);
     const userMessage: ChatMessage = {
       id: answerId, threadId: thread.id, senderType: 'user', senderName: input.senderName,
-      content: answer, timestamp: new Date().toISOString()
+      content: answer,
+      ...(answerAttachmentIds.length ? { attachments: answerAttachments.references.map(reference => ({ ...reference, inspection: 'stored_only' as const })) } : {}),
+      timestamp: new Date().toISOString()
     };
     saveChatMessageAndShare(userMessage);
+    if (answerAttachmentIds.length) chatAttachmentService.linkToMessage(thread.id, answerId, answerAttachmentIds);
     this.emit('chat_message', userMessage);
     const answered = { ...decision, status: 'answered' as const, answer };
     sqliteService.updateChatMessageDecision(thread.id, asked.id, answered);
@@ -1289,7 +1298,9 @@ export class ChatService extends EventEmitter {
       repositories: decision.limitedByPerson ? decision.repositories : [],
       issueId: decision.issueId,
       settledDecisions: [...decision.settled, { question: decision.question, answer }],
-      cards: decision.cards
+      cards: decision.cards,
+      attachmentIds: [...new Set([...(decision.attachmentIds ?? []), ...answerAttachmentIds])].slice(0, 8),
+      ...(decision.checklist?.length ? { checklist: decision.checklist as SpecialistHandoff[] } : {})
     });
   }
 
@@ -1661,7 +1672,9 @@ export class ChatService extends EventEmitter {
 
     const needsProject = !projectId;
     reply.messageType = needsProject ? 'project_needed' : 'build_proposal';
-    reply.routeProposal = { sourceMessageId: userMessage.id, goal, repositories, limitedByPerson: repositories.length > 0, status: 'open', ...(routing.issueId ? { issueId: routing.issueId } : {}), ...(decision.cards?.length ? { cards: decision.cards } : {}) };
+    reply.routeProposal = { sourceMessageId: userMessage.id, goal, repositories, limitedByPerson: repositories.length > 0, status: 'open', ...(routing.issueId ? { issueId: routing.issueId } : {}), ...(decision.cards?.length ? { cards: decision.cards } : {}),
+      // "Plan this build" builds what was agreed, including its checklist.
+      ...(decision.assignments?.length ? { checklist: [...decision.assignments] } : {}) };
     if (!reply.content) {
       reply.content = needsProject
         ? 'Which project is this for? Choose one in the header and I will plan the build.'
@@ -1723,7 +1736,8 @@ export class ChatService extends EventEmitter {
         attachmentIds,
         // The offer was for a task handed over from the board: build that task, not a new one.
         issueId: proposal?.issueId,
-        cards: proposal?.cards
+        cards: proposal?.cards,
+        ...(proposal?.checklist?.length ? { checklist: proposal.checklist as SpecialistHandoff[] } : {})
       });
       settle('accepted');
       return result;

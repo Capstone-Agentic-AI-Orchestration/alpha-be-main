@@ -221,8 +221,9 @@ describe('delivery authority and lifecycle', () => {
   });
   it('preflights all repositories before merging any', async () => {
     const f = fixture(['acme/front', 'acme/back']); await f.refresh();
+    // One pull request GitHub cannot merge holds both: dev has to come into it first.
     f.pulls.get('acme/back:2')!.mergeable = false;
-    await expect(f.act('merge_dev')).rejects.toThrow(/mergeability/);
+    await expect(f.act('merge_dev')).rejects.toThrow(/dev moved on/);
     expect(f.github.merge).not.toHaveBeenCalled();
   });
   it('reconciles a successful remote merge after a lost response', async () => {

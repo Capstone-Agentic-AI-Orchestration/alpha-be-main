@@ -770,6 +770,10 @@ export interface ChatDecision {
   settled: Array<{ question: string; answer: string }>;
   /** Board cards the request is for, as Alpha's router chose them. */
   cards?: string[];
+  /** Files sent with the request, carried into the build the answer starts. */
+  attachmentIds?: string[];
+  /** The checklist Alpha agreed for the request (specialist handoffs), carried into the build. */
+  checklist?: unknown[];
 }
 
 export interface ChatBuildBlocker {
@@ -798,6 +802,8 @@ export interface ChatRouteProposal {
   issueId?: string;
   /** Board cards the request is for: ['all'] or card keys. */
   cards?: string[];
+  /** The checklist Alpha agreed with the offer (specialist handoffs), kept for "Plan this build". */
+  checklist?: unknown[];
 }
 
 export type OrchestrationRecoveryCategory =

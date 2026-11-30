@@ -24,7 +24,7 @@ import { createLineBuffer } from '../utils/lineBuffer.js';
 import { createStderrClassifier } from '../utils/stderrClassifier.js';
 import { readableCommand } from '../utils/readableCommand.js';
 import { createBranch, createBranchFrom, checkoutBranch, getCurrentBranch, getHeadCommit, getGitDiffStats, isGitRepo, isGitWorkingTreeClean, remoteHasDevBranch } from '../utils/gitUtils.js';
-import { agentBranchName } from './githubRepoWorkspace.js';
+import { agentBranchName, branchSlug } from './githubRepoWorkspace.js';
 import { githubService } from './githubService.js';
 import { supabaseService } from './supabaseService.js';
 import { updateIssueAndPush } from './boardWriteThrough.js';
@@ -510,7 +510,7 @@ export class RunnerService extends EventEmitter {
     const branchName =
       params.orchestration?.branchName ??
       params.squad?.branchName ??
-      agentBranchName(agent.name, `${issue.identifier}-${Date.now().toString().slice(-4)}`);
+      agentBranchName(agent.name, `${issue.identifier}-${branchSlug(issue.title, 36)}-${Date.now().toString().slice(-4)}`);
 
     /**
      * Is anything already using this checkout?

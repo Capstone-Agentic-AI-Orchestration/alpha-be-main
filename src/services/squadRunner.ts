@@ -6,7 +6,7 @@ import { totalTokens } from './runUsage.js';
 import { logInfo, logError } from '../utils/logger.js';
 import { Agent, BuildStepPhase, PrototypeRun, Squad, SquadMemberAssignment, SquadRun } from '../models/index.js';
 import { updateIssueAndPush } from './boardWriteThrough.js';
-import { agentBranchName } from './githubRepoWorkspace.js';
+import { agentBranchName, branchSlug } from './githubRepoWorkspace.js';
 import type { TicketExecutionHandle } from './ticketExecutionRelay.js';
 import { currentWorkspaceId, runWithWorkspace } from './workspaceContext.js';
 import { workspaceRegistry } from './workspaceRegistry.js';
@@ -232,7 +232,7 @@ export class SquadRunner {
       issueId: issue.id,
       projectId: issue.projectId,
       // Decided once, here, because every member commits to it.
-      branchName: agentBranchName(`squad-${squad.name}`, `${issue.identifier}-${Date.now().toString().slice(-4)}`),
+      branchName: agentBranchName(`squad-${squad.name}`, `${issue.identifier}-${branchSlug(issue.title, 36)}-${Date.now().toString().slice(-4)}`),
       memberAgentIds: members,
       currentMemberIndex: 0,
       status: 'running',

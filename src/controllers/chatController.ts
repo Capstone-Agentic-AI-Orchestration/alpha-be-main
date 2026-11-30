@@ -421,9 +421,12 @@ chatRouter.post('/chat/threads/:threadId/messages/:messageId/route', desktopOnly
  */
 chatRouter.post('/chat/threads/:threadId/decisions/:messageId/answer', desktopOnly, route(async (req: Request, res: Response) => {
   if (!requireWorkspaceCapability(req, res, 'chat.write')) return;
-  const { answer, senderName } = req.body ?? {};
+  const { answer, senderName, attachmentIds } = req.body ?? {};
   if (typeof answer !== 'string' || !answer.trim() || answer.length > 2_000) {
     return res.status(400).json({ error: 'answer must be between 1 and 2,000 characters' });
+  }
+  if (attachmentIds !== undefined && (!Array.isArray(attachmentIds) || attachmentIds.length > 8 || attachmentIds.some((id: unknown) => typeof id !== 'string'))) {
+    return res.status(400).json({ error: 'attachmentIds must be a list of up to 8 attachment ids' });
   }
   if (req.workspace!.role === 'client') {
     return res.status(403).json({ error: 'Project builds are available to the internal project team.' });
@@ -438,6 +441,7 @@ chatRouter.post('/chat/threads/:threadId/decisions/:messageId/answer', desktopOn
       threadId: thread.id,
       messageId: req.params.messageId,
       answer,
+      ...(attachmentIds?.length ? { attachmentIds } : {}),
       senderName: typeof senderName === 'string' && senderName.trim() ? senderName.trim().slice(0, 120) : 'You',
       routing: { context: req.workspace!, canBuild: workspaceRegistry.can(req.workspace!.role, 'agent.run') }
     });

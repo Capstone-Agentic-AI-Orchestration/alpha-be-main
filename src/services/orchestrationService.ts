@@ -462,7 +462,8 @@ export class OrchestrationService {
       await postPublishedNotice(this.store, completed, publications);
       if (typeof this.store.saveOrchestrationDelivery === 'function') {
         const { OrchestrationDeliveryService } = await import('./orchestrationDeliveryService.js');
-        new OrchestrationDeliveryService(this.store).ensure(completed);
+        // Approving the build is the person's grant to deliver these exact commits into dev.
+        new OrchestrationDeliveryService(this.store).ensure(completed, input.actorId);
       }
       return this.store.getOrchestrationSnapshot(input.runId)!;
     }));

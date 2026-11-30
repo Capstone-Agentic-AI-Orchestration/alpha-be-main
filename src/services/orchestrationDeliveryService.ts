@@ -6,6 +6,7 @@ import { runWithWorkspace } from './workspaceContext.js';
 import { DeliveryGithub, type DeliveryPull } from './orchestrationDeliveryGithub.js';
 import { verifyDeliveryDeployment } from './orchestrationDeliveryHosting.js';
 import { DeliveryError, deliveryPrNumber, type DeliveryRecord, type DeliveryAction, type DeliveryRepository } from './orchestrationDelivery.js';
+import type { DevSyncResult } from './orchestrationDevSync.js';
 
 type Store = Pick<SQLiteService, 'getOrchestrationSnapshot' | 'getOrchestrationDelivery' | 'saveOrchestrationDelivery' | 'listAllOrchestrationDeliveries' | 'hasOrchestrationDeliveryAction'>
   & Partial<Pick<SQLiteService, 'listOrchestrationEvents'>>;
@@ -16,12 +17,21 @@ const checksPassed = (checks: PassedChecks | undefined): boolean => Boolean(chec
   checks.observed.every(command => command && typeof command === 'object' &&
     (command as Record<string, unknown>).exitCode === 0 && (command as Record<string, unknown>).signal === null));
 export type RepairPlanner = (record: DeliveryRecord, snapshot: OrchestrationSnapshot, context: WorkspaceContext) => Promise<string>;
+/** Brings dev into a build's branch, and starts the follow-up build that resolves conflicts. */
+export interface DevSyncRunner {
+  sync(record: DeliveryRecord, snapshot: OrchestrationSnapshot, target: DeliveryRepository): Promise<DevSyncResult>;
+  startConflictRepair(record: DeliveryRecord, snapshot: OrchestrationSnapshot, context: WorkspaceContext, target: DeliveryRepository,
+    conflicts: Extract<DevSyncResult, { kind: 'conflicts' }>): Promise<string>;
+}
+/** GitHub cannot merge this pull request until dev is brought into its branch. */
+const needsDev = (pull: DeliveryPull) => pull.mergeable === false || pull.mergeable_state === 'dirty' || pull.mergeable_state === 'behind';
 const deliveryLocks = new WeakMap<object, Map<string, Promise<unknown>>>();
 
 export class OrchestrationDeliveryService {
   private readonly locks: Map<string, Promise<unknown>>;
   constructor(private readonly store: Store, private readonly github = new DeliveryGithub(),
-    private readonly verifyDeployment = verifyDeliveryDeployment, private readonly prepareRepair?: RepairPlanner) {
+    private readonly verifyDeployment = verifyDeliveryDeployment, private readonly prepareRepair?: RepairPlanner,
+    private readonly devSync?: DevSyncRunner) {
     this.locks = deliveryLocks.get(store) ?? new Map();
     deliveryLocks.set(store, this.locks);
   }
@@ -33,7 +43,12 @@ export class OrchestrationDeliveryService {
     void result.finally(() => { if (this.locks.get(key) === result) this.locks.delete(key); }).catch(() => {});
     return result;
   }
-  ensure(snapshot: OrchestrationSnapshot): DeliveryRecord | undefined {
+  /**
+   * The delivery record of a published build. `approvedBy`, the person who approved and published
+   * it, grants Alpha automatic delivery of those exact commits into dev (bringing dev in when it
+   * moved on, then merging once the required checks pass). Promotion to UAT stays a separate grant.
+   */
+  ensure(snapshot: OrchestrationSnapshot, approvedBy?: string): DeliveryRecord | undefined {
     return runWithWorkspace(snapshot.run.workspaceId, () => {
       const saved = this.store.getOrchestrationDelivery(snapshot.run.id);
       if (saved) return saved;
@@ -49,7 +64,9 @@ export class OrchestrationDeliveryService {
       return this.store.saveOrchestrationDelivery({ runId: snapshot.run.id, workspaceId: snapshot.run.workspaceId,
         projectId: snapshot.run.projectId, ownerId: snapshot.run.createdBy, revision: 0, stage: 'pr_checks',
         reason: 'Build published. Delivery is checking the PRs; UAT readiness is not yet verified.', repositories,
-        createdAt: now, updatedAt: now, repairAttempts: parent?.repairAttempts ?? 0, history: [] });
+        createdAt: now, updatedAt: now, repairAttempts: parent?.repairAttempts ?? 0, history: [],
+        ...(approvedBy ? { authorization: { actorId: approvedBy, grantedAt: now, paused: false, scope: 'dev' as const,
+          sources: repositories.map(repo => ({ repository: repo.repository, head: repo.head })) } } : {}) });
     });
   }
   private save(record: DeliveryRecord, actorId: string, action: string): DeliveryRecord {
@@ -88,7 +105,8 @@ export class OrchestrationDeliveryService {
       // Validation is a Validation agent's accepted task, or Alpha's own final checks passing on the
       // exact commit in this pull request. Plans may leave validation to Alpha, so requiring the task
       // here stopped builds whose every check had passed. The independent review stays required.
-      const validated = (validation.length && fresh(validation.map(task => task.id))) || this.finalChecksPassed(snapshot, repo.repository, repo.head);
+      // After Alpha merged dev in (checks passed on the merge), the final checks stand for the reviewed commit.
+      const validated = (validation.length && fresh(validation.map(task => task.id))) || this.finalChecksPassed(snapshot, repo.repository, repo.syncedFrom ?? repo.head);
       if (!reviews.length || !fresh(reviews.map(task => task.id)) || !validated) {
         throw new DeliveryError(`${repo.repository}: accepted independent Security review and Validation evidence are required after the implementation.`);
       }
@@ -150,6 +168,11 @@ export class OrchestrationDeliveryService {
     await this.github.assertScope(target.repository, target.prNumber);
     if (!original.merged) {
       target.devBase = original.base.sha;
+      if (needsDev(original)) {
+        // Bringing dev in already failed its checks for this dev: that is a repair, not a retry every minute.
+        if (target.devSyncFailure && await this.github.branch(target.repository, 'dev') === target.devSyncFailure.dev) return 'repair_required';
+        return 'dev_sync';
+      }
       return this.checkStage(target, target.head, 'dev', 'pr_checks', 'dev_approval', original.merge_commit_sha);
     }
     if (!original.merge_commit_sha) throw new DeliveryError('GitHub has not supplied the merged commit yet.');
@@ -169,9 +192,13 @@ export class OrchestrationDeliveryService {
       if (child?.run.publication) {
         this.ensure(child); next.stage = 'superseded'; next.reason = 'A reviewed repair build superseded this delivery. Follow its delivery status.'; return next;
       }
-      next.stage = 'repair_required'; next.reason = 'A bounded CI repair plan is available. Review and approve it before specialists edit files.'; return next;
+      next.stage = 'repair_required';
+      next.reason = record.repairKind === 'conflicts'
+        ? 'This build conflicts with dev. The agents that own the conflicting files are resolving them in a follow-up build; once it is reviewed and you approve it, Alpha merges it into dev.'
+        : 'A bounded CI repair plan is available. Review and approve it before specialists edit files.';
+      return next;
     }
-    const priority: DeliveryRecord['stage'][] = ['repair_required', 'pr_checks', 'dev_approval', 'dev_checks', 'uat_prepare', 'uat_checks', 'uat_approval', 'uat_deploying', 'uat_ready'];
+    const priority: DeliveryRecord['stage'][] = ['repair_required', 'dev_sync', 'pr_checks', 'dev_approval', 'dev_checks', 'uat_prepare', 'uat_checks', 'uat_approval', 'uat_deploying', 'uat_ready'];
     const stages = await Promise.all(next.repositories.map(target => this.observeRepository(target)));
     const stage = stages.reduce<DeliveryRecord['stage']>((current, value) => priority.indexOf(value) < priority.indexOf(current) ? value : current, 'uat_ready');
     next.stage = stage;
@@ -181,7 +208,10 @@ export class OrchestrationDeliveryService {
       uat_checks: 'Waiting for checks on the UAT promotion PRs.', uat_approval: 'UAT promotion checks passed. Authorized delivery can merge these commits automatically.',
       uat_deploying: 'Waiting for UAT CI, the matching hosted deployment and HTTP smoke checks.',
       uat_ready: 'UAT deployment and HTTP smoke checks passed for every codebase. Ready for PM review; client handoff remains separate.',
-      repair_required: 'CI failed. The Orchestrator can prepare a scoped repair plan with independent Security review and Validation. No failing check will be bypassed.'
+      dev_sync: 'dev moved on since this build. Alpha brings dev into the build branch and runs the checks; conflicts go to the agents that own the files.',
+      repair_required: next.repositories.find(repo => repo.devSyncFailure)?.devSyncFailure
+        ? `Bringing dev into the build merged cleanly, but the checks failed, so nothing was pushed: ${next.repositories.find(repo => repo.devSyncFailure)!.devSyncFailure!.detail}`
+        : 'CI failed. The Orchestrator can prepare a scoped repair plan with independent Security review and Validation. No failing check will be bypassed.'
     };
     next.reason = reasons[stage]!;
     return next;
@@ -210,9 +240,11 @@ export class OrchestrationDeliveryService {
     const record = runWithWorkspace(context.workspaceId, () => this.store.getOrchestrationDelivery(runId));
     if (!['dev', 'pm', 'admin'].includes(context.role)) return record;
     if (!record?.authorization || record.authorization.paused || record.authorization.actorId !== context.userId) return record;
-    const action: DeliveryAction | undefined = record.stage === 'dev_approval' ? 'merge_dev' : record.stage === 'uat_prepare' ? 'prepare_uat' :
-      record.stage === 'uat_approval' ? 'merge_uat' : undefined;
+    const action: DeliveryAction | undefined = record.stage === 'dev_approval' ? 'merge_dev' : record.stage === 'dev_sync' ? 'sync_dev' :
+      record.stage === 'uat_prepare' ? 'prepare_uat' : record.stage === 'uat_approval' ? 'merge_uat' : undefined;
     if (!action) return record;
+    // Approving a build grants delivery into dev only; promotion to UAT needs its own grant.
+    if (record.authorization.scope === 'dev' && !['merge_dev', 'sync_dev'].includes(action)) return record;
     try {
       return await this.act({ context, runId, projectId: record.projectId, expectedRevision: record.revision, action,
         key: `automatic:${action}:${record.revision}`, automatic: true });
@@ -259,9 +291,10 @@ export class OrchestrationDeliveryService {
         this.save(observed, 'system', 'approval_invalidated');
         throw new DeliveryError('Delivery commits changed. Refresh and review the new evidence before authorizing an action.');
       }
-      const expected = { merge_dev: 'dev_approval', prepare_uat: 'uat_prepare', merge_uat: 'uat_approval', prepare_repair: 'repair_required' };
+      const expected = { merge_dev: 'dev_approval', sync_dev: 'dev_sync', prepare_uat: 'uat_prepare', merge_uat: 'uat_approval', prepare_repair: 'repair_required' };
       if (observed.stage !== expected[input.action]) throw new DeliveryError(observed.reason);
       record = this.save(observed, input.context.userId, `${input.key}:requested:${input.action}`);
+      if (input.action === 'sync_dev') return this.bringDevIn(record, snapshot, input.context, input.key);
       if (input.action === 'prepare_repair') {
         if (record.repairRunId) return record;
         if (record.repairAttempts >= 2) throw new DeliveryError('Two repair plans have been used. Human direction is required before another build.');
@@ -301,6 +334,10 @@ export class OrchestrationDeliveryService {
         } else {
           const sha = await this.github.merge(target.repository, pulls[i], input.action === 'merge_uat' ? target.devHead! : target.head, pulls[i].base.sha);
           if (input.action === 'merge_uat') target.uatHead = sha; else target.devHead = sha;
+          // Merged into dev: the build branch has done its job, so it does not pile up on GitHub.
+          if (input.action === 'merge_dev') {
+            try { await this.github.deleteBuildBranch(target.repository, target.branch); } catch { /* best effort: the merge already happened */ }
+          }
         }
         record = this.save(record, input.context.userId, `${input.action}:${target.repository}`);
       }
@@ -309,5 +346,43 @@ export class OrchestrationDeliveryService {
       // successful merge must never encourage a duplicate remote write.
       return record;
     });
+  }
+
+  /**
+   * Bring dev into each build branch GitHub cannot merge. A clean merge whose checks pass is pushed
+   * and delivery continues on it; failed checks push nothing and wait for dev to move or a repair;
+   * conflicts start a follow-up build in which the owning agents resolve them.
+   */
+  private async bringDevIn(record: DeliveryRecord, snapshot: OrchestrationSnapshot, context: WorkspaceContext, key: string): Promise<DeliveryRecord> {
+    if (!this.devSync) throw new DeliveryError('Bringing dev into a build is not available here.');
+    for (const target of record.repositories) {
+      const pull = await this.github.pull(target.repository, target.prNumber);
+      this.assertPull(target, pull, false);
+      if (pull.merged || !needsDev(pull)) continue;
+      const result = await this.devSync.sync(record, snapshot, target);
+      if (result.kind === 'up_to_date') continue;
+      if (result.kind === 'synced') {
+        target.syncedFrom ??= target.head;
+        target.head = result.head;
+        delete target.devSyncFailure;
+        if (record.authorization) record.authorization = { ...record.authorization,
+          sources: record.authorization.sources.map(source => source.repository === target.repository ? { ...source, head: result.head } : source) };
+        record = this.save({ ...record, reason: `Brought dev into ${target.branch} with no conflicts; ${result.detail}` }, context.userId, `sync_dev:${target.repository}`);
+        continue;
+      }
+      if (result.kind === 'checks_failed') {
+        target.devSyncFailure = { dev: result.dev, detail: result.detail.slice(0, 600) };
+        return this.save({ ...record, stage: 'repair_required',
+          reason: `Bringing dev into ${target.branch} merged cleanly, but the checks failed, so nothing was pushed: ${target.devSyncFailure.detail}` }, context.userId, `${key}:done`);
+      }
+      if (record.repairAttempts >= 2) {
+        return this.save({ ...record, stage: 'blocked', reason: `${target.repository} conflicts with dev again in ${result.files.join(', ')}, and two follow-up builds have been used. A person needs to decide how these changes fit together.` }, context.userId, `${key}:done`);
+      }
+      record = this.save({ ...record, repairAttempts: record.repairAttempts + 1 }, context.userId, 'repair_reserved');
+      const repairRunId = await this.devSync.startConflictRepair(record, snapshot, context, target, result);
+      return this.save({ ...record, repairRunId, repairKind: 'conflicts', stage: 'repair_required',
+        reason: `${target.repository} conflicts with dev in ${result.files.join(', ')}. The agents that own these files are resolving them in a follow-up build; once it is reviewed and you approve it, Alpha merges it into dev.` }, context.userId, `${key}:done`);
+    }
+    return this.save({ ...record, reason: 'dev is in every build branch. Waiting for fresh CI on the updated pull requests.' }, context.userId, `${key}:done`);
   }
 }

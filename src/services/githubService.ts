@@ -2067,3 +2067,14 @@ export class GitHubService implements IGitHubService {
 }
 
 export const githubService = new GitHubService();
+/**
+ * Publish one local commit as a new branch on GitHub without checking it out: the conflicted
+ * merge of dev that the owning agents resolve in a follow-up build. Never forced.
+ */
+export async function pushCommitToBranch(cwd: string, expectedRepo: string, commit: string, branchName: string): Promise<void> {
+  assertOwnerRepo(expectedRepo);
+  assertSafeBranchName(branchName);
+  if (!/^[a-f0-9]{40,64}$/i.test(commit)) throw new Error('Publishing a merge needs a full commit ID.');
+  await withGitHubRepository(cwd, git => git(['push', '--porcelain', '--no-verify', `https://github.com/${expectedRepo}.git`, `${commit}:refs/heads/${branchName}`]));
+}
+
