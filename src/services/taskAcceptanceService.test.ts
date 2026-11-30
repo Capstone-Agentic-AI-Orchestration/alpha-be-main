@@ -465,6 +465,50 @@ describe('task acceptance and targeted correction', () => {
     expect(store.listAllPublishedOrchestrationSnapshots().some(snapshot => snapshot.run.id === current.run.id)).toBe(true);
   });
 
+  it('keeps a baseline review\'s findings about pre-existing code as notes instead of rejecting them (Bug 8)', async () => {
+    const tempRoot = path.resolve(process.cwd(), '..', '.tmp-tests');
+    fs.mkdirSync(tempRoot, { recursive: true });
+    directory = fs.mkdtempSync(path.join(tempRoot, 'baseline-review-'));
+    const repository = path.join(directory, 'repository');
+    fs.mkdirSync(repository);
+    git(repository, ['init', '-b', 'main']);
+    fs.writeFileSync(path.join(repository, 'package.json'), '{"scripts":{"test":"echo no tests"}}\n');
+    const baseCommit = commit(repository, 'Base');
+    store = new SQLiteService({ dbPath: path.join(directory, 'alpha.db'), seedDefaults: false });
+    runWithWorkspace(workspaceId, () => store!.addAllowedPath(directory, 'baseline review fixture'));
+    vi.spyOn(store, 'getAgents').mockReturnValue([{ id: 'security', role: 'Security / Code Quality Agent' }] as any);
+    const launches: OrchestrationLaunchRequest[] = [];
+    const orchestration = new OrchestrationService(store, {
+      async prepare(request) {
+        const branchName = `alpha/orchestration/${request.runId.replace(/[^a-zA-Z0-9]/g, '').slice(-20).toLowerCase()}`;
+        if (git(repository, ['branch', '--show-current']) !== branchName) git(repository, ['checkout', '-b', branchName]);
+        return { startingCommit: baseCommit, branchName, baseRef: 'main', workingDir: repository };
+      },
+      async launch(request) { launches.push(request); return { prototypeRunId: `prototype-${request.attemptId}` }; }
+    });
+    const plan = parseOrchestrationPlan({ schemaVersion: 1, goal: 'Review the codebase for security problems',
+      requirements: [{ id: 'R1', description: 'Report security problems in the current code.' }],
+      tasks: [{ id: 'sec-base', title: 'Baseline security review', description: 'Review the existing code.', kind: 'review', ownerAgentId: 'security',
+        dependsOn: [], requirementIds: ['R1'], acceptanceCriteria: ['Problems are reported with evidence.'], requiredChecks: [],
+        scope: { includePaths: ['**'], excludePaths: [] } }] });
+    let current = await startAndApprove(orchestration, { workspaceId, projectId, issueId, repository: 'acme/report',
+      requestKey: 'baseline-review', requestFingerprint: 'baseline-review', createdBy: 'user-test', executorId: 'desktop-test',
+      eligibleAgents: [{ id: 'security', role: 'Security / Code Quality Agent' }], plan, baseRef: 'main' });
+    const request = launches[0];
+    current = (await orchestration.handleRunnerCompleted(completedRun(request, baseCommit, [], {
+      summary: 'One pre-existing problem found.', deliverables: [{ summary: 'Reviewed package.json.', paths: ['package.json'] }],
+      reviewFindings: [{ targetTaskId: 'sec-base', severity: 'blocking', title: 'Root checks are placeholders', path: 'package.json',
+        evidence: 'The test script only echoes.', instruction: 'Add real test scripts.' }] })))!;
+    const acceptance = new TaskAcceptanceService(store, orchestration, { worktreePathFor: () => repository, runVerification: vi.fn() });
+    const outcome = await acceptance.evaluateAndAccept({ workspaceId, runId: current.run.id, taskId: request.taskId, attemptId: request.attemptId, acceptedBy: 'orchestrator' });
+    expect(outcome.reason ?? '').not.toMatch(/does not refer to accepted code/);
+    expect(['accepted', 'completed']).toContain(outcome.decision);
+    const saved = outcome.snapshot.attempts.find(item => item.id === request.attemptId)?.result?.agentReport as { deliverables: Array<{ summary: string }>; reviewFindings: unknown[] };
+    expect(saved.reviewFindings).toEqual([]);
+    expect(saved.deliverables.some(item => item.summary.startsWith('Pre-existing issue (blocking): Root checks are placeholders.'))).toBe(true);
+    expect(outcome.snapshot.tasks.some(task => task.kind !== 'review')).toBe(false);
+  });
+
   it('allows scoped evolution of an accepted file in a persisted later milestone', async () => {
     const tempRoot = path.resolve(process.cwd(), '..', '.tmp-tests');
     fs.mkdirSync(tempRoot, { recursive: true });

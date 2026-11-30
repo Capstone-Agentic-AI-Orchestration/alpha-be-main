@@ -5,6 +5,7 @@ import path from 'node:path';
 import { taskAuditEvidence, finalDependencyAuditProblem } from './orchestrationAuditEvidence.js';
 import type { PrototypeRun, RunVerificationEvidence } from '../models/index.js';
 import { normalizeAndValidateAgentReport } from './orchestrationAgentReport.js';
+import type { OrchestrationAgentReport } from './orchestrationContract.js';
 import { getCurrentBranch, getGitChangedPaths, getGitFileAtCommit, getHeadCommit, isGitWorkingTreeClean } from '../utils/gitUtils.js';
 import { runVerification, type VerificationResult } from './verificationService.js';
 import { clearCheckpointByproducts } from './runByproducts.js';
@@ -359,7 +360,11 @@ export class TaskAcceptanceService {
         return this.blockAcceptanceFailure(snapshot, task, attempt, input.acceptedBy,
           new Error(reportValidation.error), input.now);
       }
-      const canonicalReport = reportValidation.report as unknown as Record<string, unknown>;
+      const baselineReview = isBaselineReview(task, snapshot.tasks);
+      // A baseline review's findings are notes about code no build task owns: kept in its report, never routed.
+      const canonicalReport = baselineReview && reportValidation.report.reviewFindings?.length
+        ? advisoryReport(reportValidation.report as unknown as Record<string, unknown>, reportValidation.report.reviewFindings)
+        : reportValidation.report as unknown as Record<string, unknown>;
 
       let evidence: Record<string, unknown>;
       try {
@@ -369,12 +374,13 @@ export class TaskAcceptanceService {
       }
       if (task.kind === 'review') {
         const report = reportValidation.report;
+        const routedFindings = baselineReview ? [] : report.reviewFindings!;
         let amendment;
         try {
           amendment = buildOrchestrationReviewAmendment(
             snapshot,
             task,
-            report.reviewFindings!,
+            routedFindings,
             this.store.getAgents().filter(agent => !agent.isArchived).map(agent => ({ id: agent.id, role: agent.role }))
           );
         } catch (error) {
@@ -389,6 +395,7 @@ export class TaskAcceptanceService {
           return { decision: 'rejected', snapshot: rejected, reason };
         }
         evidence.reviewFindingCount = report.reviewFindings!.length;
+        if (baselineReview) evidence.advisoryFindingCount = report.reviewFindings!.length;
         evidence.routedCorrectionTaskIds = [...new Set(amendment.findings.flatMap(finding => finding.correctionTaskId ? [finding.correctionTaskId] : []))];
         let accepted = await this.orchestration.acceptReviewOutcome({
           workspaceId: input.workspaceId,
@@ -539,10 +546,13 @@ export class TaskAcceptanceService {
         });
       }
       const seenFindings = new Set<string>();
+      const baselineReview = isBaselineReview(task, snapshot.tasks);
       for (const finding of report.reviewFindings) {
         const key = `${finding.targetTaskId}\0${finding.path ?? ''}\0${finding.title.toLowerCase()}`;
         if (seenFindings.has(key)) return fail('The independent review contains a duplicate finding.', { check: 'duplicate_review_finding', title: finding.title });
         seenFindings.add(key);
+        // Code that was there before the build has no owning task; the finding becomes a note.
+        if (baselineReview) continue;
         const target = snapshot.tasks.find(candidate => candidate.id === finding.targetTaskId);
         const root = target && reviewRootTask(target, snapshot.tasks);
         if (!target || target.status !== 'accepted' || !isImplementationTask(target.kind) || !root ||
@@ -1179,3 +1189,22 @@ export class TaskAcceptanceService {
     return { decision: completedReport ? 'completed' : 'awaiting_approval', snapshot: awaitingApproval, evidence };
   }
 }
+/**
+ * A review that checks no build work: nothing it depends on, directly or not, is a code task.
+ * Its findings are about code that was there before the build, which no task owns and no
+ * correction can be routed to, so they are kept as advisory notes for the person.
+ */
+function isBaselineReview(task: OrchestrationTaskRecord, tasks: readonly OrchestrationTaskRecord[]): boolean {
+  return task.kind === 'review' && !tasks.some(candidate => isImplementationTask(candidate.kind) && dependsTransitivelyOn(task, candidate.id, tasks));
+}
+
+/** A baseline review's findings as report deliverables the person reads; no correction is routed. */
+function advisoryReport(report: Record<string, unknown>, findings: NonNullable<OrchestrationAgentReport['reviewFindings']>): Record<string, unknown> {
+  const notes = findings.map(finding => ({
+    summary: `Pre-existing issue (${finding.severity}): ${finding.title}. ${finding.evidence} Suggested fix: ${finding.instruction}`.slice(0, 4_000),
+    paths: finding.path ? [finding.path] : []
+  }));
+  const deliverables = [...((report.deliverables as unknown[]) ?? []), ...notes].slice(0, 20);
+  return { ...report, deliverables, reviewFindings: [] };
+}
+

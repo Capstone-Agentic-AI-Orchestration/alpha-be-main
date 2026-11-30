@@ -1,5 +1,6 @@
 import type { Agent, RuntimeEngine as Runtime } from '../models/index.js';
 import { agentReadiness } from './agentReadiness.js';
+import { buildTaskRuntimeProblem } from './buildTaskRuntime.js';
 import { roleCanPlan } from './agentRoleContracts.js';
 import { resolveAgent } from './personaService.js';
 import { plannerModelName } from './projectBuildOrchestrator.js';
@@ -30,10 +31,10 @@ export function selectPlanner(eligible: PlanningAgent[], runtimes: Runtime[]): P
   return candidates.find(item => item.persona.role.trim().toLowerCase() === 'orchestrator agent') ?? candidates[0];
 }
 
-/** What the planner is told about each agent it may assign. */
+/** What the planner is told about each agent it may assign. An agent whose runtime cannot carry a build task is not ready for one. */
 export function plannableAgents(eligible: PlanningAgent[]) {
   return eligible.map(({ agent, persona }) => ({ id: agent.id, role: persona.role, name: persona.name,
-    description: (agent.description ?? '').slice(0, 240), ready: true as const, official: Boolean(agent.templateKey) }));
+    description: (agent.description ?? '').slice(0, 240), ready: !buildTaskRuntimeProblem(persona.modelProvider), official: Boolean(agent.templateKey) }));
 }
 
 /** The planner identity passed to the planning model. */

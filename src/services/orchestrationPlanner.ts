@@ -340,7 +340,8 @@ function planningScripts(input: OrchestrationPlanningInput): (repository: string
 
 /** Apply the corrections that have one safe answer (see orchestrationPlanCorrections), and say what changed. */
 function correctedPlan<P extends Parameters<typeof correctPlanSafely>[0]>(plan: P, input: OrchestrationPlanningInput): P {
-  const { plan: corrected, corrections } = correctPlanSafely(plan, input.eligibleAgents, planningScripts(input));
+  // Only agents that may own a task: an added review never goes to one that is not ready.
+  const { plan: corrected, corrections } = correctPlanSafely(plan, input.eligibleAgents.filter(agent => agent.ready !== false), planningScripts(input));
   if (corrections.length) logInfo(`Plan corrected before its checks: ${corrections.join(' ')}`);
   return noteUntouchedRepositories(notePictureMissing(nameRequiredLockfiles(corrected, input), input), input);
 }
