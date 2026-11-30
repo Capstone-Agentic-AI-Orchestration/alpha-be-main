@@ -69,6 +69,17 @@ describe('agents merging approved builds into dev', () => {
     expect(f.github.prepareUat).not.toHaveBeenCalled();
   });
 
+  it('names the checks that failed instead of a bare "CI failed"', async () => {
+    const f = fixture();
+    f.github.checks.mockResolvedValue({ required: ['CI'], state: 'failed', checks: [
+      { name: 'CI', state: 'failed' }, { name: 'api-docker', state: 'skipped' }
+    ] } as never);
+    const record = await f.refresh();
+    expect(record.stage).toBe('repair_required');
+    expect(record.reason).toContain('CI failed: CI (shop).');
+    expect(record.reason).not.toContain('api-docker');
+  });
+
   it('brings a dev that moved on into the branch, then merges the updated pull request', async () => {
     const f = fixture();
     f.pull.mergeable_state = 'behind';

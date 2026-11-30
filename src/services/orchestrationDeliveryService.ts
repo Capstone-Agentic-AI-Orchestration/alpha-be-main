@@ -5,7 +5,7 @@ import type { WorkspaceContext } from './workspaceRegistry.js';
 import { runWithWorkspace } from './workspaceContext.js';
 import { DeliveryGithub, type DeliveryPull } from './orchestrationDeliveryGithub.js';
 import { verifyDeliveryDeployment } from './orchestrationDeliveryHosting.js';
-import { DeliveryError, deliveryPrNumber, type DeliveryRecord, type DeliveryAction, type DeliveryRepository } from './orchestrationDelivery.js';
+import { blocksDelivery, DeliveryError, deliveryPrNumber, type DeliveryRecord, type DeliveryAction, type DeliveryRepository } from './orchestrationDelivery.js';
 import type { DevSyncResult } from './orchestrationDevSync.js';
 
 type Store = Pick<SQLiteService, 'getOrchestrationSnapshot' | 'getOrchestrationDelivery' | 'saveOrchestrationDelivery' | 'listAllOrchestrationDeliveries' | 'hasOrchestrationDeliveryAction'>
@@ -25,6 +25,18 @@ export interface DevSyncRunner {
 }
 /** GitHub cannot merge this pull request until dev is brought into its branch. */
 const needsDev = (pull: DeliveryPull) => pull.mergeable === false || pull.mergeable_state === 'dirty' || pull.mergeable_state === 'behind';
+
+/** ": api-unit-tests / Backend Unit Tests (shop-be)", naming the checks that stopped delivery. */
+function failedChecksText(repositories: readonly DeliveryRepository[]): string {
+  const failed = repositories.flatMap(repo => (repo.checks ?? []).filter(check => blocksDelivery(check, repo.requiredChecks ?? []))
+    .map(check => {
+      const skipped = check.state === 'skipped' ? ', required but skipped' : '';
+      return `${check.name} (${repo.repository.split('/').pop()}${skipped})`;
+    }));
+  if (!failed.length) return '';
+  const more = failed.length > 6 ? ` and ${failed.length - 6} more` : '';
+  return ': ' + failed.slice(0, 6).join('; ') + more;
+}
 const deliveryLocks = new WeakMap<object, Map<string, Promise<unknown>>>();
 
 export class OrchestrationDeliveryService {
@@ -211,7 +223,7 @@ export class OrchestrationDeliveryService {
       dev_sync: 'dev moved on since this build. Alpha brings dev into the build branch and runs the checks; conflicts go to the agents that own the files.',
       repair_required: next.repositories.find(repo => repo.devSyncFailure)?.devSyncFailure
         ? `Bringing dev into the build merged cleanly, but the checks failed, so nothing was pushed: ${next.repositories.find(repo => repo.devSyncFailure)!.devSyncFailure!.detail}`
-        : 'CI failed. The Orchestrator can prepare a scoped repair plan with independent Security review and Validation. No failing check will be bypassed.'
+        : `CI failed${failedChecksText(next.repositories)}. The Orchestrator can prepare a scoped repair plan with independent Security review and Validation. No failing check will be bypassed.`
     };
     next.reason = reasons[stage]!;
     return next;

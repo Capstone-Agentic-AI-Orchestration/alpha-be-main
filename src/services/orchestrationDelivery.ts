@@ -5,7 +5,8 @@ export type DeliveryStage = 'pr_checks' | 'dev_approval' | 'dev_checks' | 'uat_p
   'dev_sync';
 
 export interface DeliveryCheck {
-  name: string; state: 'passed' | 'pending' | 'failed'; url?: string;
+  /** skipped: the job did not run (a conditional job, or a neutral result). Fine unless the check is required. */
+  name: string; state: 'passed' | 'skipped' | 'pending' | 'failed'; url?: string;
 }
 export interface DeliveryRepository {
   repository: string; branch: string; head: string; prNumber: number; prUrl: string;
@@ -47,10 +48,21 @@ export function deliveryPrNumber(url: string, repository: string): number {
   return Number(url.slice(prefix.length));
 }
 
+/**
+ * Required checks must pass; a required check that was skipped did not check anything, so it
+ * counts as failed. Other jobs only stop delivery when they fail: a workflow's conditional job
+ * (a Docker image built only on main, integration tests that need a database) is skipped on
+ * pull requests by design, and used to make every such pull request look like failed CI.
+ */
 export function checksState(checks: DeliveryCheck[], required: string[]): 'passed' | 'pending' | 'failed' {
   if (!required.length) throw new DeliveryError('No required CI checks are configured. Configure branch protection before delivery can continue.');
-  if (checks.some(check => check.state === 'failed')) return 'failed';
+  if (checks.some(check => blocksDelivery(check, required))) return 'failed';
   if (required.some(name => !checks.some(check => check.name === name && check.state === 'passed')) ||
       checks.some(check => check.state === 'pending')) return 'pending';
   return 'passed';
+}
+
+/** A check that stops delivery: it failed, or it is required and was skipped. */
+export function blocksDelivery(check: DeliveryCheck, required: readonly string[]): boolean {
+  return check.state === 'failed' || (check.state === 'skipped' && required.includes(check.name));
 }

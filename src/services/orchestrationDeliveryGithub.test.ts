@@ -29,8 +29,25 @@ describe('delivery GitHub evidence', () => {
     f.setStatuses([{ context: 'CI', state: 'success' }]);
     expect((await f.github.checks('acme/shop', 'a', 'dev')).state).toBe('pending');
   });
-  it.each(['skipped', 'neutral', 'cancelled', 'timed_out', 'failure'])('does not accept %s as a passing check', async conclusion => {
+  it.each(['skipped', 'neutral', 'cancelled', 'timed_out', 'failure'])('does not accept %s as a passing required check', async conclusion => {
     const f = apiFixture(); f.setChecks([{ name: 'CI', status: 'completed', conclusion, app: { id: 10 } }]);
+    expect((await f.github.checks('acme/shop', 'a', 'dev')).state).toBe('failed');
+  });
+  it('passes when a job that is not required was skipped, and fails when one failed', async () => {
+    const f = apiFixture();
+    f.setChecks([
+      { name: 'CI', status: 'completed', conclusion: 'success', app: { id: 10 } },
+      { name: 'api-docker', status: 'completed', conclusion: 'skipped', app: { id: 10 } },
+      { name: 'api-unit-tests / Integration Tests', status: 'completed', conclusion: 'neutral', app: { id: 10 } }
+    ]);
+    const evidence = await f.github.checks('acme/shop', 'a', 'dev');
+    expect(evidence.state).toBe('passed');
+    expect(evidence.checks.find(check => check.name === 'api-docker')?.state).toBe('skipped');
+
+    f.setChecks([
+      { name: 'CI', status: 'completed', conclusion: 'success', app: { id: 10 } },
+      { name: 'codeql', status: 'completed', conclusion: 'failure', app: { id: 10 } }
+    ]);
     expect((await f.github.checks('acme/shop', 'a', 'dev')).state).toBe('failed');
   });
   it('blocks missing policy instead of treating no checks as green', async () => {
