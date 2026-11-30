@@ -34,6 +34,12 @@ export class SupabaseTicketDocumentObjectStore implements TicketDocumentObjectSt
     if (bytes.byteLength < 1 || bytes.byteLength > MAX_TICKET_DOCUMENT_BYTES) throw new TicketDocumentStorageError();
     return bytes;
   }
+
+  async remove(paths: string[]): Promise<void> {
+    if (paths.some(path => !safePath(path))) throw new TicketDocumentStorageError();
+    const { error } = await this.client.storage.from(TICKET_DOCUMENT_BUCKET).remove(paths);
+    if (error) throw new TicketDocumentStorageError();
+  }
 }
 
 function safePath(path: string): boolean {

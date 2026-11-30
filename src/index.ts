@@ -61,6 +61,7 @@ import { ALPHA_TICKETING_ACK_EMAIL_ENABLED, BREVO_API_KEY, BREVO_SENDER_EMAIL, B
 import { RESEND_API_KEY, RESEND_SENDER_EMAIL, RESEND_SENDER_NAME, RESEND_TEST_RECIPIENT } from './config/env.js';
 import { startTicketAcknowledgmentDelivery } from './services/ticketAcknowledgmentDeliveryService.js';
 import { startOperationsMonitoringWorker } from './services/operationsWorker.js';
+import { startDeletedProjectObjectCleanup } from './services/deletedProjectObjectCleanup.js';
 import { createTicketAcknowledgmentEmailProvider } from './services/ticketAcknowledgmentEmailProvider.js';
 import { createTicketInvitationEmailProvider } from './services/ticketInvitationEmailProvider.js';
 import { startTicketInvitationEmailDelivery } from './services/ticketInvitationEmailDeliveryService.js';
@@ -567,6 +568,7 @@ function onListening(): void {
   if (IS_CLOUD) {
     logInfo('Cloud mode: runner, runtime discovery and local scaffolding are disabled.');
     startOperationsMonitoringWorker(server);
+    server.once('close', startDeletedProjectObjectCleanup(database()));
 
     // The default workspace's row, roster and core squad; see seedDefaultWorkspace.
     seedDefaultWorkspace().catch(err => logError('Could not seed the default workspace:', err));

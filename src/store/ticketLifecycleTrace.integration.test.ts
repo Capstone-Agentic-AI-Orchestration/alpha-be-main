@@ -24,6 +24,7 @@ import { createTicketScopeService } from '../services/ticketScopeService.js';
 import { createTicketLifecycleRuntime } from '../services/ticketLifecycleRuntime.js';
 import { createTicketReadService } from '../services/ticketReadService.js';
 import { createClientTicketInvitationSecretProtector } from '../ticketing/clientTicketSecrets.js';
+import { removeDeletedProjectObjects } from '../services/deletedProjectObjectCleanup.js';
 
 // Synthetic, isolated QA only: provider verification and the finished run are simulated.
 describe('QA ticket identity chain', () => {
@@ -153,6 +154,33 @@ describe('QA ticket identity chain', () => {
       await lifecycle.commands.execute(target, client, { schemaVersion: 1, operationId: randomUUID(), expectedVersion: await version(), command: { type: 'accept_delivery', deliveryId: corrected.deliveryId } });
       // Client acceptance closes the request; there is no separate PM closing step.
       expect((await reads.detail(target, client)).status).toBe('closed');
+
+      // A PM's confirmed project deletion can remove the entire request even
+      // after acceptance. Individual evidence remains immutable.
+      await expect(db.query('delete from alpha_private.ticket_issue_reviews where issue_id = $1', [task.id]))
+        .rejects.toMatchObject({ sqlState: '23514' });
+      const documentPath = 'trace-workspace/trace-ticket/trace-document';
+      await db.query(`insert into alpha_private.ticket_documents
+        (id,workspace_id,ticket_id,document_group_id,version_number,author_kind,author_id,operation_id,
+         fingerprint,original_filename,content_type,byte_length,sha256,storage_path,change_proposed,created_at)
+        values ('trace-document',$1,$2,'trace-document',1,'client',$3,'trace-upload',
+                repeat('a',64),'scope.txt','text/plain',1,repeat('a',64),$4,false,now())`,
+      [workspaceId, target.ticketId, clientId, documentPath]);
+      const projectStore = new PostgresProjectStore(db);
+      await expect(projectStore.removeWithRequests(workspaceId, project.id, 'QA')).resolves.toBe(true);
+      await expect(projectStore.get(workspaceId, project.id)).resolves.toBeNull();
+      await expect(taskStore.get(workspaceId, task.id)).resolves.toBeNull();
+      expect((await db.query('select id from alpha_private.tickets where workspace_id=$1 and id=$2', [workspaceId, target.ticketId])).rows).toEqual([]);
+      expect((await db.query('select id from alpha_private.ticket_central_intakes where id=$1', [intakeId])).rows).toEqual([]);
+      expect((await db.query('select issue_id from alpha_private.ticket_work_bindings where issue_id=$1', [task.id])).rows).toEqual([]);
+      expect((await db.query('select client_user_id from alpha_private.ticket_service_grants where workspace_id=$1 and client_user_id=$2', [workspaceId, clientId])).rows).toHaveLength(1);
+      await db.query("update alpha_private.deleted_project_objects set enqueued_at = now() - interval '6 minutes'");
+      await expect(removeDeletedProjectObjects(db, { async remove() { throw new Error('Storage unavailable'); } }))
+        .rejects.toThrow('Storage unavailable');
+      const removedPaths: string[] = [];
+      await removeDeletedProjectObjects(db, { async remove(paths) { removedPaths.push(...paths); } });
+      expect(removedPaths).toEqual([documentPath]);
+      expect((await db.query('select storage_path from alpha_private.deleted_project_objects')).rows).toEqual([]);
     } finally {
       await pg.close();
     }

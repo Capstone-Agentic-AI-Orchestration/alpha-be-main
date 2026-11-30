@@ -1,7 +1,7 @@
 import type { BuildStepPhase, Project, ProjectBuildStep, ProjectResource } from '../models/index.js';
 import { BuildStepError, normalizeBuildSteps } from './buildSteps.js';
 import { DatabaseError, type Sql } from './database.js';
-import { ProjectArchiveUnavailableError, ProjectLinkedToTicketError, withProjectDefaults, type ProjectStore } from './projectStore.js';
+import { ProjectArchiveUnavailableError, ProjectLinkedToTicketError, ProjectRequestDeletionUnavailableError, withProjectDefaults, type ProjectStore } from './projectStore.js';
 
 /**
  * Projects in the cloud.
@@ -155,6 +155,21 @@ export class PostgresProjectStore implements ProjectStore {
       }
       throw error;
     }
+  }
+
+  async assertRequestDeletionAvailable(): Promise<void> {
+    const { rows } = await this.sql.query<{ available: boolean }>(
+      "select to_regprocedure('alpha_private.delete_project_with_requests(text,text,text)') is not null as available"
+    );
+    if (!rows[0]?.available) throw new ProjectRequestDeletionUnavailableError();
+  }
+
+  async removeWithRequests(workspaceId: string, id: string, confirmation: string): Promise<boolean> {
+    const { rows } = await this.sql.query<{ deleted: boolean }>(
+      'select alpha_private.delete_project_with_requests($1, $2, $3) as deleted',
+      [workspaceId, id, confirmation]
+    );
+    return rows[0]?.deleted === true;
   }
 
   async setArchived(workspaceId: string, id: string, archive: { at: string; by: string } | null): Promise<Project | null> {

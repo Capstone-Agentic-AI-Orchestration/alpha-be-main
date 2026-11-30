@@ -14,9 +14,11 @@ import { sqliteService } from '../services/sqliteService.js';
 import { machineRuntimes } from '../services/machineRuntimes.js';
 import { BUILTIN_SKILLS } from '../services/builtinSkills.js';
 import { BuildStepError } from '../store/buildSteps.js';
-import { ProjectArchiveUnavailableError, ProjectLinkedToTicketError } from '../store/projectStore.js';
-import { archiveProject, restoreProject } from '../services/projectArchiveService.js';
-import { deleteProjectRepository, RepoDeletionError, type RepoDeletionResult } from '../services/repoDeletionService.js';
+import { DatabaseError } from '../store/database.js';
+import { ProjectArchiveUnavailableError, ProjectLinkedToTicketError, ProjectRequestDeletionUnavailableError } from '../store/projectStore.js';
+import { archiveProject, restoreProject, ProjectArchiveNotFoundError, ProjectRepositoryRestoreError, type ProjectArchiveResult } from '../services/projectArchiveService.js';
+import { deleteProjectRepository, removeProjectRepositoryLocalCopies, RepoDeletionError, type RepoDeletionResult } from '../services/repoDeletionService.js';
+import { relayToCloud } from './cloudRelay.js';
 import { reposForProject } from '../services/githubIssueMapping.js';
 import { GitHubApiError } from '../services/githubApi.js';
 import { agentValidationError } from './agentValidation.js';
@@ -730,8 +732,35 @@ dataRouter.put('/projects/:id', route(async (req: Request, res: Response) => {
 
 dataRouter.delete('/projects/:id', route(async (req: Request, res: Response) => {
   if (!requireWorkspaceCapability(req, res, 'project.manage')) return;
-  if (!requireProjectWorkspace(req, res, req.params.id)) return;
   const workspaceId = req.workspace!.workspaceId;
+  const withRepositories = req.query.repositories === 'delete';
+  const withRequests = req.query.requests === 'delete';
+  if (withRepositories && !requireWorkspaceCapability(req, res, 'project.provision_repository')) return;
+
+  // The cloud owns the tickets. Only remove the desktop's copy after the
+  // shared project has been deleted successfully.
+  if (!IS_CLOUD && supabaseService.sharesBoard() && await relayToCloud(req, res, {
+    timeoutMs: 300_000,
+    mirror: async (answer: { success?: boolean; repositories?: RepoDeletionResult[] }) => {
+      if (!answer?.success) return;
+      try {
+        const project = await projectStore().get(workspaceId, req.params.id);
+        if (project && withRepositories) {
+          for (const repository of answer.repositories ?? []) {
+            repository.localCopies = await removeProjectRepositoryLocalCopies(project, repository.repo);
+          }
+        }
+        await projectStore().remove(workspaceId, req.params.id);
+        await workspaceRegistry.unbind('projects', req.params.id);
+      } catch (error) {
+        logError('Could not remove the deleted project from this device:', error);
+      }
+    },
+  })) return;
+  if (withRequests && supabaseService.sharesBoard()) {
+    return res.status(503).json({ error: 'Connect to the Alpha cloud to delete a shared project and its requests.' });
+  }
+  if (!requireProjectWorkspace(req, res, req.params.id)) return;
 
   /*
    * ?repositories=delete also deletes every repository of the project, with
@@ -740,19 +769,24 @@ dataRouter.delete('/projects/:id', route(async (req: Request, res: Response) => 
    * could not delete and the delete can simply be tried again.
    */
   const repositories: RepoDeletionResult[] = [];
-  const withRepositories = req.query.repositories === 'delete';
-  if (withRepositories) {
-    if (!requireWorkspaceCapability(req, res, 'project.provision_repository')) return;
+  const confirm = typeof req.query.confirm === 'string' ? req.query.confirm.trim() : '';
+  if (withRepositories || withRequests) {
     let project = await projectStore().get(workspaceId, req.params.id);
     if (!project) return res.status(404).json({ error: 'Project not found' });
-    const confirm = typeof req.query.confirm === 'string' ? req.query.confirm.trim().toLowerCase() : '';
-    if (confirm !== project.key.toLowerCase()) {
-      return res.status(400).json({ error: `Type ${project.key} to confirm deleting the project and its repositories.` });
+    if (confirm.toLowerCase() !== project.key.toLowerCase()) {
+      return res.status(400).json({ error: `Type ${project.key} to confirm deleting the project.` });
     }
-    if (await projectStore().linkedToTickets(workspaceId, project.id)) {
+    if (withRequests) {
+      try {
+        await projectStore().assertRequestDeletionAvailable();
+      } catch (error) {
+        if (error instanceof ProjectRequestDeletionUnavailableError) return res.status(503).json({ error: error.message });
+        throw error;
+      }
+    } else if (await projectStore().linkedToTickets(workspaceId, project.id)) {
       return res.status(409).json({ error: `${TICKET_LINKED} Nothing was deleted.` });
     }
-    for (const repo of reposForProject(project)) {
+    for (const repo of withRepositories ? reposForProject(project) : []) {
       try {
         const result = await deleteProjectRepository({ workspaceId, project, repo });
         repositories.push(result);
@@ -775,10 +809,15 @@ dataRouter.delete('/projects/:id', route(async (req: Request, res: Response) => 
 
   let deleted: boolean;
   try {
-    deleted = await projectStore().remove(workspaceId, req.params.id);
+    deleted = withRequests
+      ? await projectStore().removeWithRequests(workspaceId, req.params.id, confirm)
+      : await projectStore().remove(workspaceId, req.params.id);
   } catch (error) {
     if (error instanceof ProjectLinkedToTicketError) {
       return res.status(409).json({ error: TICKET_LINKED, repositories });
+    }
+    if (withRequests && (error instanceof DatabaseError ? error.sqlState : (error as { code?: string })?.code) === '22023') {
+      return res.status(409).json({ error: 'The project key changed. Refresh and confirm the current key.', repositories });
     }
     throw error;
   }
@@ -799,14 +838,16 @@ const TICKET_LINKED = 'This project is linked to one or more client tickets. Unl
  */
 dataRouter.post('/projects/:id/archive', route(async (req: Request, res: Response) => {
   if (!requireWorkspaceCapability(req, res, 'project.manage')) return;
+  if (await relayProjectArchive(req, res)) return;
   if (!requireProjectWorkspace(req, res, req.params.id)) return;
   const project = await projectStore().get(req.workspace!.workspaceId, req.params.id);
   if (!project) return res.status(404).json({ error: 'Project not found' });
   try {
     const result = await archiveProject({ workspaceId: req.workspace!.workspaceId, project, by: req.workspace!.userId });
-    void supabaseService.shareProjectArchive(result.project);
+    await supabaseService.shareProjectArchive(result.project);
     return res.json(result);
   } catch (err) {
+    if (err instanceof ProjectArchiveNotFoundError) return res.status(404).json({ error: err.message });
     if (err instanceof ProjectArchiveUnavailableError) return res.status(503).json({ error: err.message });
     throw err;
   }
@@ -814,18 +855,37 @@ dataRouter.post('/projects/:id/archive', route(async (req: Request, res: Respons
 
 dataRouter.post('/projects/:id/restore', route(async (req: Request, res: Response) => {
   if (!requireWorkspaceCapability(req, res, 'project.manage')) return;
+  if (await relayProjectArchive(req, res)) return;
   if (!requireProjectWorkspace(req, res, req.params.id)) return;
   const project = await projectStore().get(req.workspace!.workspaceId, req.params.id);
   if (!project) return res.status(404).json({ error: 'Project not found' });
   try {
     const result = await restoreProject({ workspaceId: req.workspace!.workspaceId, project });
-    void supabaseService.shareProjectArchive(result.project);
+    await supabaseService.shareProjectArchive(result.project);
     return res.json(result);
   } catch (err) {
+    if (err instanceof ProjectArchiveNotFoundError) return res.status(404).json({ error: err.message });
     if (err instanceof ProjectArchiveUnavailableError) return res.status(503).json({ error: err.message });
+    if (err instanceof ProjectRepositoryRestoreError) return res.status(409).json({ error: err.message, repositories: err.repositories });
     throw err;
   }
 }));
+
+async function relayProjectArchive(req: Request, res: Response): Promise<boolean> {
+  if (IS_CLOUD || !supabaseService.sharesBoard()) return false;
+  return relayToCloud(req, res, {
+    mirror: async ({ project }: ProjectArchiveResult) => {
+      if (!project || project.id !== req.params.id) return;
+      try {
+        await projectStore().setArchived(req.workspace!.workspaceId, project.id, project.archivedAt
+          ? { at: project.archivedAt, by: project.archivedBy ?? req.workspace!.userId }
+          : null);
+      } catch (error) {
+        logError('Could not mirror the project archive status on this device:', error);
+      }
+    },
+  });
+}
 
 /**
  * Local capability endpoint for desktop project builds. Orchestration is
