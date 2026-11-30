@@ -318,10 +318,20 @@ describe('the cloud project routes', () => {
     expect(linked.status).toBe(409);
     expect(linked.body.error).toContain('Nothing was deleted');
     expect((await db.query('select id from projects')).rows).toHaveLength(1);
-    await db.query(`delete from alpha_private.tickets where id = 't1'`);
 
-    const deleted = await call(app, 'DELETE', `/api/projects/${project.id}?repositories=delete&confirm=chk`);
+    const wrongKey = await call(app, 'DELETE', `/api/projects/${project.id}?requests=delete&confirm=wrong`);
+    expect(wrongKey.status).toBe(400);
+    expect((await db.query('select id from alpha_private.tickets')).rows).toHaveLength(1);
+
+    await db.query(`insert into alpha_private.tickets
+      (id,workspace_id,reference,title,description,client_safe_company_label,source,status,workflow_state,related_ticket_id)
+      values ('t2','ws-default','T-2','Follow-up','Description','Client','public_inquiry','received',
+        jsonb_build_object('id','t2','workspaceId','ws-default','version',0,'status','received','clientId',null),'t1')`);
+    const deleted = await call(app, 'DELETE', `/api/projects/${project.id}?requests=delete&repositories=delete&confirm=chk`);
+    expect(deleted.status).toBe(200);
     expect(deleted.body).toEqual({ success: true, repositories: [] });
+    expect((await db.query('select id, related_ticket_id from alpha_private.tickets')).rows)
+      .toEqual([{ id: 't2', related_ticket_id: null }]);
   });
 });
 

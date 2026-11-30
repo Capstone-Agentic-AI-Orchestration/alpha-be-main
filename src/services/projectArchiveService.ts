@@ -30,6 +30,17 @@ export interface ProjectArchiveResult {
   repositories: RepoArchiveOutcome[];
 }
 
+export class ProjectArchiveNotFoundError extends Error {
+  constructor() { super('Project no longer exists'); }
+}
+
+export class ProjectRepositoryRestoreError extends Error {
+  constructor(readonly repositories: RepoArchiveOutcome[]) {
+    super(repositories.filter(outcome => outcome.state === 'failed')
+      .map(outcome => outcome.error ?? `Could not unarchive ${outcome.repo}.`).join(' '));
+  }
+}
+
 async function setRepoArchived(repo: string, archived: boolean): Promise<RepoArchiveOutcome> {
   try {
     const info = await githubApi().get<{ archived?: boolean; permissions?: { admin?: boolean } }>(`/repos/${repo}`);
@@ -61,15 +72,18 @@ export async function archiveProject(input: { workspaceId: string; project: Proj
   const repositories = await setRepositoriesArchived(reposForProject(project), true);
   const archive = project.archivedAt ? { at: project.archivedAt, by: project.archivedBy ?? by } : { at: new Date().toISOString(), by };
   const updated = await projectStore().setArchived(workspaceId, project.id, archive);
+  if (!updated) throw new ProjectArchiveNotFoundError();
   logInfo(`Archived project ${project.key}; repositories: ${describeOutcomes(repositories)}`);
-  return { project: updated ?? { ...project, archivedAt: archive.at, archivedBy: archive.by }, repositories };
+  return { project: updated, repositories };
 }
 
 /** Unarchive the project's repositories, then bring the project back. */
 export async function restoreProject(input: { workspaceId: string; project: Project }): Promise<ProjectArchiveResult> {
   const { workspaceId, project } = input;
   const repositories = await setRepositoriesArchived(reposForProject(project), false);
+  if (repositories.some(outcome => outcome.state === 'failed')) throw new ProjectRepositoryRestoreError(repositories);
   const updated = await projectStore().setArchived(workspaceId, project.id, null);
+  if (!updated) throw new ProjectArchiveNotFoundError();
   logInfo(`Restored project ${project.key}; repositories: ${describeOutcomes(repositories)}`);
-  return { project: updated ?? { ...project, archivedAt: undefined, archivedBy: undefined }, repositories };
+  return { project: updated, repositories };
 }

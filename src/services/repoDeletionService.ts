@@ -138,6 +138,11 @@ const isThisRepo = (repo: string) => (resource: { type: string; pathOrUrl: strin
   return Boolean(ref) && `${ref!.owner}/${ref!.repo}`.toLowerCase() === repo.toLowerCase();
 };
 
+export function removeProjectRepositoryLocalCopies(project: Project, repo: string): Promise<RepoDeletionResult['localCopies']> {
+  const recordedPaths = (project.resources ?? []).filter(isThisRepo(repo)).flatMap(resource => resource.localPath ? [resource.localPath] : []);
+  return removeLocalCopies(project, repo, recordedPaths);
+}
+
 export async function deleteProjectRepository(input: {
   workspaceId: string;
   project: Project;
@@ -160,12 +165,11 @@ export async function deleteProjectRepository(input: {
   const github = await deleteOnGitHub(repo);
 
   const matches = isThisRepo(repo);
-  const recordedPaths = (project.resources ?? []).filter(matches).flatMap(r => (r.localPath ? [r.localPath] : []));
   const updated = await projectStore().update(workspaceId, project.id, {
     resources: (project.resources ?? []).filter(resource => !matches(resource))
   });
 
-  const localCopies = await removeLocalCopies(project, repo, recordedPaths);
+  const localCopies = await removeProjectRepositoryLocalCopies(project, repo);
 
   logInfo(`Deleted ${repo} (${github}) from project ${project.key}; hosting removed: ${hosting.removed.join(', ') || 'none'}`);
   return { repo, hosting, github, localCopies, project: updated };

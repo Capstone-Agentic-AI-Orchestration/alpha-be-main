@@ -28,6 +28,8 @@ export interface ProjectStore {
   create(workspaceId: string, input: Partial<Project>): Promise<Project>;
   update(workspaceId: string, id: string, updates: Partial<Project>): Promise<Project | null>;
   remove(workspaceId: string, id: string): Promise<boolean>;
+  assertRequestDeletionAvailable(): Promise<void>;
+  removeWithRequests(workspaceId: string, id: string, confirmation: string): Promise<boolean>;
   /**
    * Archive (a timestamp) or restore (null) a project. Separate from `update`,
    * which never touches the archive columns, so an ordinary edit keeps working
@@ -47,6 +49,13 @@ export interface ProjectStore {
    * project is not in this workspace; `BuildStepError` if the list is invalid.
    */
   saveBuildSteps(workspaceId: string, projectId: string, steps: unknown): Promise<ProjectBuildStep[] | null>;
+}
+
+export class ProjectRequestDeletionUnavailableError extends Error {
+  constructor() {
+    super('Deleting linked requests needs a database update that has not been applied yet.');
+    this.name = 'ProjectRequestDeletionUnavailableError';
+  }
 }
 
 /**

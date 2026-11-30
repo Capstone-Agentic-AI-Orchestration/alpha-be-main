@@ -67,4 +67,13 @@ describe('archiving a project', () => {
     expect(result.repositories.map(r => r.state)).toEqual(['restored', 'already_active', 'not_found']);
     expect(stored).toEqual([null]);
   });
+
+  it('leaves the project archived and reports a GitHub refusal so the PM can retry', async () => {
+    const { restoreProject, ProjectRepositoryRestoreError, calls, stored } = await load({
+      'acme/shop-be': { archived: true, admin: false }, 'acme/shop-fe': { archived: true },
+    });
+    await expect(restoreProject({ workspaceId: 'ws', project })).rejects.toBeInstanceOf(ProjectRepositoryRestoreError);
+    expect(calls).toEqual(['patch /repos/acme/shop-fe false']);
+    expect(stored).toEqual([]);
+  });
 });

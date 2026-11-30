@@ -46,6 +46,14 @@ export class SqliteProjectStore implements ProjectStore {
     return runWithWorkspace(workspaceId, () => sqliteService.deleteProject(id));
   }
 
+  async assertRequestDeletionAvailable(): Promise<void> {
+    // Solo SQLite owns no client requests.
+  }
+
+  removeWithRequests(workspaceId: string, id: string): Promise<boolean> {
+    return this.remove(workspaceId, id);
+  }
+
   async setArchived(workspaceId: string, id: string, archive: { at: string; by: string } | null): Promise<Project | null> {
     return runWithWorkspace(workspaceId, () => sqliteService.setProjectArchived(id, archive));
   }
