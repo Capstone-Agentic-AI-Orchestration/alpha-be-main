@@ -219,10 +219,12 @@ export async function runTaskCheck(roots: ProjectRoot[], scope: TaskFileScope, s
 /** A fixed package operation, without arbitrary flags or lifecycle scripts. */
 export async function generateTaskLockfile(roots: ProjectRoot[], scope: TaskFileScope, folder = ''): Promise<string> {
   if (stopping) throw new Error('The task was stopped.');
-  const dir = folder.replace(/\\/g, '/').replace(/^\.\/+/, '').replace(/\/+$/, '');
-  if (dir && (dir.startsWith('/') || dir.includes(':') || dir.split('/').some(part => !part || part === '.' || part === '..'))) {
+  const given = folder.replace(/\\/g, '/');
+  const parts = given.split('/').filter(part => part && part !== '.');
+  if (given.startsWith('/') || given.includes(':') || parts.includes('..')) {
     throw new Error('folder must be a repository-relative package folder such as apps/api.');
   }
+  const dir = parts.join('/');
   const lockPath = inPackage(dir, 'package-lock.json');
   writablePath(roots, scope, lockPath);
   const root = pickRoot(roots, scope.repository);

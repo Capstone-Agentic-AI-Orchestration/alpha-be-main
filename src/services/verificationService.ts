@@ -193,20 +193,20 @@ export function packageDirsOutsideRootChecks(cwd: string, changedPaths: readonly
 }
 
 /**
- * Run a repository's checks: its root scripts, then (given the paths a change touched) the same
- * checks inside each touched app folder the root scripts do not reach. A touched app without the
- * checks fails as missing checks, which its owner fixes by adding them; it never passes untested.
+ * A repository's root checks, then the same checks inside each touched app folder the root scripts
+ * do not reach. A touched app without the checks fails as missing checks, which its owner fixes by
+ * adding them; it never passes untested.
  */
-export async function runVerification(options: {
+async function runWithAppFolders(options: {
   runId: string;
   cwd: string;
   requiredScripts?: readonly string[];
   shouldContinue?: () => boolean;
-  /** Repository-relative paths the work changed; enables the app-folder checks. */
-  changedPaths?: readonly string[];
+  changedPaths: readonly string[];
 }): Promise<VerificationResult> {
-  const root = await runFolderVerification(options);
-  if (!options.changedPaths?.length || root.status === 'failed' || root.status === 'cancelled') return root;
+  const folderOptions = { runId: options.runId, cwd: options.cwd, requiredScripts: options.requiredScripts, shouldContinue: options.shouldContinue };
+  const root = await runVerification(folderOptions);
+  if (root.status === 'failed' || root.status === 'cancelled') return root;
   const { run, withoutManifest } = packageDirsOutsideRootChecks(options.cwd, options.changedPaths);
   if (!run.length && !withoutManifest.length) return root;
   const wanted = options.requiredScripts?.length ? [...new Set(options.requiredScripts)] : ['test', 'build'];
@@ -219,7 +219,7 @@ export async function runVerification(options: {
   }
   const commands = [...root.commands];
   for (const dir of run) {
-    const result = await runFolderVerification({ ...options, runId: `${options.runId}-${dir.replace(/[^a-zA-Z0-9]/g, '-')}`, cwd: path.join(options.cwd, dir) });
+    const result = await runVerification({ ...folderOptions, runId: `${options.runId}-${dir.replace(/[^a-zA-Z0-9]/g, '-')}`, cwd: path.join(options.cwd, dir) });
     commands.push(...result.commands.map(item => ({ ...item, command: { ...item.command, display: `${dir}: ${item.command.display}` } })));
     if (result.status === 'cancelled') return { status: 'cancelled', commands, preparation: root.preparation, missingScripts: root.missingScripts, summary: resultSummary(commands, 'cancelled') };
     if (result.status === 'failed') {
@@ -232,12 +232,15 @@ export async function runVerification(options: {
     : root;
 }
 
-async function runFolderVerification(options: {
+export async function runVerification(options: {
   runId: string;
   cwd: string;
   requiredScripts?: readonly string[];
   shouldContinue?: () => boolean;
+  /** Repository-relative paths the work changed; adds the app-folder checks (runWithAppFolders). */
+  changedPaths?: readonly string[];
 }): Promise<VerificationResult> {
+  if (options.changedPaths?.length) return runWithAppFolders({ ...options, changedPaths: options.changedPaths });
   const requestedScripts = [...new Set(options.requiredScripts ?? [])];
   const commands = discoverVerificationCommands(options.cwd, requestedScripts.length ? requestedScripts : undefined);
   const manifest = readManifest(options.cwd);

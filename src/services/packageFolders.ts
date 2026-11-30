@@ -37,6 +37,17 @@ function readFolder(repoDir: string, dir: string): PackageFolder | undefined {
   return { dir, manifest, hasNpmLock, hasDependencies };
 }
 
+/** A folder's subfolders that may hold an app, sorted by name. */
+function candidateSubfolders(repoDir: string, dir: string): string[] {
+  let entries: fs.Dirent[] = [];
+  try { entries = fs.readdirSync(path.join(repoDir, dir), { withFileTypes: true }); } catch { return []; }
+  return entries
+    .filter(entry => entry.isDirectory() && !entry.name.startsWith('.') && !SKIPPED_DIRS.has(entry.name.toLowerCase()) && !NOT_APP_DIRS.has(entry.name.toLowerCase()))
+    .map(entry => entry.name)
+    .sort((a, b) => a.localeCompare(b))
+    .map(name => (dir ? dir + '/' + name : name));
+}
+
 /** Every folder holding a package.json, root first, at most three levels deep, never inside dependency or output folders. */
 export function packageFolders(repoDir: string): PackageFolder[] {
   const found: PackageFolder[] = [];
@@ -45,14 +56,7 @@ export function packageFolders(repoDir: string): PackageFolder[] {
     const { dir, depth } = queue.shift()!;
     const folder = readFolder(repoDir, dir);
     if (folder) found.push(folder);
-    if (depth >= MAX_DEPTH) continue;
-    let entries: fs.Dirent[] = [];
-    try { entries = fs.readdirSync(path.join(repoDir, dir), { withFileTypes: true }); } catch { continue; }
-    for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
-      const name = entry.name.toLowerCase();
-      if (!entry.isDirectory() || entry.name.startsWith('.') || SKIPPED_DIRS.has(name) || NOT_APP_DIRS.has(name)) continue;
-      queue.push({ dir: dir ? dir + '/' + entry.name : entry.name, depth: depth + 1 });
-    }
+    if (depth < MAX_DEPTH) for (const child of candidateSubfolders(repoDir, dir)) queue.push({ dir: child, depth: depth + 1 });
   }
   return found;
 }
