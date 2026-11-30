@@ -937,6 +937,8 @@ export class RunnerService extends EventEmitter {
     while (true) {
       // Whether this turn's connection to the model dropped (the CLI's own reconnect messages).
       let sawProviderDrop = false;
+      // The last such line, so a run that never reconnects fails with what the CLI said.
+      let lastProviderDropLine: string | undefined;
       if (ctx.orchestration) {
         this.providerFailureDeferrals.set(runId, message => hasSubmittedReport(runId) ||
           ((sawProviderDrop || TRANSIENT_PROVIDER_DROP.test(message)) && transportRetriesUsed < ALPHA_ORCHESTRATION_TRANSPORT_RETRIES));
@@ -1039,7 +1041,10 @@ export class RunnerService extends EventEmitter {
       if (child.stderr) {
       const classifyStderr = createStderrClassifier();
       createLineBuffer(child.stderr, (line) => {
-        if (TRANSIENT_PROVIDER_DROP.test(line)) sawProviderDrop = true;
+        if (TRANSIENT_PROVIDER_DROP.test(line)) {
+          sawProviderDrop = true;
+          lastProviderDropLine = line.trim().slice(0, 300);
+        }
         const sorted = classifyStderr(line);
         if (sorted.drop) return;
         this.appendLog(runId, parser.getCurrentStage(), sorted.message, sorted.kind);
@@ -1069,6 +1074,10 @@ export class RunnerService extends EventEmitter {
           message: `The agent process could not start. Alpha confirmed that no agent ran and is retrying the connection (${transportRetriesUsed} of ${ALPHA_ORCHESTRATION_TRANSPORT_RETRIES}).`
         });
         continue;
+      }
+      if (lastProviderDropLine && !this.deferredProviderFailures.has(runId)) {
+        // Used only if the exit is a failure: the dropped connection is the cause, not "exit code 1".
+        this.deferredProviderFailures.set(runId, `The connection to the model dropped and did not recover: ${lastProviderDropLine}`);
       }
       await this.handleProcessExit(runId, cwd, branchName, issue, result.code, result.signal, result.terminationReason, ctx.orchestration, startCommit);
       break;
@@ -1875,9 +1884,11 @@ ${issue.description}
     const run = sqliteService.getPrototypeRuns().find(r => r.id === runId);
     if (!run || ['cancelled', 'failed', 'awaiting_approval', 'completed', 'changes_requested'].includes(run.status)) return;
 
+    // The process exit usually lands before the termination resolves, so the exit handler reports
+    // this run: give it the provider's own message instead of a generic "provider error".
+    this.deferredProviderFailures.set(runId, message);
     // A build turn decides once the process exits: keep handed-in work, or retry a dropped connection.
     if (this.providerFailureDeferrals.get(runId)?.(message)) {
-      this.deferredProviderFailures.set(runId, message);
       void processManager.terminateProcessAndWait(runId, 'provider_error')
         .catch(error => logError(`Could not confirm provider-error termination for run ${runId}:`, error));
       return;
