@@ -16,12 +16,12 @@ import { agentReadiness } from './agentReadiness.js';
 import { buildEnv, reportIgnoredProjectEnv } from './customCliArgs.js';
 import { mergeUsage, hasUsage } from './runUsage.js';
 import { writeRunMcpConfig, cleanupRunMcpConfig, hostingScopeFor, type BoardRunScope } from './mcpConfigService.js';
-import { submittedReportPath } from './taskReportFile.js';
+import { readSubmittedReport, submittedReportPath } from './taskReportFile.js';
 import { workspaceRegistry } from './workspaceRegistry.js';
 import { redactToolInput } from './toolInputRedaction.js';
 import { agentCredentialEnv } from './gitCredentialIsolation.js';
 import { createLineBuffer } from '../utils/lineBuffer.js';
-import { createStderrClassifier } from '../utils/stderrClassifier.js';
+import { createStderrClassifier, TRANSIENT_PROVIDER_DROP } from '../utils/stderrClassifier.js';
 import { readableCommand } from '../utils/readableCommand.js';
 import { createBranch, createBranchFrom, checkoutBranch, getCurrentBranch, getHeadCommit, getGitDiffStats, isGitRepo, isGitWorkingTreeClean, remoteHasDevBranch } from '../utils/gitUtils.js';
 import { agentBranchName, branchSlug } from './githubRepoWorkspace.js';
@@ -401,6 +401,18 @@ export function nativeTaskEditsEnabled(provider: string | undefined, env: NodeJS
   return provider === 'OpenAI' && (env.ALPHA_NATIVE_TASK_EDITS ?? '').trim().toLowerCase() === 'codex';
 }
 
+/** Whether the agent of this run handed in a task report (project_submit_work saved one). */
+export function hasSubmittedReport(runId: string): boolean {
+  const raw = readSubmittedReport(runId);
+  if (!raw?.trim()) return false;
+  try {
+    const parsed = JSON.parse(raw);
+    return Boolean(parsed) && typeof parsed === 'object' && !Array.isArray(parsed);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Which run by-products a build task keeps. A code task keeps what its scope allows; a report task
  * keeps none. A new lockfile from an unchanged manifest stays only when the scope names that file.
@@ -443,6 +455,13 @@ export class RunnerService extends EventEmitter {
   private readonly ticketExecutions = new Map<string, TicketExecutionHandle>();
   private readonly admittedTicketRuns = new Set<string>();
   private readonly cancellationRequests = new Set<string>();
+  /**
+   * Provider failures a build turn handles itself instead of failing the run: the agent already
+   * handed in its work, or the connection dropped and a bounded retry is left. Set per spawn.
+   */
+  private readonly providerFailureDeferrals = new Map<string, (message: string) => boolean>();
+  /** The provider error a deferred failure reported, for the run's message if it still fails. */
+  private readonly deferredProviderFailures = new Map<string, string>();
   private readonly activeExecutions = new Map<string, Promise<void>>();
 
   /** Runs with an execution in this process right now: the truth behind "running". */
@@ -916,6 +935,12 @@ export class RunnerService extends EventEmitter {
     // the queue while the agent was still editing the same working tree.
     let transportRetriesUsed = 0;
     while (true) {
+      // Whether this turn's connection to the model dropped (the CLI's own reconnect messages).
+      let sawProviderDrop = false;
+      if (ctx.orchestration) {
+        this.providerFailureDeferrals.set(runId, message => hasSubmittedReport(runId) ||
+          ((sawProviderDrop || TRANSIENT_PROVIDER_DROP.test(message)) && transportRetriesUsed < ALPHA_ORCHESTRATION_TRANSPORT_RETRIES));
+      }
       let finishProcess!: (result: { code: number | null; signal: string | null; terminationReason?: ProcessTerminationReason }) => void;
       const processFinished = new Promise<{ code: number | null; signal: string | null; terminationReason?: ProcessTerminationReason }>(resolve => {
         finishProcess = resolve;
@@ -1014,12 +1039,28 @@ export class RunnerService extends EventEmitter {
       if (child.stderr) {
       const classifyStderr = createStderrClassifier();
       createLineBuffer(child.stderr, (line) => {
+        if (TRANSIENT_PROVIDER_DROP.test(line)) sawProviderDrop = true;
         const sorted = classifyStderr(line);
         if (sorted.drop) return;
         this.appendLog(runId, parser.getCurrentStage(), sorted.message, sorted.kind);
       });
       }
       const result = await processFinished;
+      this.providerFailureDeferrals.delete(runId);
+      const deferredFailure = this.deferredProviderFailures.get(runId);
+      const droppedConnection = sawProviderDrop || (deferredFailure !== undefined && TRANSIENT_PROVIDER_DROP.test(deferredFailure));
+      // The connection dropped before the agent handed in anything: start the turn again with the
+      // work so far kept (bounded), instead of turning a network blip into a recovery episode.
+      if (ctx.orchestration && droppedConnection && result.terminationReason !== 'cancelled' && (result.code !== 0 || result.terminationReason) &&
+          !hasSubmittedReport(runId) && transportRetriesUsed < ALPHA_ORCHESTRATION_TRANSPORT_RETRIES && !this.cancellationRequests.has(runId)) {
+        this.deferredProviderFailures.delete(runId);
+        transportRetriesUsed += 1;
+        this.appendActivity(runId, {
+          kind: 'status', stageId: 'implementation',
+          message: `The connection to the model dropped before the agent handed in its work. Alpha is starting the turn again with the work so far kept (${transportRetriesUsed} of ${ALPHA_ORCHESTRATION_TRANSPORT_RETRIES}).`
+        });
+        continue;
+      }
       if (ctx.orchestration && result.terminationReason === 'spawn_error' &&
           transportRetriesUsed < ALPHA_ORCHESTRATION_TRANSPORT_RETRIES && !this.cancellationRequests.has(runId)) {
         transportRetriesUsed += 1;
@@ -1260,7 +1301,20 @@ ${instructions}${remoteSection}${hostingSection}`;
     // the child has actually stopped. It must never reopen the review pipeline.
     if (['cancelled', 'failed', 'awaiting_approval', 'completed', 'changes_requested'].includes(run.status)) return;
 
-    const exitDecision = classifyProcessExit(code, signal, terminationReason);
+    let exitDecision = classifyProcessExit(code, signal, terminationReason);
+    const deferredFailure = this.deferredProviderFailures.get(runId);
+    this.deferredProviderFailures.delete(runId);
+    if (exitDecision.kind === 'failed' && orchestration && hasSubmittedReport(runId)) {
+      // The agent handed in its work before the provider failed. The work is checked, reviewed
+      // and accepted exactly as usual; throwing it away cost a whole attempt for a connection drop.
+      this.appendActivity(runId, {
+        kind: 'status', stageId: 'implementation',
+        message: `${deferredFailure ?? exitDecision.message} The agent had already handed in its work, so Alpha checks that work as usual.`
+      });
+      exitDecision = { kind: 'success' };
+    } else if (exitDecision.kind === 'failed' && deferredFailure) {
+      exitDecision = { kind: 'failed', message: deferredFailure };
+    }
     if (exitDecision.kind === 'cancelled') {
       this.markRunCancelled(runId);
       return;
@@ -1821,6 +1875,13 @@ ${issue.description}
     const run = sqliteService.getPrototypeRuns().find(r => r.id === runId);
     if (!run || ['cancelled', 'failed', 'awaiting_approval', 'completed', 'changes_requested'].includes(run.status)) return;
 
+    // A build turn decides once the process exits: keep handed-in work, or retry a dropped connection.
+    if (this.providerFailureDeferrals.get(runId)?.(message)) {
+      this.deferredProviderFailures.set(runId, message);
+      void processManager.terminateProcessAndWait(runId, 'provider_error')
+        .catch(error => logError(`Could not confirm provider-error termination for run ${runId}:`, error));
+      return;
+    }
     void processManager.terminateProcessAndWait(runId, 'provider_error')
       .then(() => this.markRunFailed(runId, message))
       .catch(error => logError(`Could not confirm provider-error termination for run ${runId}:`, error));

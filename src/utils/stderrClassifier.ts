@@ -6,6 +6,12 @@ export type StderrLine = { drop: true } | { drop: false; kind: Extract<RunActivi
 const LOG_LINE = /^\d{4}-\d{2}-\d{2}T[\d:.]+Z\s+(TRACE|DEBUG|INFO|WARN|ERROR)\s+([\w:]+):\s*(.*)$/;
 
 /**
+ * The provider connection dropping and the CLI reconnecting on its own (Codex's Responses
+ * WebSocket, "Reconnecting... 2/5", "stream disconnected before completion"). Not an agent error.
+ */
+export const TRANSIENT_PROVIDER_DROP = /Responses WebSocket|stream disconnected before completion|Reconnecting\.\.\.\s*\d+\/\d+|error sending request for url|connection reset by peer|ECONNRESET|socket hang up/i;
+
+/**
  * Sort an agent CLI's stderr into real errors and noise.
  *
  * Codex writes its own diagnostics to stderr with a timestamp and level, and when a
@@ -20,6 +26,9 @@ export function createStderrClassifier(): (line: string) => StderrLine {
   return (raw: string): StderrLine => {
     const line = raw.trimEnd();
     if (!line.trim() || /^Reading prompt from stdin/i.test(line.trim())) return { drop: true };
+    if (TRANSIENT_PROVIDER_DROP.test(line)) {
+      return { drop: false, kind: 'status', message: `[reconnecting] The connection to the model dropped; the agent is reconnecting. ${line.trim().slice(0, 300)}` };
+    }
     const match = LOG_LINE.exec(line);
     if (!match) {
       // The rest of a failed command's output, already shown as that command's result.

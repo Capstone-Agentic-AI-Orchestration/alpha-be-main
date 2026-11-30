@@ -77,7 +77,7 @@ const CATEGORY_EXPLANATIONS: Record<OrchestrationRecoveryCategory, string> = {
   project_code: 'The specialist saved its work, but the reported result or Alpha’s checks did not meet the task requirements. The build is keeping the saved changes so you can review or direct a bounded repair.',
   report: 'The specialist’s final report did not match the format Alpha needs to accept its work. This does not by itself mean the code is wrong. Open the result details to see the exact field; Alpha can send one more read-only correction if its first correction did not fix the report.',
   review_input: 'The reviewer could not get enough safe source material to complete an independent review. Alpha did not treat passing tests as proof that the review happened.',
-  provider: 'The selected agent runtime or service could not complete the request. This points to access or availability, not a code change. Check the runtime connection, then choose Recheck and resume when it is ready.',
+  provider: 'The selected agent runtime or service could not complete the request. This points to access or availability, not a code change.',
   configuration: 'A required project or agent setting is missing or unavailable. Update that setting first; asking a code specialist to edit project files would not fix this kind of problem.',
   workspace: 'Alpha could not confirm that the saved branch, worktree, or process still belongs to this build. It preserved the work and stopped before another specialist could write to it.',
   final_validation: 'The tasks were accepted, but the final combined checks or saved branch review did not pass. Alpha has kept the validation evidence and is waiting for a safe next step.',
@@ -89,6 +89,15 @@ const CATEGORY_EXPLANATIONS: Record<OrchestrationRecoveryCategory, string> = {
 function lastAttempt(snapshot: OrchestrationSnapshot, taskId?: string): OrchestrationAttemptRecord | undefined {
   return [...snapshot.attempts].reverse().find(attempt =>
     (!taskId || attempt.taskId === taskId) && ['failed', 'rejected', 'recovery_required'].includes(attempt.status));
+}
+
+/** What to do about a provider failure, matching the buttons the person actually has. */
+function providerNextStep(phase: OrchestrationRecoveryEpisode['phase'], actions?: readonly OrchestrationRecoveryActionName[]): string {
+  if (phase === 'repairing') return ' Alpha is already trying the request again; there is nothing to do yet.';
+  if (!actions) return '';
+  if (actions.includes('recheck_prerequisite')) return ' Check the runtime connection, then choose Recheck and resume when it is ready.';
+  if (actions.includes('provide_guidance')) return ' Check the runtime connection, then choose Provide direction to continue the task.';
+  return ' This task has used its work attempts. Review the saved work before deciding how to continue.';
 }
 
 function reportCorrectionInput(snapshot: OrchestrationSnapshot, taskId: string): {
@@ -550,7 +559,7 @@ export class OrchestrationRecoveryService {
     return saved.episode;
   }
 
-  explain(episode: OrchestrationRecoveryEpisode): string {
+  explain(episode: OrchestrationRecoveryEpisode, availableActions?: readonly OrchestrationRecoveryActionName[]): string {
     // When the Orchestrator looked into it, its diagnosis and question explain it, not the raw error.
     const resolution = resolutionOf(episode);
     if (resolution?.diagnosis && ['escalated', 'retry_failed'].includes(resolution.outcome)) {
@@ -560,7 +569,8 @@ export class OrchestrationRecoveryService {
       else if (resolution.proposedPrerequisite) fix = ' Alpha has the missing work ready for you to add.';
       return `The Orchestrator looked into this: ${resolution.diagnosis}${question}${fix}`.trim();
     }
-    return `${CATEGORY_EXPLANATIONS[episode.category]} ${safeRecoverySummary(episode.summary)}`.trim();
+    const nextStep = episode.category === 'provider' ? providerNextStep(episode.phase, availableActions) : '';
+    return `${CATEGORY_EXPLANATIONS[episode.category]}${nextStep} ${safeRecoverySummary(episode.summary)}`.trim();
   }
 
   async executeAction(input: OrchestrationRecoveryActionInput): Promise<OrchestrationRecoveryActionResult> {
@@ -633,7 +643,7 @@ export class OrchestrationRecoveryService {
           throw new Error(specialistBlockerDirectionMessage(latestFailure!));
         }
         if (input.action === 'explain_failure') {
-          const explanation = this.explain(episode);
+          const explanation = this.explain(episode, projection.availableActions);
           this.store.saveOrchestrationRecoveryEpisode({
             episode,
             expectedRevision: episode.revision,

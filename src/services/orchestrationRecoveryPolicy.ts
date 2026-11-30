@@ -293,8 +293,9 @@ export function recoveryAvailableActions(input: {
       else if (attempts < MAX_REPAIR_ATTEMPTS_PER_EPISODE) availableActions.push('provide_guidance');
       else actionReasons.provide_guidance = 'This build has used its four work attempts for this recovery. Review saved work on this task to inspect a bounded recovery restart. Overall budgets still apply.';
     } else if (category === 'provider' || category === 'configuration') {
-      if (attempts < AUTO_REPAIR_ATTEMPT_LIMIT) availableActions.push('recheck_prerequisite');
-      else if (attempts < MAX_REPAIR_ATTEMPTS_PER_EPISODE) availableActions.push('provide_guidance');
+      // A runtime or access problem is fixed outside the code, so rechecking stays the way on
+      // until the episode's attempts run out; direction would not change what failed.
+      if (attempts < MAX_REPAIR_ATTEMPTS_PER_EPISODE) availableActions.push('recheck_prerequisite');
       else actionReasons.recheck_prerequisite = `The task has used ${attempts} work attempts. Review the runtime or access issue and saved work before authorizing recovery.`;
     } else if (category === 'review_input') {
       if (attempts < AUTO_REPAIR_ATTEMPT_LIMIT) availableActions.push('recheck_prerequisite');
