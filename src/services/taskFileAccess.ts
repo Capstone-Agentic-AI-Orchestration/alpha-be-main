@@ -15,7 +15,7 @@ import { agentRoleContract, roleCanOwnTask } from './agentRoleContracts.js';
 import { runDependencyAudit, stopDependencyAudits } from './dependencyAuditService.js';
 import { childProcessEnv } from './childProcessEnv.js';
 import { auditablePackageDirs, inPackage } from './packageFolders.js';
-import { changedPathsSince, recordGeneratedLockfile } from './runByproducts.js';
+import { recordGeneratedLockfile, workChangedSince } from './runByproducts.js';
 import { linkDependencies, releaseCheckCopy, syncCheckCopy } from './taskCheckCopy.js';
 import { recordTaskChecks, TASK_CHECKS_FILE } from './taskCheckRecord.js';
 import { WORKSPACES_DIR } from '../config/env.js';
@@ -229,7 +229,7 @@ export async function runTaskCheck(roots: ProjectRoot[], scope: TaskFileScope, s
       if (isPathInside(root.dir, WORKSPACES_DIR)) linkDependencies(copy);
     }
     // A code task's own changes (Alpha commits only after the hand-in, so HEAD is where it began).
-    const changedPaths = isImplementationTask(scope.kind) ? await changedPathsSince(root.dir, 'HEAD').catch(() => undefined) : undefined;
+    const changedPaths = isImplementationTask(scope.kind) ? await workChangedSince(root.dir, 'HEAD').catch(() => undefined) : undefined;
     const scoped = changedPaths?.length ? { changedPaths, scopeToChangedApps: true } : {};
     activeChecks.add(checkRunId);
     const result = await verify({ runId: checkRunId, cwd: copy.dir, requiredScripts: scripts, shouldContinue: () => !stopping, ...scoped });

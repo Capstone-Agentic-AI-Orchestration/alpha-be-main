@@ -35,7 +35,7 @@ import { runVerification, shouldRunRepositoryVerification, verificationTargets, 
 import { reusableTaskChecks, sourceFingerprint, TASK_CHECKS_FILE } from './taskCheckRecord.js';
 import { describeRepositoryExecution } from './repositoryExecution.js';
 import { repositoryWorkspaceForTask, siblingReadRoots } from './orchestrationWorkspace.js';
-import { changedPathsSince, discardUncommittedByproducts, generatedLockfiles, leaveOutRunByproducts } from './runByproducts.js';
+import { discardUncommittedByproducts, generatedLockfiles, leaveOutRunByproducts, workChangedSince } from './runByproducts.js';
 import { taskChangeBaseline } from './orchestrationCheckpoints.js';
 import { codeTaskAllowsPath, pathMatchesScope } from '../utils/pathScope.js';
 import { logInfo, logError } from '../utils/logger.js';
@@ -1914,7 +1914,7 @@ ${issue.description}
    */
   private async verifyTask(runId: string, cwd: string, requiredChecks: readonly string[], orchestrationKind: string | undefined, startCommit?: string): Promise<VerificationResult> {
     const changedPaths = orchestrationKind && startCommit && isImplementationTask(orchestrationKind)
-      ? await changedPathsSince(cwd, startCommit).catch(() => [] as string[]) : undefined;
+      ? await workChangedSince(cwd, startCommit).catch(() => [] as string[]) : undefined;
     const key = this.checkRecordKeys.get(runId);
     if (key && requiredChecks.length && orchestrationKind && (isImplementationTask(orchestrationKind) || orchestrationKind === 'validation')) {
       try {

@@ -4,7 +4,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { clearCheckpointByproducts, discardUncommittedByproducts, isRunByproduct, isUnrequestedNewLockfile, leaveOutRunByproducts } from './runByproducts.js';
+import { clearCheckpointByproducts, discardUncommittedByproducts, isRunByproduct, isUnrequestedNewLockfile, leaveOutRunByproducts, workChangedSince } from './runByproducts.js';
 import { taskByproductRules } from './runnerService.js';
 import { codeTaskAllowsPath } from '../utils/pathScope.js';
 
@@ -59,6 +59,20 @@ function repo(files: Record<string, string>): { dir: string; git(...args: string
 }
 
 const frontendScope = { includePaths: ['apps/web/src/App.tsx'], excludePaths: ['apps/api/**'] };
+
+describe('what a task changed, for choosing which apps to check', () => {
+  it('leaves out the app lockfiles an install created, and keeps a lockfile that follows a changed manifest', async () => {
+    const r = repo({ 'apps/api/package.json': '{}', 'apps/web/package.json': '{}', 'apps/web/src/App.tsx': 'old' });
+    const start = r.git('rev-parse', 'HEAD').trim();
+    r.write('apps/web/src/App.tsx', 'rooms');
+    r.write('apps/api/package-lock.json', '{"lockfileVersion":3}');
+    r.write('apps/web/package-lock.json', '{"lockfileVersion":3}');
+    expect(await workChangedSince(r.dir, start)).toEqual(['apps/web/src/App.tsx']);
+
+    r.write('apps/web/package.json', '{"dependencies":{"react":"^19.0.0"}}');
+    expect((await workChangedSince(r.dir, start)).sort()).toEqual(['apps/web/package-lock.json', 'apps/web/package.json', 'apps/web/src/App.tsx']);
+  });
+});
 
 describe('leaving run by-products out of a task commit', () => {
   it('removes lockfiles an earlier attempt committed from unchanged manifests, and keeps the task\'s own work', async () => {
