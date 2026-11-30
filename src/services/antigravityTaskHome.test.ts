@@ -38,6 +38,9 @@ describe('an Antigravity build task\'s own home', () => {
     const config = JSON.parse(fs.readFileSync(path.join(res.antigravityHome!, '.gemini', 'config', 'mcp_config.json'), 'utf8'));
     expect(Object.keys(config.mcpServers)).toEqual(res.serverNames);
     expect(config.mcpServers['alpha-task-files']).toMatchObject({ command: expect.any(String), disabled: false });
+    // The home repeats the servers' env, so it is removed with the turn's other config.
+    mcp.cleanupRunMcpConfig('run-agy-1');
+    expect(fs.existsSync(res.antigravityHome!)).toBe(false);
   });
 
   it('leaves chat on the shared home, so a conversation can resume', async () => {

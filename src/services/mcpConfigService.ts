@@ -646,6 +646,8 @@ export function cleanupRunMcpConfig(runId: string): void {
   for (const name of ['mcp.json', 'agy-system-settings.json', 'persona.md']) {
     try { fs.unlinkSync(path.join(dir, name)); } catch { /* best effort, including an already-cleaned turn */ }
   }
+  // An Antigravity task's home repeats the servers' env (which can carry a token); it goes with the turn.
+  try { fs.rmSync(path.join(dir, 'agy-home'), { recursive: true, force: true }); } catch { /* best effort */ }
   try { fs.rmdirSync(dir); } catch { /* retain any evidence, context or logs */ }
 }
 
