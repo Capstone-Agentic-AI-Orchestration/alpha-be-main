@@ -16,7 +16,6 @@ import type { WorkspaceContext } from './workspaceRegistry.js';
 import { issueStore, projectStore } from '../store/stores.js';
 import { addBranchWorktree, assertSafeBranchName, fetchRemoteBranch, getCurrentBranch, getHeadCommit, isGitRepo, isGitWorkingTreeClean, remoteHasDevBranch } from '../utils/gitUtils.js';
 import { agentReadiness } from './agentReadiness.js';
-import { buildTaskRuntimeProblem } from './buildTaskRuntime.js';
 import { reposForProject } from './githubIssueMapping.js';
 import { cloneAndBindProject } from './projectBindings.js';
 import { projectRunWorkspacePath, resolveProjectWorkspace, allowAttachedWorkspace } from './workspaceService.js';
@@ -541,8 +540,7 @@ async function startOrchestratedProjectBuild(input: {
   const availableAgents = eligible.map(item => ({
     id: item.agent.id,
     role: item.persona.role,
-    // The planner assigns only agents whose runtime can carry a build task.
-    ready: !buildTaskRuntimeProblem(item.persona.modelProvider),
+    ready: true as const,
     name: item.persona.name,
     description: (item.agent.description ?? '').slice(0, 240),
     official: Boolean(item.agent.templateKey)

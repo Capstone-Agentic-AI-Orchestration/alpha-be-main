@@ -278,6 +278,11 @@ export interface RunMcpConfig {
   configPath: string | null;
   /** Per-turn Gemini/Antigravity settings, isolated from the user's MCP config. */
   antigravitySettingsPath?: string;
+  /**
+   * A build task's own home for agy, holding this run's servers in .gemini/config/mcp_config.json:
+   * the one place agy reads MCP servers from (it ignores GEMINI_CLI_SYSTEM_SETTINGS_PATH).
+   */
+  antigravityHome?: string;
   /** Names actually resolved, for the allowlist and for logging. */
   serverNames: string[];
 }
@@ -497,6 +502,8 @@ export function writeRunMcpConfig(
   const dir = path.join(RUNS_DIR, runId);
   const configPath = Object.keys(mcpServers).length ? path.join(dir, 'mcp.json') : null;
   const antigravitySettingsPath = path.join(dir, 'agy-system-settings.json');
+  // Build tasks only: chat keeps the shared managed home so --conversation can resume.
+  const antigravityHome = taskScope ? path.join(dir, 'agy-home') : undefined;
 
   try {
     fs.mkdirSync(dir, { recursive: true });
@@ -507,12 +514,28 @@ export function writeRunMcpConfig(
       { ...spec, ...(antigravityTrustsServer(name) ? { trust: true } : {}) }
     ]));
     fs.writeFileSync(antigravitySettingsPath, JSON.stringify({ mcp: { allowed: Object.keys(mcpServers) }, mcpServers: agyServers }, null, 2), 'utf8');
+    if (antigravityHome) writeAntigravityHome(antigravityHome, mcpServers);
   } catch (err: any) {
     logError(`Could not write MCP config for ${runId}: ${err?.message ?? err}`);
     return { configPath: null, serverNames: [] };
   }
 
-  return { configPath, antigravitySettingsPath, serverNames: Object.keys(mcpServers) };
+  return { configPath, antigravitySettingsPath, ...(antigravityHome ? { antigravityHome } : {}), serverNames: Object.keys(mcpServers) };
+}
+
+/**
+ * The home agy runs in for one build task. Measured against agy 1.5.20: it starts MCP servers only
+ * from <home>/.gemini/config/mcp_config.json (its own `agy mcp add` format), and in headless mode it
+ * auto-denies every MCP call unless allowed. Holding only this run's servers, the home is what makes
+ * the `mcp(*)` allow rule the CLI is given cover exactly the tools this task may use.
+ */
+function writeAntigravityHome(home: string, servers: Record<string, McpServerSpec>): void {
+  const config = path.join(home, '.gemini', 'config');
+  fs.mkdirSync(config, { recursive: true });
+  const entries = Object.fromEntries(Object.entries(servers).map(([name, spec]) => [name, isHttpSpec(spec)
+    ? { url: spec.url, ...(spec.headers ? { headers: spec.headers } : {}), disabled: false }
+    : { command: spec.command, args: spec.args ?? [], ...(spec.env ? { env: spec.env } : {}), disabled: false }]));
+  fs.writeFileSync(path.join(config, 'mcp_config.json'), JSON.stringify({ mcpServers: entries }, null, 2), 'utf8');
 }
 
 /**

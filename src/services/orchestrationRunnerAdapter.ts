@@ -20,7 +20,6 @@ import { githubCheckpointRemote } from './orchestrationCheckpointRemote.js';
 import type { OrchestrationSnapshot } from './orchestrationStateMachine.js';
 import { logError, logInfo } from '../utils/logger.js';
 import { preserveAndRestoreWorktree, worktreeChangesHash, type PreservedWorktreeChanges } from './orchestrationWorktreeRecovery.js';
-import { buildTaskRuntimeProblem } from './buildTaskRuntime.js';
 
 export interface RunnerEvents {
   on(event: 'run_completed' | 'run_failed' | 'run_cancelled', listener: (run: PrototypeRun) => void): unknown;
@@ -161,9 +160,6 @@ export class OrchestrationRunnerAdapter implements OrchestrationExecutor {
         throw new Error(`${agent.name} is not ready: ${readiness.detail}${readiness.command ? ` Run “${readiness.command}” and retry.` : ''}`);
       }
       const persona = this.resolvePersona(agent, { projectKey: project.key, includeToolPolicy: false });
-      // A plan saved before this check may still name such an agent: stop with the fix, not a wandering run.
-      const runtimeProblem = buildTaskRuntimeProblem(persona.modelProvider);
-      if (runtimeProblem) throw new Error(`${agent.name}: ${runtimeProblem}`);
       const roleVersion = this.store.getOrchestrationSnapshot(request.runId)?.run.plan?.roleContractVersion;
       if (!roleCanOwnSavedTask(request.taskKind, persona.role, roleVersion)) {
         throw new Error(`${persona.role} in the current persona file cannot own the assigned ${request.taskKind} task. Update the plan or persona before retrying.`);

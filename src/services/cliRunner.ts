@@ -626,6 +626,8 @@ export function buildTurnInvocation(
       // rules, skills and memory were all being loaded into every Alpha turn.
       env: {
         ...cliHomeEnv('antigravity'),
+        // A build task runs in its own home, the only place agy reads its MCP servers from.
+        ...(mcp.antigravityHome ? { HOME: mcp.antigravityHome, USERPROFILE: mcp.antigravityHome } : {}),
         // Agy's settings are run-scoped and allow only this turn's MCP servers;
         // this avoids inheriting repositories or connectors from another run.
         ...(mcp.antigravitySettingsPath
@@ -709,6 +711,9 @@ export function buildTurnInvocation(
         ...(modelName ? ['--model', modelName] : []),
         ...reasoningArgs(provider, reasoningEffort),
         ...(priorSession ? ['--conversation', priorSession] : []),
+        // Headless agy denies every MCP call unless allowed. The task's home lists only its own
+        // servers, so allowing MCP there allows exactly Alpha's task tools and nothing else.
+        ...(mcp.antigravityHome ? ['--settings', JSON.stringify({ permissions: { allow: ['mcp(*)'] } })] : []),
         ...customArgs
       ]
     };
