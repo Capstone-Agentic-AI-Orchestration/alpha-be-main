@@ -376,6 +376,18 @@ describe('Alpha routes unaddressed chat messages', () => {
       expect(startProjectBuildBatch).toHaveBeenCalledTimes(1);
       expect(startProjectBuildBatch.mock.calls[0][0].repositories).toEqual([]);
     });
+
+    it('keeps the agreed checklist when the person answers the Orchestrator\'s question (item 2)', async () => {
+      const { chatService, sqlite } = await projectWithTwoRepos();
+      const checklist = [{ agentId: 'fe-agent', kind: 'frontend', instruction: 'Use the client logo in the header', reason: 'Asked for in chat' }];
+      sqlite.createChatThread({ id: 'thread-1', title: 'Build', projectId: 'project-1', ownerId: 'user-1' } as any);
+      sqlite.saveChatMessage({ id: 'asked', threadId: 'thread-1', senderType: 'agent', senderName: 'Alpha Orchestrator', content: 'Which page?',
+        messageType: 'build_decision', timestamp: new Date().toISOString(),
+        decision: { question: 'Which page gets the logo?', options: [], status: 'open', request: 'Add the client logo.', repositories: [], settled: [], checklist } } as any);
+      await chatService.answerDecision({ threadId: 'thread-1', messageId: 'asked', answer: 'The home page header',
+        routing: { context, canBuild: true }, senderName: 'You' });
+      expect(startProjectBuildBatch.mock.calls[0][0].agreedChecklist).toEqual(checklist);
+    });
   });
 
   it('asks for a project instead of failing when no project is selected', async () => {

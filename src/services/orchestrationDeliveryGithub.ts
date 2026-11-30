@@ -3,6 +3,8 @@ import { checksState, DeliveryError, type DeliveryCheck } from './orchestrationD
 
 export interface DeliveryPull {
   number: number; html_url: string; state: string; merged: boolean; mergeable: boolean | null;
+  /** GitHub's view: 'behind' (dev moved on, up-to-date checks required), 'dirty' (conflicts), 'clean', 'blocked'... */
+  mergeable_state?: string;
   merge_commit_sha: string | null;
   head: { sha: string; ref: string; repo: { full_name: string } };
   base: { sha: string; ref: string; repo: { full_name: string } };
@@ -136,5 +138,16 @@ export class DeliveryGithub {
     if (pulls[0]) return this.pull(repo, pulls[0].number);
     return this.api.post<DeliveryPull>(`/repos/${repo}/pulls`, { head: 'dev', base: 'uat', title: 'Promote dev → uat',
       body: 'Prepared by Alpha for PM review. Promotion requires passing CI and explicit authorization for the current source and target commits. This is not client acceptance.' });
+  }
+  /** Remove a build branch once its pull request merged. Only Alpha's own branches; never dev, uat or main. */
+  async deleteBuildBranch(repo: string, branch: string): Promise<void> {
+    if (!branch.startsWith('alpha/') || ['dev', 'uat', 'main'].includes(branch)) return;
+    try { await this.api.delete(`/repos/${repo}/git/refs/heads/${branch.split('/').map(encodeURIComponent).join('/')}`); }
+    catch (error) { if (!(error instanceof GitHubApiError) || ![404, 422].includes(error.status)) throw error; }
+  }
+  /** Why dev cannot take Alpha's merges yet, or undefined when its protection is in place. */
+  async devMergeProblem(repo: string): Promise<string | undefined> {
+    try { await this.required(repo, 'dev'); return undefined; }
+    catch (error) { if (error instanceof DeliveryError) return error.message; throw error; }
   }
 }

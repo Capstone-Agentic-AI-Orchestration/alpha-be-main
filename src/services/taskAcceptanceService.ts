@@ -63,6 +63,8 @@ interface AcceptanceDependencies {
 const REPORT_ONLY_CORRECTION_CHECKS = REPORT_FORMAT_CHECKS;
 const AUTOMATIC_CODE_REPAIR_CHECKS = new Set([
   'scope_violation', 'accepted_artifact_mutation', 'accepted_artifact_weakened', 'test_weakened', 'required_check', 'verification_failed', 'tool_blocker',
+  // A conflict with dev that was not fully resolved goes back to the same owner.
+  'conflict_markers',
   // The code does not back the report: nothing changed, or a claimed file did not.
   'no_changes', 'deliverable_unchanged'
 ]);
@@ -753,6 +755,17 @@ export class TaskAcceptanceService {
         }, filePath);
       }
     }
+    // Code never leaves a task with Git conflict markers in it (dev conflicts are resolved by tasks).
+    if (isImplementationTask(task.kind)) {
+      for (const filePath of changedPaths) {
+        const content = await this.readForWeakening(worktreePath, filePath, attempt.resultCommit);
+        if (typeof content === 'string' && hasConflictMarkers(content)) {
+          return fail(`This task left Git conflict markers in ${filePath}. Resolve each conflict so both changes work together, and remove every <<<<<<<, ======= and >>>>>>> line.`, {
+            check: 'conflict_markers', changedPath: filePath
+          }, filePath);
+        }
+      }
+    }
     const scopeOwners = snapshot.tasks.filter(candidate =>
       (candidate.status === 'accepted' || candidate.id === task.id) &&
       sameRepository((candidate.repository ?? snapshot.run.repository), (task.repository ?? snapshot.run.repository)));
@@ -1196,6 +1209,11 @@ export class TaskAcceptanceService {
  */
 function isBaselineReview(task: OrchestrationTaskRecord, tasks: readonly OrchestrationTaskRecord[]): boolean {
   return task.kind === 'review' && !tasks.some(candidate => isImplementationTask(candidate.kind) && dependsTransitivelyOn(task, candidate.id, tasks));
+}
+
+/** Whether a file still holds an unresolved Git conflict: an opening and a closing marker line. */
+export function hasConflictMarkers(content: string): boolean {
+  return /^<{7}(?: .*)?$/m.test(content) && /^>{7}(?: .*)?$/m.test(content);
 }
 
 /** A baseline review's findings as report deliverables the person reads; no correction is routed. */

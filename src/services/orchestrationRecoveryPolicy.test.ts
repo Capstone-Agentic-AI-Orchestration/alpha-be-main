@@ -16,6 +16,26 @@ function blockedReviewSnapshot(reportOnlyRetries: number): OrchestrationSnapshot
 }
 
 describe('orchestration recovery classification and report retry', () => {
+  it('keeps Recheck and resume for a provider failure until the work attempts run out', () => {
+    const providerSnapshot = (attempts: number) => ({
+      run: { status: 'blocked' },
+      tasks: [{ id: 'web-availability', status: 'failed' }],
+      attempts: Array.from({ length: attempts }, (_, index) => ({
+        taskId: 'web-availability', id: `attempt-${index}`, prototypeRunId: `run-${index}`, status: 'failed',
+        contextManifest: {}, failureReason: 'stream disconnected before completion'
+      })),
+      findings: []
+    } as unknown as OrchestrationSnapshot);
+    const actions = (attempts: number) => recoveryAvailableActions({
+      snapshot: providerSnapshot(attempts), category: 'provider', taskId: 'web-availability', canControl: true, episodeAgeMs: 0
+    });
+
+    expect(actions(3).availableActions).toContain('recheck_prerequisite');
+    expect(actions(3).availableActions).not.toContain('provide_guidance');
+    expect(actions(4).availableActions).not.toContain('recheck_prerequisite');
+    expect(actions(4).actionReasons.recheck_prerequisite).toContain('4 work attempts');
+  });
+
   it('does not ask for report-only repair when completed audit evidence is missing', () => {
     expect(classifyRecoveryCategory({ reason: 'The audit evidence was not produced by this task.', taskKind: 'audit', hasTask: true, hasReportError: true, finalValidation: false })).toBe('alpha');
   });

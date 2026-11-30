@@ -30,7 +30,7 @@ import type { OrchestrationSnapshot } from './orchestrationStateMachine.js';
 import { OrchestrationPlanner, OrchestrationPlanningError, type AgreedChecklistStep, type PlannerAgentIdentity, type PlanningDecision } from './orchestrationPlanner.js';
 import { composeProjectContext } from './projectPlaybook.js';
 import { clientRequestBriefs } from './clientRequestBriefs.js';
-import { MAX_PROJECT_CONTEXT_CHARS, orchestrationRequiredCheckSchema, type OrchestrationPlan } from './orchestrationContract.js';
+import { MAX_PLAN_DECISIONS, MAX_PROJECT_CONTEXT_CHARS, orchestrationRequiredCheckSchema, type OrchestrationPlan } from './orchestrationContract.js';
 import { inspectOrchestrationPlanningWorktree, removeStaleOrchestrationPlanningWorktree } from './orchestrationPlanningRecovery.js';
 import { orchestrationSessionId } from './orchestrationSession.js';
 import { chatBuildRequestKey } from './chatBuildIdentity.js';
@@ -38,6 +38,7 @@ import { repositoryFileOverview } from './repositoryOverview.js';
 import { readMemoryAtCommit, renderProjectMemory } from './repositoryMemory.js';
 import { readAgentProductPicture } from './productPictureSource.js';
 import { fitCheckConflicts } from './planFitCheck.js';
+import { branchSlug } from './githubRepoWorkspace.js';
 
 export interface ProjectBuildStartResult {
   /**
@@ -277,10 +278,41 @@ async function prepareBuildCheckout(project: Project, repo: string): Promise<{ c
   return { checkout };
 }
 
-function orchestrationBranchName(runId: string): string {
-  const suffix = runId.replace(/[^a-zA-Z0-9]/g, '').slice(-20).toLowerCase();
+/**
+ * A build's branch: `alpha/<issue-key>-<what it builds>-<8 hex>`, readable on GitHub and still
+ * unique per run. Saved on the run's workspaces, which every later step reads; the runner keeps the
+ * old `alpha/orchestration/<id>` form only for runs saved before names were readable.
+ */
+export function orchestrationBranchName(runId: string, label = ''): string {
+  const suffix = runId.replace(/[^a-zA-Z0-9]/g, '').slice(-8).toLowerCase();
   if (!suffix) throw new Error('The planning reservation has no safe branch identity.');
-  return `alpha/orchestration/${suffix}`;
+  const slug = label.trim() ? branchSlug(label, 48) : 'build';
+  return `alpha/${slug}-${suffix}`;
+}
+
+/**
+ * Alpha merges an approved build into dev only behind dev's required, up-to-date checks. When a
+ * repository's dev lacks them, the plan says so as one of Alpha's decisions, with how to fix it,
+ * so the person learns it before approving instead of at delivery. Never stops planning.
+ */
+async function noteDevMergeReadiness(plan: OrchestrationPlan, repositories: string[]): Promise<void> {
+  if (!repositories.length || (plan.decisions?.length ?? 0) >= MAX_PLAN_DECISIONS) return;
+  const { DeliveryGithub } = await import('./orchestrationDeliveryGithub.js');
+  const github = new DeliveryGithub();
+  const problems: string[] = [];
+  for (const repository of repositories) {
+    try {
+      const problem = await github.devMergeProblem(repository);
+      if (problem) problems.push(problem);
+    } catch { /* GitHub unreachable: delivery reports it later; planning goes on. */ }
+  }
+  if (!problems.length) return;
+  plan.decisions = [...(plan.decisions ?? []), {
+    about: 'Merging into dev',
+    decision: `Alpha will open the pull request, but cannot merge it into dev yet: ${problems.join(' ')}`.slice(0, 1_000),
+    toChange: 'In GitHub, protect dev with required status checks that must be up to date and apply to administrators (or an active ruleset with no bypass). Alpha then merges approved builds into dev on its own.',
+    by: 'alpha'
+  }];
 }
 
 export function repositoryPlanningContext(repositoryDir: string): { context: string; scripts: string[] } {
@@ -555,7 +587,8 @@ async function startOrchestratedProjectBuild(input: {
   const proposedRunId = `orchestration-${crypto.randomUUID()}`;
   const reservations: PlanningReservation[] = [];
   const baseRefs = new Map<string, string>();
-  const branchName = orchestrationBranchName(proposedRunId);
+  const branchName = orchestrationBranchName(proposedRunId,
+    [input.deliveryRepair ? 'repair' : '', issue?.identifier ?? '', issue?.title ?? cleanGoal].filter(Boolean).join(' '));
   try {
     for (const [index, target] of repositories.entries()) {
       const repair = input.deliveryRepair?.repositories.find(item => sameRepository(item.repository, target.repository));
@@ -661,6 +694,8 @@ async function startOrchestratedProjectBuild(input: {
       eligibleAgents: availableAgents,
       // The project's own configured steps decide the shape of a plan when it has them.
       agreedChecklist: orderedSteps.length ? undefined : agreedChecklistFor(input.agreedChecklist ?? [], availableAgents),
+      // Configured steps shape the plan; what was agreed in chat still reaches it as guidance.
+      agreedChecklistGuidance: orderedSteps.length ? agreedChecklistFor(input.agreedChecklist ?? [], availableAgents) : undefined,
       planner: plannerIdentity,
       approvedSpec,
       buildSteps: orderedSteps.map(step => ({
@@ -754,6 +789,8 @@ async function startOrchestratedProjectBuild(input: {
       baseCommit: item.baseCommit, worktreePath: item.worktreePath, optional: optionalRepositories.has(item.repository)
     }));
     const { orchestrationService } = await import('./orchestrationRuntime.js');
+    // Say before approval when dev cannot take Alpha's merges, not after the build is finished.
+    if (!input.deliveryRepair) await noteDevMergeReadiness(planned.plan, reservations.filter(item => baseRefs.get(item.repository) === 'origin/dev').map(item => item.repository));
     const snapshot = await orchestrationService.start({
       workspaceId, projectId: project.id, issueId: issue.id, repository,
       requestKey, requestFingerprint, createdBy: context.userId,

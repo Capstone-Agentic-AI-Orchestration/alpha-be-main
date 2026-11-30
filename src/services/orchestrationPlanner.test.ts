@@ -401,6 +401,15 @@ describe('read-only orchestration planner', () => {
     expect(turn).toHaveBeenCalledTimes(2);
   });
 
+  it('repairs a correction that came back malformed instead of ending the build (item 1)', async () => {
+    const invalid = { ...plan, tasks: plan.tasks.map(task => ({ ...task, ownerAgentId: 'research-agent' })) };
+    const replies = [plannedJson(invalid), 'Here is the corrected plan, I think: {not json', plannedJson(plan)];
+    const turn = vi.fn(async () => response(replies.shift()!));
+    const result = await new OrchestrationPlanner(turn).createPlan(input);
+    expect(turn).toHaveBeenCalledTimes(3);
+    expect(result.plan.tasks.map(task => task.ownerAgentId)).toEqual(plan.tasks.map(task => task.ownerAgentId));
+  });
+
   it('blocks a plan that drops a required configured project step', async () => {
     const dropped = { ...plan, tasks: plan.tasks.map(task => ({ ...task, buildStepId: undefined })) };
     const planner = new OrchestrationPlanner(async () => response(plannedJson(dropped)));

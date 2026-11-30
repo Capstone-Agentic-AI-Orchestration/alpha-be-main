@@ -294,7 +294,8 @@ describe('project builds triggered from chat', () => {
     });
     expect(result.status).toBe('plan_ready');
     expect(git.fetchRemoteBranch).toHaveBeenCalledWith(checkoutDir, 'dev');
-    expect(git.addBranchWorktree).toHaveBeenCalledWith(checkoutDir, expect.any(String), expect.stringContaining('alpha/orchestration/'), 'b'.repeat(40));
+    // A readable branch: what the build is for, then a short unique id.
+    expect(git.addBranchWorktree).toHaveBeenCalledWith(checkoutDir, expect.any(String), expect.stringMatching(/^alpha\/[a-z0-9-]*landing-page[a-z0-9-]*-[a-z0-9]{8}$/), 'b'.repeat(40));
     expect(plannerCreatePlan).toHaveBeenCalledWith(expect.objectContaining({ branchContext: [expect.objectContaining({ baseRef: 'origin/dev', baseCommit: 'b'.repeat(40) })] }));
     expect(startOrchestration).toHaveBeenCalledWith(expect.objectContaining({ baseRef: 'origin/dev', baseCommit: 'b'.repeat(40) }));
   });

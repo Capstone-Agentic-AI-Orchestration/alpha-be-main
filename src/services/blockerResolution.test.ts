@@ -218,6 +218,17 @@ function failRetry(h: Harness, reason = LINT_FAILURE) {
 }
 
 describe('blocker resolution', () => {
+  it('explains a provider failure by what the person can do now', () => {
+    const h = harness(snapshot({ reason: LINT_FAILURE, attempts: 1 }), []);
+    const episode = { category: 'provider', phase: 'waiting_for_user', summary: 'stream disconnected before completion', evidence: {} } as unknown as Parameters<typeof h.recovery.explain>[0];
+
+    expect(h.recovery.explain({ ...episode, phase: 'repairing' })).toContain('Alpha is already trying the request again');
+    expect(h.recovery.explain(episode, ['explain_failure', 'recheck_prerequisite'])).toContain('choose Recheck and resume');
+    const outOfAttempts = h.recovery.explain(episode, ['explain_failure', 'review_saved_changes']);
+    expect(outOfAttempts).not.toContain('Recheck and resume');
+    expect(outOfAttempts).toContain('used its work attempts');
+  });
+
   it('fixes checks that failed three times from a cited diagnosis, through the normal guided retry', async () => {
     const h = harness(snapshot({ reason: LINT_FAILURE, attempts: 3 }), [fix()]);
     const record = await stuck(h);
