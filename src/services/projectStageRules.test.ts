@@ -28,8 +28,12 @@ describe('project stage rules', () => {
 
   it('says whose turn it is', () => {
     expect(nextAction({ ...base, stage: 'unset' })).toMatchObject({ who: 'pm', kind: 'set_stage' });
-    // The POC stage is a marker; once the contract is signed in person, the PM starts development.
-    expect(nextAction(base)).toMatchObject({ who: 'pm', kind: 'start_development' });
+    // The POC: the PM shares a mockup, the client reviews it, and once it is approved
+    // (and the contract signed in person) the PM starts development.
+    expect(nextAction(base)).toMatchObject({ who: 'pm', kind: 'share_poc', label: 'Share the POC mockup' });
+    expect(nextAction({ ...base, poc: { status: 'published', number: 2 } })).toMatchObject({ who: 'client', kind: 'review_poc', label: 'Review POC mockup v2' });
+    expect(nextAction({ ...base, poc: { status: 'changes_requested', number: 2 } })).toMatchObject({ who: 'pm', kind: 'share_poc' });
+    expect(nextAction({ ...base, poc: { status: 'approved', number: 2 } })).toMatchObject({ who: 'pm', kind: 'start_development' });
     expect(nextAction({ ...base, stage: 'contract' })).toMatchObject({ who: 'pm', kind: 'start_development' });
     const dev = { ...base, stage: 'development' as const };
     expect(nextAction(dev)).toMatchObject({ who: 'pm', kind: 'share_build' });

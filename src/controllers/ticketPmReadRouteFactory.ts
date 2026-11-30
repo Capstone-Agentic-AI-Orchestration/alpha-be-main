@@ -157,7 +157,7 @@ export function createTicketPmReadRouteBoundary(
   // Sharing a preview with clients is checked against the project's verified UAT build.
   if (triageEnabled) router.use(createPmClientProjectRouter(new PostgresClientProjectPortal(db, createProjectUatBuilds(db)), relayRequest));
   if (triageEnabled) router.use(createPmClientConversationRouter(new ClientProjectConversation(db, new PostgresClientProjectPortal(db)), relayRequest));
-  if (triageEnabled) router.use(createPmProjectStageRouter(new ClientProjectStages(db, new PostgresClientProjectPortal(db)), relayRequest));
+  if (triageEnabled) router.use(createPmProjectStageRouter(new ClientProjectStages(db, new PostgresClientProjectPortal(db), createProjectUatBuilds(db)), relayRequest));
   if (triageEnabled) router.use(createPmProjectUatRouter(new ProjectUat(db,new PostgresClientProjectPortal(db),createProjectUatBuilds(db),projectUatStorage()),relayRequest));
   // Before the queue and read routers, whose /:ticketId routes would otherwise see "clients".
   if (triageEnabled) {

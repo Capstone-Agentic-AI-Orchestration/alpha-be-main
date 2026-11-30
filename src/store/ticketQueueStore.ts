@@ -38,7 +38,7 @@ export interface TicketQueueClientSummary {
     unreadReplies: number;
   };
   /** Exactly the projects the client portal shows this client. */
-  projects: Array<{ projectId: string; name: string; previewPublished: boolean }>;
+  projects: Array<{ projectId: string; name: string; previewPublished: boolean; stage?: { stage: string; waitingOn: 'client' | 'pm' | null; actionLabel: string | null } | null }>;
   lastActivityAt: string;
 }
 /** PM-only summary of one request's client conversation, for a client's page. */
