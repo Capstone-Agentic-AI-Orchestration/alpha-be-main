@@ -10,7 +10,7 @@ vi.mock('./processManager.js', () => ({
   processManager: { spawnProcess }
 }));
 
-import { discoverVerificationCommands, runVerification, shouldRunRepositoryVerification } from './verificationService.js';
+import { changedAppTargets, discoverVerificationCommands, runVerification, shouldRunRepositoryVerification, verificationTargets } from './verificationService.js';
 
 const tempDirectories: string[] = [];
 
@@ -180,5 +180,80 @@ describe('verificationService', () => {
     expect(result.refusal).toMatchObject({ code: 'bounded_script_policy', phase: 'preflight', scripts: ['test'] });
     expect(result.summary).toContain('No repository check commands were started.');
     expect(spawnProcess).not.toHaveBeenCalled();
+  });
+});
+
+describe('installing only when dependencies change', () => {
+  const installing = () => spawnProcess.mockImplementation((options: any) => {
+    if (['ci', 'install'].includes(options.args[0])) fs.mkdirSync(path.join(options.cwd, 'node_modules'), { recursive: true });
+    const child = new EventEmitter();
+    queueMicrotask(() => options.onExit?.(0, null));
+    return child;
+  });
+  const installs = () => spawnProcess.mock.calls.filter(([options]: any[]) => ['ci', 'install'].includes(options.args[0])).length;
+
+  it('installs once, then skips until a manifest or lockfile changes', async () => {
+    const cwd = fixture({ test: 'jest' });
+    fs.writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({ scripts: { test: 'jest' }, devDependencies: { jest: '^30.0.0' } }), 'utf8');
+    fs.writeFileSync(path.join(cwd, 'package-lock.json'), '{"lockfileVersion":3}', 'utf8');
+    installing();
+
+    await runVerification({ runId: 'install-1', cwd });
+    const second = await runVerification({ runId: 'install-2', cwd });
+    expect(installs()).toBe(1);
+    expect(second.status).toBe('passed');
+    expect(second.preparation?.skipped).toBe(true);
+
+    fs.writeFileSync(path.join(cwd, 'package-lock.json'), '{"lockfileVersion":3,"changed":true}', 'utf8');
+    await runVerification({ runId: 'install-3', cwd });
+    expect(installs()).toBe(2);
+
+    fs.rmSync(path.join(cwd, 'node_modules'), { recursive: true, force: true });
+    await runVerification({ runId: 'install-4', cwd });
+    expect(installs()).toBe(3);
+  });
+});
+
+describe('checking only the app a task changed', () => {
+  function monorepo(): string {
+    const cwd = fixture({});
+    const delegate = (script: string) => `npm run ${script} --prefix apps/api && npm run ${script} --prefix apps/web`;
+    fs.writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({ scripts: { test: delegate('test'), lint: delegate('lint') } }), 'utf8');
+    for (const app of ['api', 'web']) {
+      fs.mkdirSync(path.join(cwd, 'apps', app, 'src'), { recursive: true });
+      fs.writeFileSync(path.join(cwd, 'apps', app, 'package.json'), JSON.stringify({ name: app, scripts: { test: 'jest', lint: 'eslint .' } }), 'utf8');
+    }
+    return cwd;
+  }
+
+  it('finds the changed apps when the root scripts only delegate to them', () => {
+    const cwd = monorepo();
+    expect(changedAppTargets(cwd, ['test', 'lint'], ['apps/web/src/App.tsx', 'apps/web/tests/App.spec.tsx'])).toEqual(['apps/web']);
+    expect(changedAppTargets(cwd, ['test'], ['apps/web/src/App.tsx', 'apps/api/src/rooms.ts'])).toEqual(['apps/api', 'apps/web']);
+    expect(changedAppTargets(cwd, ['test'], ['apps/web/src/App.tsx', 'README.md'])).toBeUndefined();
+    expect(changedAppTargets(cwd, ['test'], [])).toBeUndefined();
+    fs.writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({ scripts: { test: 'npm run test --prefix apps/web && node scripts/e2e.js' } }), 'utf8');
+    expect(changedAppTargets(cwd, ['test'], ['apps/web/src/App.tsx'])).toBeUndefined();
+  });
+
+  it('runs a frontend-only task\'s checks in the frontend, and everything for final validation', async () => {
+    const cwd = monorepo();
+    const ran: string[] = [];
+    spawnProcess.mockImplementation((options: any) => {
+      ran.push(`${path.relative(cwd, options.cwd).split(path.sep).join('/') || '.'}: ${options.args.join(' ')}`);
+      const child = new EventEmitter();
+      queueMicrotask(() => options.onExit?.(0, null));
+      return child;
+    });
+
+    const scoped = await runVerification({ runId: 'scoped', cwd, requiredScripts: ['test', 'lint'], changedPaths: ['apps/web/src/App.tsx'], scopeToChangedApps: true });
+    expect(scoped.status).toBe('passed');
+    expect(ran).toEqual(['apps/web: run test', 'apps/web: run lint']);
+    expect(scoped.commands.map(item => item.command.display)).toEqual(['apps/web: npm run test', 'apps/web: npm run lint']);
+    expect(verificationTargets(cwd, ['test', 'lint'], ['apps/web/src/App.tsx'], true).dirs).toEqual(['apps/web']);
+
+    ran.length = 0;
+    await runVerification({ runId: 'final', cwd, requiredScripts: ['test', 'lint'], changedPaths: ['apps/web/src/App.tsx'] });
+    expect(ran).toEqual(['.: run test', '.: run lint']);
   });
 });

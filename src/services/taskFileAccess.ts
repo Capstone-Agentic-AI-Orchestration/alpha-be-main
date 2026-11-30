@@ -15,7 +15,11 @@ import { agentRoleContract, roleCanOwnTask } from './agentRoleContracts.js';
 import { runDependencyAudit, stopDependencyAudits } from './dependencyAuditService.js';
 import { childProcessEnv } from './childProcessEnv.js';
 import { auditablePackageDirs, inPackage } from './packageFolders.js';
-import { recordGeneratedLockfile } from './runByproducts.js';
+import { recordGeneratedLockfile, workChangedSince } from './runByproducts.js';
+import { linkDependencies, releaseCheckCopy, syncCheckCopy } from './taskCheckCopy.js';
+import { recordTaskChecks, TASK_CHECKS_FILE } from './taskCheckRecord.js';
+import { WORKSPACES_DIR } from '../config/env.js';
+import { isPathInside } from '../utils/samePath.js';
 
 const scopeSchema = z.object({
   taskId: z.string().min(1), repository: z.string().min(1), kind: orchestrationTaskKindSchema,
@@ -23,7 +27,9 @@ const scopeSchema = z.object({
   requiredChecks: z.array(orchestrationRequiredCheckSchema), reportOnly: z.boolean().default(false),
   dependencyAudit: dependencyAuditSpecSchema.optional(), role: z.string().optional(), auditDirectory: z.string().optional(),
   // Where project_submit_work saves the checked report, and the report version it expects.
-  reportFile: z.string().optional(), reportSchemaVersion: z.number().int().optional()
+  reportFile: z.string().optional(), reportSchemaVersion: z.number().int().optional(),
+  // Signs the record of passing checks Alpha may reuse after the hand-in (see taskCheckRecord).
+  checkRecordKey: z.string().min(32).optional()
 }).strict();
 export type TaskFileScope = z.infer<typeof scopeSchema>;
 export function parseTaskFileScope(raw: string | undefined): TaskFileScope | undefined {
@@ -52,7 +58,9 @@ export async function stopTaskOperations(): Promise<void> {
     treeKill(pid, 'SIGTERM', () => {});
   }));
   await Promise.allSettled(stops);
+  releaseCheckCopy();
 }
+process.once('exit', releaseCheckCopy);
 
 export function taskCanAudit(scope: TaskFileScope): boolean {
   if (scope.reportOnly || !scope.dependencyAudit || !scope.role || !scope.auditDirectory) return false;
@@ -177,7 +185,15 @@ export function deleteTaskFile(roots: ProjectRoot[], scope: TaskFileScope, args:
   return `Deleted ${args.path} within task ${scope.taskId}.`;
 }
 
-/** Only names authorized by the task; scripts run in a disposable source copy. */
+let checkCount = 0;
+
+/**
+ * Only names authorized by the task; scripts run in the turn's source copy (taskCheckCopy), which
+ * keeps its dependencies between calls. In a managed workspace the task's working folder holds
+ * them: installed there once, only when they changed, and linked into the copy. A code task's
+ * checks cover the apps it changed (verificationTargets), and a passing result is recorded for
+ * Alpha to reuse after the hand-in when the files are unchanged (taskCheckRecord).
+ */
 export async function runTaskCheck(roots: ProjectRoot[], scope: TaskFileScope, script: string | readonly string[], verify?: typeof runVerification) {
   if (stopping) throw new Error('The task was stopped.');
   const scripts = [...new Set(typeof script === 'string' ? [script] : script)];
@@ -186,33 +202,47 @@ export async function runTaskCheck(roots: ProjectRoot[], scope: TaskFileScope, s
     throw new Error('This check is not authorized by the task' + (unauthorized.length ? ': ' + unauthorized.join(', ') : '') + '.');
   }
   const root = pickRoot(roots, scope.repository);
-  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'alpha-task-check-'));
-  let bytes = 0;
+  const checkRunId = `task-check-${process.pid}-${++checkCount}`;
   let releaseAuthority: (() => void) | undefined;
-  const checkRunId = `task-check-${path.basename(scratch)}`;
+  let verification: typeof import('./verificationService.js') | undefined;
   try {
-    fs.cpSync(root.dir, scratch, { recursive: true, filter: source => {
-      if (source === root.dir) return true;
-      const name = path.basename(source);
-      const stat = fs.lstatSync(source);
-      if (SKIPPED_DIRS.has(name) || isSecretFile(name) || stat.isSymbolicLink()) return false;
-      if (stat.isFile()) { bytes += stat.size; if (bytes > 64 * 1024 * 1024) throw new Error('Source copy exceeds 64 MiB; split this validation task.'); }
-      return true;
-    } });
     // Load command infrastructure only after MCP transport logging is redirected.
     // Ordinary read/file operations must never initialize the application database.
     if (!verify) {
-      const { sqliteService } = await import('./sqliteService.js');
-      sqliteService.addAllowedPath(scratch, 'Disposable assigned-check source');
-      releaseAuthority = () => sqliteService.removeAllowedPath(scratch);
-      verify = (await import('./verificationService.js')).runVerification;
+      verification = await import('./verificationService.js');
+      verify = verification.runVerification;
     }
+    // A managed workspace keeps the task's dependencies in its working folder, prepared before the
+    // copy is synced so a lockfile the install writes is part of what the checks see.
+    if (verification && isPathInside(root.dir, WORKSPACES_DIR)) {
+      activeChecks.add(`${checkRunId}-dependencies`);
+      const prepared = await verification.prepareDependencies(checkRunId, root.dir, () => !stopping)
+        .finally(() => activeChecks.delete(`${checkRunId}-dependencies`));
+      if (prepared.cancelled) return { status: 'cancelled' as const, commands: [], missingScripts: [], summary: 'Verification was cancelled before all configured commands completed.' };
+      if (prepared.failure) return { status: 'failed' as const, commands: [], preparation: prepared.preparation, missingScripts: [], summary: prepared.failure };
+    }
+    const { copy, fingerprint } = syncCheckCopy(root.dir);
+    if (verification) {
+      const { sqliteService } = await import('./sqliteService.js');
+      sqliteService.addAllowedPath(copy.dir, 'Disposable assigned-check source');
+      releaseAuthority = () => sqliteService.removeAllowedPath(copy.dir);
+      if (isPathInside(root.dir, WORKSPACES_DIR)) linkDependencies(copy);
+    }
+    // A code task's own changes (Alpha commits only after the hand-in, so HEAD is where it began).
+    const changedPaths = isImplementationTask(scope.kind) ? await workChangedSince(root.dir, 'HEAD').catch(() => undefined) : undefined;
+    const scoped = changedPaths?.length ? { changedPaths, scopeToChangedApps: true } : {};
     activeChecks.add(checkRunId);
-    return await verify({ runId: checkRunId, cwd: scratch, requiredScripts: scripts, shouldContinue: () => !stopping });
+    const result = await verify({ runId: checkRunId, cwd: copy.dir, requiredScripts: scripts, shouldContinue: () => !stopping, ...scoped });
+    if (verification && scope.checkRecordKey && scope.reportFile) {
+      recordTaskChecks(path.join(path.dirname(scope.reportFile), TASK_CHECKS_FILE), scope.checkRecordKey, {
+        fingerprint, scripts, status: result.status, commands: result.commands,
+        dirs: verification.verificationTargets(copy.dir, scripts, changedPaths ?? [], true).dirs
+      });
+    }
+    return result;
   } finally {
     activeChecks.delete(checkRunId);
     releaseAuthority?.();
-    if (path.dirname(scratch) === path.resolve(os.tmpdir()) && path.basename(scratch).startsWith('alpha-task-check-')) fs.rmSync(scratch, { recursive: true, force: true });
   }
 }
 

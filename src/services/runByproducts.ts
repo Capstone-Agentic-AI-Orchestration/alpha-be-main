@@ -182,6 +182,20 @@ export async function changedPathsSince(cwd: string, commit: string): Promise<st
   return [...new Set([...tracked, ...untracked])];
 }
 
+/**
+ * What a task itself changed since `commit`, leaving out what installing or running its apps left
+ * behind (isRunByproduct): a monorepo install creates each app's lockfile when the repository has
+ * none, and those must not make a frontend change look like an API change too.
+ */
+export async function workChangedSince(cwd: string, commit: string): Promise<string[]> {
+  const tracked = parseNameStatus(await git(cwd, ['diff', '--name-status', '--no-renames', '-z', commit]));
+  const untracked = (await git(cwd, ['ls-files', '--others', '--exclude-standard', '-z'])).split('\0').filter(Boolean)
+    .map(filePath => ({ status: 'A', path: filePath }));
+  const changes = [...tracked, ...untracked];
+  const changed = new Set(changes.map(change => change.path));
+  return [...new Set(changes.filter(change => !isRunByproduct(change, changed)).map(change => change.path))];
+}
+
 const GENERATED_LOCKFILES = 'generated-lockfiles.json';
 
 /** Note a lockfile a task generated on purpose (project_generate_lockfile), in that run's folder. */
