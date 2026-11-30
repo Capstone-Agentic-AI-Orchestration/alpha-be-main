@@ -11,6 +11,13 @@ export interface DeliveryPull {
 }
 interface RequiredCheck { context: string; app_id?: number | null }
 interface CheckRun { id: number; name: string; status: string; conclusion: string | null; html_url?: string; app?: { id: number } }
+
+/** A finished check run: success passes; skipped and neutral did not check anything; the rest failed. */
+function completedState(conclusion: string | null): DeliveryCheck['state'] {
+  if (conclusion === 'success') return 'passed';
+  if (conclusion === 'skipped' || conclusion === 'neutral') return 'skipped';
+  return 'failed';
+}
 interface Status { context: string; state: string; target_url?: string }
 
 export class DeliveryGithub {
@@ -95,7 +102,7 @@ export class DeliveryGithub {
         if (policy?.app_id && policy.app_id !== -1 && policy.app_id !== run.app?.id) continue;
         if (checks.has(run.name)) continue;
         let state: DeliveryCheck['state'] = 'pending';
-        if (run.status === 'completed') state = run.conclusion === 'success' ? 'passed' : 'failed';
+        if (run.status === 'completed') state = completedState(run.conclusion);
         checks.set(run.name, { name: run.name, state, url: run.html_url });
       }
       // Statuses arrive newest first. A success from a previous attempt must
