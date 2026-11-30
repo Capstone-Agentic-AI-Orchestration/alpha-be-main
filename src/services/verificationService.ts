@@ -4,6 +4,7 @@ import { processManager } from './processManager.js';
 import { agentCredentialEnv } from './gitCredentialIsolation.js';
 import { discoverVerificationCommands, readManifest, packageManagerFor, packageManagerBinary, hasScript, verificationScriptProblem, VERIFICATION_TIMEOUT_MS, type PackageManifest, type VerificationCommand } from './repositoryExecution.js';
 import { packageFolderOf, packageFolders } from './packageFolders.js';
+import { detachLinkedDependencies, forgetInstall, installInputs, installIsCurrent, recordInstall } from './installStamp.js';
 export { discoverVerificationCommands, type VerificationCommand } from './repositoryExecution.js';
 
 /**
@@ -24,6 +25,8 @@ export interface VerificationCommandResult {
   exitCode: number | null;
   signal: string | null;
   output: string;
+  /** The dependencies were unchanged since the last install, so the install did not run. */
+  skipped?: true;
 }
 
 export interface VerificationResult {
@@ -35,6 +38,8 @@ export interface VerificationResult {
   missingScripts: string[];
   /** A safety preflight declined to start checks; this is distinct from a command failing. */
   refusal?: { code: 'bounded_script_policy'; phase: 'preflight'; message: string; scripts: string[] };
+  /** The agent's own checks on exactly these files, reused instead of run again (taskCheckRecord). */
+  reusedAgentChecks?: true;
   summary: string;
 }
 
@@ -193,9 +198,84 @@ export function packageDirsOutsideRootChecks(cwd: string, changedPaths: readonly
 }
 
 /**
+ * The script and app folder of one step that only runs the same script in an app:
+ * "npm run test --prefix apps/web" or "npm --prefix apps/web run test".
+ */
+function delegationStep(step: string): { ran: string; dir: string } | undefined {
+  const words = step.split(' ').filter(Boolean);
+  if (words.length !== 5 || words[0] !== 'npm') return undefined;
+  if (words[1] === 'run' && words[3] === '--prefix') return { ran: words[2], dir: words[4] };
+  if (words[1] === '--prefix' && words[3] === 'run') return { ran: words[4], dir: words[2] };
+  return undefined;
+}
+
+function appFolder(dir: string): string {
+  let folder = dir.split('\\').join('/');
+  if (folder.startsWith('./')) folder = folder.slice(2);
+  while (folder.endsWith('/')) folder = folder.slice(0, -1);
+  return folder;
+}
+
+/** The app folders a root script runs `name` in, or undefined when the script does anything else. */
+function delegatedApps(script: unknown, name: string): string[] | undefined {
+  if (typeof script !== 'string' || !script.trim()) return undefined;
+  const dirs: string[] = [];
+  for (const step of script.split('&&').map(part => part.trim())) {
+    const delegation = delegationStep(step);
+    if (delegation?.ran !== name || delegation.dir.includes('..') || path.isAbsolute(delegation.dir)) return undefined;
+    dirs.push(appFolder(delegation.dir));
+  }
+  return dirs;
+}
+
+/**
+ * For one task's checks: the apps it changed, when the root scripts only run each check in every
+ * app (Alpha's monorepo scaffold) and every changed file is inside those apps. A frontend change
+ * then runs the frontend's checks, not the API's too. Undefined means run the root checks: a change
+ * outside the apps (root files, a shared package), a root script that does anything else, or
+ * npm workspaces. Final validation never scopes; it always runs everything.
+ */
+export function changedAppTargets(cwd: string, scripts: readonly string[], changedPaths: readonly string[]): string[] | undefined {
+  if (!scripts.length || !changedPaths.length) return undefined;
+  const manifest = readManifest(cwd) as (PackageManifest & { workspaces?: unknown }) | undefined;
+  if (!manifest || manifest.workspaces) return undefined;
+  let apps: string[] | undefined;
+  for (const script of new Set(scripts)) {
+    const dirs = delegatedApps(manifest.scripts?.[script], script);
+    if (!dirs || (apps && dirs.join('\0') !== apps.join('\0'))) return undefined;
+    apps = dirs;
+  }
+  if (!apps) return undefined;
+  const touched = new Set<string>();
+  for (const changed of changedPaths) {
+    const normalized = changed.replace(/\\/g, '/');
+    const app = apps.find(dir => normalized.startsWith(dir + '/'));
+    if (!app) return undefined;
+    touched.add(app);
+  }
+  for (const app of touched) {
+    const own = readManifest(path.join(cwd, app));
+    if (!own || scripts.some(script => !hasScript(own.scripts ?? {}, script))) return undefined;
+  }
+  return apps.filter(app => touched.has(app));
+}
+
+/**
+ * The folders a check run covers ('' is the repository root), worked out the same way for Alpha's
+ * checks and an agent's project_run_check, so a recorded agent check can be matched exactly.
+ */
+export function verificationTargets(cwd: string, scripts: readonly string[], changedPaths: readonly string[], scopeToChangedApps = false): { dirs: string[]; withoutManifest: string[] } {
+  const apps = scopeToChangedApps ? changedAppTargets(cwd, scripts, changedPaths) : undefined;
+  if (apps) return { dirs: apps, withoutManifest: [] };
+  const { run, withoutManifest } = packageDirsOutsideRootChecks(cwd, changedPaths);
+  return { dirs: ['', ...run], withoutManifest };
+}
+
+/**
  * A repository's root checks, then the same checks inside each touched app folder the root scripts
  * do not reach. A touched app without the checks fails as missing checks, which its owner fixes by
- * adding them; it never passes untested.
+ * adding them; it never passes untested. With scopeToChangedApps, a task that changed only apps the
+ * root scripts delegate to runs those apps' checks instead (changedAppTargets).
  */
 async function runWithAppFolders(options: {
   runId: string;
@@ -203,33 +283,79 @@ async function runWithAppFolders(options: {
   requiredScripts?: readonly string[];
   shouldContinue?: () => boolean;
   changedPaths: readonly string[];
+  scopeToChangedApps?: boolean;
 }): Promise<VerificationResult> {
   const folderOptions = { runId: options.runId, cwd: options.cwd, requiredScripts: options.requiredScripts, shouldContinue: options.shouldContinue };
-  const root = await runVerification(folderOptions);
-  if (root.status === 'failed' || root.status === 'cancelled') return root;
-  const { run, withoutManifest } = packageDirsOutsideRootChecks(options.cwd, options.changedPaths);
-  if (!run.length && !withoutManifest.length) return root;
+  const { dirs, withoutManifest } = verificationTargets(options.cwd, options.requiredScripts ?? [], options.changedPaths, options.scopeToChangedApps);
+  const run = dirs.filter(Boolean);
+  let root: VerificationResult | undefined;
+  if (dirs.includes('')) {
+    root = await runVerification(folderOptions);
+    if (root.status === 'failed' || root.status === 'cancelled') return root;
+    if (!run.length && !withoutManifest.length) return root;
+  }
   const wanted = options.requiredScripts?.length ? [...new Set(options.requiredScripts)] : ['test', 'build'];
-  if (withoutManifest.length) {
+  if (root && withoutManifest.length) {
     return {
       ...root, status: 'failed',
       missingScripts: [...root.missingScripts, ...withoutManifest.map(dir => `${dir}/package.json`)],
       summary: `Changed code in ${withoutManifest.join(', ')} is not covered by any check. Add ${withoutManifest.map(dir => `${dir}/package.json`).join(', ')} with ${wanted.join(', ')} scripts, or run the folder from the root scripts.`
     };
   }
-  const commands = [...root.commands];
+  const commands = [...(root?.commands ?? [])];
+  const missingScripts = root?.missingScripts ?? [];
+  const preparation = root?.preparation;
   for (const dir of run) {
     const result = await runVerification({ ...folderOptions, runId: `${options.runId}-${dir.replace(/[^a-zA-Z0-9]/g, '-')}`, cwd: path.join(options.cwd, dir) });
     commands.push(...result.commands.map(item => ({ ...item, command: { ...item.command, display: `${dir}: ${item.command.display}` } })));
-    if (result.status === 'cancelled') return { status: 'cancelled', commands, preparation: root.preparation, missingScripts: root.missingScripts, summary: resultSummary(commands, 'cancelled') };
+    if (result.status === 'cancelled') return { status: 'cancelled', commands, preparation, missingScripts, summary: resultSummary(commands, 'cancelled') };
     if (result.status === 'failed') {
-      return { status: 'failed', commands, preparation: root.preparation, missingScripts: [...root.missingScripts, ...result.missingScripts.map(script => `${dir}: ${script}`)],
+      return { status: 'failed', commands, preparation, missingScripts: [...missingScripts, ...result.missingScripts.map(script => `${dir}: ${script}`)],
         ...(result.refusal ? { refusal: result.refusal } : {}), summary: `${dir}: ${result.summary}` };
     }
   }
-  return commands.length
-    ? { status: 'passed', commands, preparation: root.preparation, missingScripts: root.missingScripts, summary: resultSummary(commands, 'passed') }
-    : root;
+  if (commands.length) return { status: 'passed', commands, preparation, missingScripts, summary: resultSummary(commands, 'passed') };
+  return root ?? { status: 'skipped', commands: [], missingScripts: [], summary: resultSummary([], 'skipped') };
+}
+
+export interface DependencyPreparation {
+  preparation?: VerificationCommandResult;
+  cancelled?: boolean;
+  /** Why the dependencies could not be installed. */
+  failure?: string;
+}
+
+/**
+ * Install a folder's dependencies for its checks, unless what is installed already matches its
+ * manifests and lockfiles (see installStamp). Used by the checks themselves and by an agent's
+ * project_run_check, which prepares the task's working folder once for all of its checks.
+ */
+export async function prepareDependencies(runId: string, cwd: string, shouldContinue?: () => boolean): Promise<DependencyPreparation> {
+  const manifest = readManifest(cwd);
+  const install = manifest ? dependencyInstallCommand(cwd, manifest) : undefined;
+  if (!manifest || !install) return {};
+  if (shouldContinue && !shouldContinue()) return { cancelled: true };
+  const manager = packageManagerFor(cwd, manifest);
+  if (installIsCurrent(cwd, manager)) return { preparation: { command: install, exitCode: 0, signal: null, output: '', skipped: true } };
+  const before = installInputs(cwd, manager);
+  if (!detachLinkedDependencies(cwd)) return { failure: 'Alpha could not detach linked dependencies before installing; the checks did not run.' };
+  forgetInstall(cwd);
+  let preparation = await runCommand(`${runId}-dependencies`, cwd, install);
+  // --prefer-offline trusts cached package listings, and a stale cache does not know a
+  // version the agent's lockfile pins from fresh registry data ("ETARGET No matching
+  // version"). Ask the registry again once before calling the dependencies broken.
+  if (preparation.exitCode !== 0 && install.args.includes('--prefer-offline') && STALE_METADATA.test(preparation.output)) {
+    if (shouldContinue && !shouldContinue()) return { preparation, cancelled: true };
+    const online = { ...install, args: install.args.map(arg => arg === '--prefer-offline' ? '--prefer-online' : arg) };
+    online.display = `${install.display.split(' ')[0]} ${online.args.join(' ')}`;
+    preparation = await runCommand(`${runId}-dependencies-online`, cwd, online);
+  }
+  if (preparation.exitCode !== 0) {
+    const detail = preparation.output.split(/\r?\n/).slice(-8).join('\n').slice(-1_500);
+    return { preparation, failure: `Alpha could not prepare this repository's dependencies with ${install.display}.${detail ? ` ${detail}` : ''}` };
+  }
+  recordInstall(cwd, manager, before);
+  return { preparation };
 }
 
 export async function runVerification(options: {
@@ -239,6 +365,8 @@ export async function runVerification(options: {
   shouldContinue?: () => boolean;
   /** Repository-relative paths the work changed; adds the app-folder checks (runWithAppFolders). */
   changedPaths?: readonly string[];
+  /** One task's checks: run only the apps it changed when the root scripts just delegate to them. */
+  scopeToChangedApps?: boolean;
 }): Promise<VerificationResult> {
   if (options.changedPaths?.length) return runWithAppFolders({ ...options, changedPaths: options.changedPaths });
   const requestedScripts = [...new Set(options.requiredScripts ?? [])];
@@ -266,30 +394,12 @@ export async function runVerification(options: {
     };
   }
 
-  let preparation: VerificationCommandResult | undefined;
-  const install = manifest ? dependencyInstallCommand(options.cwd, manifest) : undefined;
-  if (install) {
-    if (options.shouldContinue && !options.shouldContinue()) {
-      return { status: 'cancelled', commands: [], missingScripts, summary: resultSummary([], 'cancelled') };
-    }
-    preparation = await runCommand(`${options.runId}-dependencies`, options.cwd, install);
-    // --prefer-offline trusts cached package listings, and a stale cache does not know a
-    // version the agent's lockfile pins from fresh registry data ("ETARGET No matching
-    // version"). Ask the registry again once before calling the dependencies broken.
-    if (preparation.exitCode !== 0 && install.args.includes('--prefer-offline') && STALE_METADATA.test(preparation.output)) {
-      if (options.shouldContinue && !options.shouldContinue()) return { status: 'cancelled', commands: [], preparation, missingScripts, summary: resultSummary([], 'cancelled') };
-      const online = { ...install, args: install.args.map(arg => arg === '--prefer-offline' ? '--prefer-online' : arg) };
-      online.display = `${install.display.split(' ')[0]} ${online.args.join(' ')}`;
-      preparation = await runCommand(`${options.runId}-dependencies-online`, options.cwd, online);
-    }
-    if (preparation.exitCode !== 0) {
-      const detail = preparation.output.split(/\r?\n/).slice(-8).join('\n').slice(-1_500);
-      return {
-        status: 'failed', commands: [], preparation, missingScripts,
-        summary: `Alpha could not prepare this repository's dependencies with ${install.display}.${detail ? ` ${detail}` : ''}`
-      };
-    }
+  const prepared = await prepareDependencies(options.runId, options.cwd, options.shouldContinue);
+  const preparation = prepared.preparation;
+  if (prepared.cancelled) {
+    return { status: 'cancelled', commands: [], ...(preparation ? { preparation } : {}), missingScripts, summary: resultSummary([], 'cancelled') };
   }
+  if (prepared.failure) return { status: 'failed', commands: [], preparation, missingScripts, summary: prepared.failure };
 
   const results: VerificationCommandResult[] = [];
   for (const command of commands) {

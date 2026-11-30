@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import { isImplementationTask } from './agentRoleContracts.js';
 import { startUsage } from './chatUsage.js';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { sqliteService } from './sqliteService.js';
 import { ProcessTerminationReason, processManager } from './processManager.js';
@@ -31,7 +31,8 @@ import { updateIssueAndPush } from './boardWriteThrough.js';
 import { mcpAccessFor, McpAccess } from './autonomyPolicy.js';
 import { isFinalSquadMember } from './squadPosition.js';
 import { workspaceQueue } from './workspaceQueue.js';
-import { runVerification, shouldRunRepositoryVerification, type VerificationResult } from './verificationService.js';
+import { runVerification, shouldRunRepositoryVerification, verificationTargets, type VerificationResult } from './verificationService.js';
+import { reusableTaskChecks, sourceFingerprint, TASK_CHECKS_FILE } from './taskCheckRecord.js';
 import { describeRepositoryExecution } from './repositoryExecution.js';
 import { repositoryWorkspaceForTask, siblingReadRoots } from './orchestrationWorkspace.js';
 import { changedPathsSince, discardUncommittedByproducts, generatedLockfiles, leaveOutRunByproducts } from './runByproducts.js';
@@ -462,6 +463,8 @@ export class RunnerService extends EventEmitter {
   private readonly providerFailureDeferrals = new Map<string, (message: string) => boolean>();
   /** The provider error a deferred failure reported, for the run's message if it still fails. */
   private readonly deferredProviderFailures = new Map<string, string>();
+  /** Each build turn's key for signing the checks its agent ran (see taskCheckRecord). */
+  private readonly checkRecordKeys = new Map<string, string>();
   private readonly activeExecutions = new Map<string, Promise<void>>();
 
   /** Runs with an execution in this process right now: the truth behind "running". */
@@ -847,7 +850,8 @@ export class RunnerService extends EventEmitter {
         includePaths: task.scope.includePaths, excludePaths: task.scope.excludePaths,
         requiredChecks: task.requiredChecks, reportOnly: Boolean(ctx.orchestration?.taskPackage.reportCorrection),
         dependencyAudit: task.dependencyAudit, role: persona.role, auditDirectory: path.join(runDir, 'audits'),
-        reportFile: submittedReportPath(runId), reportSchemaVersion: ctx.orchestration?.taskPackage.reportSchemaVersion } : undefined,
+        reportFile: submittedReportPath(runId), reportSchemaVersion: ctx.orchestration?.taskPackage.reportSchemaVersion,
+        checkRecordKey: this.checkRecordKeyFor(runId) } : undefined,
       workspaceMcpRuntime?.servers,
       Boolean(!ctx.orchestration && agent.id && supabaseService.sharesBoard()),
       boardScope
@@ -1080,6 +1084,7 @@ export class RunnerService extends EventEmitter {
         this.deferredProviderFailures.set(runId, `The connection to the model dropped and did not recover: ${lastProviderDropLine}`);
       }
       await this.handleProcessExit(runId, cwd, branchName, issue, result.code, result.signal, result.terminationReason, ctx.orchestration, startCommit);
+      this.checkRecordKeys.delete(runId);
       break;
       } finally {
         const status = sqliteService.getPrototypeRuns().find(run => run.id === runId)?.status;
@@ -1364,18 +1369,7 @@ ${instructions}${remoteSection}${hostingSection}`;
           }
         : taskPackage?.kind === 'audit' && !requiredChecks.length
           ? { status: 'skipped', commands: [], missingScripts: [], summary: 'Dependency audit evidence is checked by Alpha task acceptance; no functional scripts were assigned.' }
-          : await runVerification({
-              runId,
-              cwd,
-              requiredScripts: requiredChecks,
-              // A code task's own changes: an app folder the root scripts never run gets its own checks.
-              ...(orchestration && startCommit && isImplementationTask(taskPackage?.kind ?? '')
-                ? { changedPaths: await changedPathsSince(cwd, startCommit).catch(() => []) } : {}),
-              shouldContinue: () => {
-                const latest = sqliteService.getPrototypeRuns().find(item => item.id === runId);
-                return !!latest && latest.status === 'running';
-              }
-            });
+          : await this.verifyTask(runId, cwd, requiredChecks, orchestration ? taskPackage?.kind : undefined, startCommit);
 
       const statusAfterVerification = sqliteService.getPrototypeRuns().find(item => item.id === runId)?.status;
       if (statusAfterVerification !== 'running') return;
@@ -1383,7 +1377,11 @@ ${instructions}${remoteSection}${hostingSection}`;
       // Keep the command result in the existing run log. Output is bounded by
       // verificationService, and each line is stored separately so it remains
       // readable after a reload rather than becoming one collapsed paragraph.
-      if (verification.preparation) {
+      if (verification.reusedAgentChecks) {
+        this.appendLog(runId, 'tests', 'The agent\'s own checks passed on exactly these files, so Alpha used their results instead of running them again.');
+      } else if (verification.preparation?.skipped) {
+        this.appendLog(runId, 'tests', `Dependencies unchanged since the last install, so Alpha did not run ${verification.preparation.command.display}.`);
+      } else if (verification.preparation) {
         const preparation = verification.preparation;
         const exit = preparation.exitCode === null
           ? `signal ${preparation.signal || 'unknown'}`
@@ -1896,6 +1894,54 @@ ${issue.description}
     void processManager.terminateProcessAndWait(runId, 'provider_error')
       .then(() => this.markRunFailed(runId, message))
       .catch(error => logError(`Could not confirm provider-error termination for run ${runId}:`, error));
+  }
+
+  private checkRecordKeyFor(runId: string): string {
+    let key = this.checkRecordKeys.get(runId);
+    if (!key) {
+      key = randomBytes(32).toString('hex');
+      this.checkRecordKeys.set(runId, key);
+    }
+    return key;
+  }
+
+  /**
+   * The checks after an agent hands in. A code task's checks cover its own changes: the apps it
+   * changed in a monorepo whose root scripts only delegate to them, and any app folder the root
+   * scripts never run. When the agent's project_run_check already passed every required check on
+   * exactly these files, in the same folders, Alpha uses that result instead of running them again
+   * (taskCheckRecord). Final validation is separate and always runs everything.
+   */
+  private async verifyTask(runId: string, cwd: string, requiredChecks: readonly string[], orchestrationKind: string | undefined, startCommit?: string): Promise<VerificationResult> {
+    const changedPaths = orchestrationKind && startCommit && isImplementationTask(orchestrationKind)
+      ? await changedPathsSince(cwd, startCommit).catch(() => [] as string[]) : undefined;
+    const key = this.checkRecordKeys.get(runId);
+    if (key && requiredChecks.length && orchestrationKind && (isImplementationTask(orchestrationKind) || orchestrationKind === 'validation')) {
+      try {
+        const { dirs, withoutManifest } = verificationTargets(cwd, requiredChecks, changedPaths ?? [], true);
+        const reused = withoutManifest.length ? undefined
+          : reusableTaskChecks(path.join(path.dirname(submittedReportPath(runId)), TASK_CHECKS_FILE), key, requiredChecks, dirs, sourceFingerprint(cwd));
+        if (reused) {
+          const ran = reused.map(item => item.command.display + ' (exit 0)').join('; ');
+          return {
+            status: 'passed', commands: reused, missingScripts: [], reusedAgentChecks: true,
+            summary: `Verification passed: ${ran}, run by the agent on exactly these files.`
+          };
+        }
+      } catch (error) {
+        logError(`Could not reuse the agent's checks for run ${runId}; running them:`, error);
+      }
+    }
+    return runVerification({
+      runId,
+      cwd,
+      requiredScripts: requiredChecks,
+      ...(changedPaths ? { changedPaths, scopeToChangedApps: true } : {}),
+      shouldContinue: () => {
+        const latest = sqliteService.getPrototypeRuns().find(item => item.id === runId);
+        return !!latest && latest.status === 'running';
+      }
+    });
   }
 
   private createActivity(

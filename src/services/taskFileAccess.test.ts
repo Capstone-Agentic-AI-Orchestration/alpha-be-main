@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { deleteTaskFile, editTaskFile, generateTaskLockfile, parseTaskFileScope, runTaskCheck, writeTaskFile, type TaskFileScope } from './taskFileAccess.js';
+import { releaseCheckCopy } from './taskCheckCopy.js';
 import { generatedLockfiles } from './runByproducts.js';
 
 let dir: string;
@@ -128,23 +129,29 @@ describe('path scope letter case', () => {
 });
 
 describe('managed task commands', () => {
-  it('runs only assigned checks in a disposable copy, without secrets or dependencies', async () => {
+  it('runs only assigned checks in a copy kept for the turn, without secrets or dependencies', async () => {
     fs.writeFileSync(path.join(dir, '.env'), 'SECRET=example');
     fs.mkdirSync(path.join(dir, 'node_modules')); fs.writeFileSync(path.join(dir, 'node_modules', 'marker'), 'cached');
-    let copy = '';
+    const copies: string[] = [];
     const verify = vi.fn(async (options: any) => {
-      copy = options.cwd;
+      const copy = options.cwd;
+      copies.push(copy);
       expect(copy).not.toBe(dir);
       expect(fs.existsSync(path.join(copy, '.env'))).toBe(false);
       expect(fs.existsSync(path.join(copy, 'node_modules'))).toBe(false);
+      // What an earlier check wrote never reaches the next one.
+      expect(fs.readFileSync(path.join(copy, 'src/api.ts'), 'utf8')).toBe('before');
       fs.writeFileSync(path.join(copy, 'src/api.ts'), 'test-generated');
       return { status: 'passed' as const, commands: [], missingScripts: [], summary: 'passed' };
     });
     await expect(runTaskCheck(roots, { ...scope, kind: 'validation' }, 'test', verify)).resolves.toMatchObject({ status: 'passed' });
+    await expect(runTaskCheck(roots, { ...scope, kind: 'validation' }, 'test', verify)).resolves.toMatchObject({ status: 'passed' });
     expect(fs.readFileSync(path.join(dir, 'src/api.ts'), 'utf8')).toBe('before');
-    expect(fs.existsSync(copy)).toBe(false);
+    expect(copies[1]).toBe(copies[0]);
+    releaseCheckCopy();
+    expect(fs.existsSync(copies[0])).toBe(false);
     await expect(runTaskCheck(roots, scope, 'deploy', verify)).rejects.toThrow('not authorized');
-    expect(verify).toHaveBeenCalledTimes(1);
+    expect(verify).toHaveBeenCalledTimes(2);
   });
   it('generates a real npm lockfile through the bounded operation without running lifecycle scripts', async () => {
     fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'task-fixture', version: '1.0.0', scripts: { preinstall: 'node -e "process.exit(99)"' } }));
