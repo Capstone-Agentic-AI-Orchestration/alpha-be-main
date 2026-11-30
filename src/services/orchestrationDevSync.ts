@@ -7,6 +7,7 @@ import { DeliveryError } from './orchestrationDelivery.js';
 import { repositoryWorkspaceForRun } from './orchestrationWorkspace.js';
 import type { OrchestrationSnapshot } from './orchestrationStateMachine.js';
 import type { VerificationResult } from './verificationService.js';
+import { sameRepository } from '../utils/repositoryName.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -114,7 +115,7 @@ export async function syncBranchWithDev(input: {
  */
 export function conflictOwners(snapshot: OrchestrationSnapshot, repository: string, files: readonly string[]): Array<{ file: string; taskId?: string; agentId?: string }> {
   const code = snapshot.tasks.filter(task => ['backend', 'frontend', 'database', 'mobile'].includes(task.kind) &&
-    (task.repository ?? snapshot.run.repository).toLowerCase() === repository.toLowerCase());
+    sameRepository(task.repository ?? snapshot.run.repository, repository));
   return files.map(file => {
     const changedBy = [...snapshot.attempts].reverse().find(attempt => attempt.status === 'accepted' &&
       code.some(task => task.id === attempt.taskId) &&

@@ -119,5 +119,16 @@ describe('agents merging approved builds into dev', () => {
     await unapproved.advanceAuthorized(person, 'build');
     expect(f.github.merge).not.toHaveBeenCalled();
   });
+
+  it('resumes a paused dev grant as dev only, and widens to UAT only when a person enables it', async () => {
+    const f = fixture();
+    await f.refresh();
+    const act = (action: 'pause_delivery' | 'resume_delivery' | 'enable_uat') => f.service.act({ context: person, runId: 'build', projectId: 'project', expectedRevision: f.record().revision, action, key: action + f.record().revision });
+    await act('pause_delivery');
+    await act('resume_delivery');
+    expect(f.record().authorization).toMatchObject({ paused: false, scope: 'dev' });
+    await act('enable_uat');
+    expect(f.record().authorization?.scope).toBeUndefined();
+  });
 });
 

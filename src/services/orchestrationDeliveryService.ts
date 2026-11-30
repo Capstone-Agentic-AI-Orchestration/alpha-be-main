@@ -280,9 +280,13 @@ export class OrchestrationDeliveryService {
       if (input.action === 'enable_uat' || input.action === 'resume_delivery') {
         this.assertIndependentReviews(snapshot, record);
         for (const target of record.repositories) this.assertPull(target, await this.github.pull(target.repository, target.prNumber), false);
+        // Resuming keeps what was granted: a dev-only grant from approving the build never widens to UAT.
+        const scope = input.action === 'resume_delivery' ? record.authorization?.scope : undefined;
         return this.save({ ...record, authorization: { actorId: input.context.userId, grantedAt: new Date().toISOString(), paused: false,
-          sources: record.repositories.map(repo => ({ repository: repo.repository, head: repo.head })) },
-          reason: 'Automatic delivery to UAT is enabled for these reviewed source commits. CI and independent review remain mandatory; production and client handoff are separate.' }, input.context.userId, `${input.key}:done`);
+          ...(scope ? { scope } : {}), sources: record.repositories.map(repo => ({ repository: repo.repository, head: repo.head })) },
+          reason: scope === 'dev'
+            ? 'Automatic delivery into dev resumed for these reviewed source commits. Promotion to UAT stays a separate step.'
+            : 'Automatic delivery to UAT is enabled for these reviewed source commits. CI and independent review remain mandatory; production and client handoff are separate.' }, input.context.userId, `${input.key}:done`);
       }
       let observed = await this.observe(record);
       const commits = (item: DeliveryRecord) => JSON.stringify(item.repositories.map(repo =>
