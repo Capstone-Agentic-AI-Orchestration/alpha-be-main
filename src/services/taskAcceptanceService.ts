@@ -5,8 +5,10 @@ import path from 'node:path';
 import { taskAuditEvidence, finalDependencyAuditProblem } from './orchestrationAuditEvidence.js';
 import type { PrototypeRun, RunVerificationEvidence } from '../models/index.js';
 import { normalizeAndValidateAgentReport } from './orchestrationAgentReport.js';
+import type { OrchestrationAgentReport } from './orchestrationContract.js';
 import { getCurrentBranch, getGitChangedPaths, getGitFileAtCommit, getHeadCommit, isGitWorkingTreeClean } from '../utils/gitUtils.js';
 import { runVerification, type VerificationResult } from './verificationService.js';
+import { clearCheckpointByproducts } from './runByproducts.js';
 import { projectRunWorkspacePath } from './workspaceService.js';
 import { runWithWorkspace } from './workspaceContext.js';
 import { SQLiteService } from './sqliteService.js';
@@ -17,6 +19,7 @@ import { repositoryWorkspaceForRun, repositoryWorkspaceForTask } from './orchest
 import { codeTaskAllowsPath } from '../utils/pathScope.js';
 import { buildTaskRequiredChecks, repositoryChecks } from './repositoryChecks.js';
 import { isTestFile, testFileWeakeningDetail, testsNotKeptExactly } from './testWeakening.js';
+import { scaffoldStarterTestTitles } from './scaffoldStarterTests.js';
 import { classifyRisk } from './riskTier.js';
 import { ORCHESTRATOR_FIX_REVIEW_CHECK, unapprovedOrchestratorFix, unapprovedOrchestratorTask } from './blockerResolutionRecord.js';
 import { taskChangeBaseline } from './orchestrationCheckpoints.js';
@@ -53,6 +56,8 @@ interface AcceptanceDependencies {
   getGitFileAtCommit: typeof getGitFileAtCommit;
   worktreePathFor: typeof projectRunWorkspacePath;
   runVerification: typeof runVerification;
+  /** Clear install/build by-products from a checkpoint before it is checked for cleanliness. */
+  clearByproducts: (cwd: string) => Promise<string[]>;
 }
 
 const REPORT_ONLY_CORRECTION_CHECKS = REPORT_FORMAT_CHECKS;
@@ -194,6 +199,7 @@ export class TaskAcceptanceService {
       getGitFileAtCommit,
       worktreePathFor: projectRunWorkspacePath,
       runVerification,
+      clearByproducts: clearCheckpointByproducts,
       ...dependencies
     };
   }
@@ -354,7 +360,11 @@ export class TaskAcceptanceService {
         return this.blockAcceptanceFailure(snapshot, task, attempt, input.acceptedBy,
           new Error(reportValidation.error), input.now);
       }
-      const canonicalReport = reportValidation.report as unknown as Record<string, unknown>;
+      const baselineReview = isBaselineReview(task, snapshot.tasks);
+      // A baseline review's findings are notes about code no build task owns: kept in its report, never routed.
+      const canonicalReport = baselineReview && reportValidation.report.reviewFindings?.length
+        ? advisoryReport(reportValidation.report as unknown as Record<string, unknown>, reportValidation.report.reviewFindings)
+        : reportValidation.report as unknown as Record<string, unknown>;
 
       let evidence: Record<string, unknown>;
       try {
@@ -364,12 +374,13 @@ export class TaskAcceptanceService {
       }
       if (task.kind === 'review') {
         const report = reportValidation.report;
+        const routedFindings = baselineReview ? [] : report.reviewFindings!;
         let amendment;
         try {
           amendment = buildOrchestrationReviewAmendment(
             snapshot,
             task,
-            report.reviewFindings!,
+            routedFindings,
             this.store.getAgents().filter(agent => !agent.isArchived).map(agent => ({ id: agent.id, role: agent.role }))
           );
         } catch (error) {
@@ -384,6 +395,7 @@ export class TaskAcceptanceService {
           return { decision: 'rejected', snapshot: rejected, reason };
         }
         evidence.reviewFindingCount = report.reviewFindings!.length;
+        if (baselineReview) evidence.advisoryFindingCount = report.reviewFindings!.length;
         evidence.routedCorrectionTaskIds = [...new Set(amendment.findings.flatMap(finding => finding.correctionTaskId ? [finding.correctionTaskId] : []))];
         let accepted = await this.orchestration.acceptReviewOutcome({
           workspaceId: input.workspaceId,
@@ -534,10 +546,13 @@ export class TaskAcceptanceService {
         });
       }
       const seenFindings = new Set<string>();
+      const baselineReview = isBaselineReview(task, snapshot.tasks);
       for (const finding of report.reviewFindings) {
         const key = `${finding.targetTaskId}\0${finding.path ?? ''}\0${finding.title.toLowerCase()}`;
         if (seenFindings.has(key)) return fail('The independent review contains a duplicate finding.', { check: 'duplicate_review_finding', title: finding.title });
         seenFindings.add(key);
+        // Code that was there before the build has no owning task; the finding becomes a note.
+        if (baselineReview) continue;
         const target = snapshot.tasks.find(candidate => candidate.id === finding.targetTaskId);
         const root = target && reviewRootTask(target, snapshot.tasks);
         if (!target || target.status !== 'accepted' || !isImplementationTask(target.kind) || !root ||
@@ -625,6 +640,8 @@ export class TaskAcceptanceService {
     if (!authorizedWorkspace.branchName || !this.store.isPathAllowed(worktreePath)) {
       return fail('The orchestration branch or approved local worktree is missing.', { check: 'workspace_authority' });
     }
+    // The submitted work is committed; lockfiles or build output left since then are not edits.
+    await this.dependencies.clearByproducts(worktreePath);
     const [branchResult, commitResult, cleanResult] = await Promise.allSettled([
       this.dependencies.getCurrentBranch(worktreePath),
       this.dependencies.getHeadCommit(worktreePath),
@@ -950,7 +967,8 @@ export class TaskAcceptanceService {
     if (before === undefined) return undefined;
     const after = await this.readForWeakening(worktreePath, filePath, resultCommit);
     if (before === null || after === null) return { reason: 'changed a test file too large to compare', titles: [] };
-    return testFileWeakeningDetail(filePath, before, after, retired);
+    // Alpha's own untouched placeholder spec is there to be replaced by the first real feature.
+    return testFileWeakeningDetail(filePath, before, after, [...retired, ...scaffoldStarterTestTitles(before)]);
   }
 
   /**
@@ -1012,6 +1030,8 @@ export class TaskAcceptanceService {
         const blocked = this.store.transitionOrchestrationRun({ runId: current.run.id, expectedRevision: current.run.revision, nextStatus: 'blocked', actorId, reason: auditProblem, evidence, now });
         return { decision: 'blocked', snapshot: blocked, reason: auditProblem, evidence };
       }
+      // A previous run of these checks (or a preview) may have installed here; that is not a change.
+      await this.dependencies.clearByproducts(worktree);
       const [branchName, currentCommit, clean] = await Promise.all([
         this.dependencies.getCurrentBranch(worktree), this.dependencies.getHeadCommit(worktree), this.dependencies.isGitWorkingTreeClean(worktree)
       ]);
@@ -1047,7 +1067,8 @@ export class TaskAcceptanceService {
         } : await this.dependencies.runVerification({
           runId: `orchestration-final-${current.run.id}-${Buffer.from(workspace.repository).toString('hex').slice(0, 16)}`,
           cwd: worktree,
-          requiredScripts: requiredScripts.length ? requiredScripts : undefined
+          requiredScripts: requiredScripts.length ? requiredScripts : undefined,
+          changedPaths: cumulativeChangedPaths
         });
       } catch (error) {
         const detail = safeRecoverySummary(error instanceof Error ? error.message : String(error));
@@ -1058,6 +1079,9 @@ export class TaskAcceptanceService {
           summary: `Alpha could not start final validation: ${detail || 'The verification service failed unexpectedly.'}`
         };
       }
+      // The checks install and build in the checkpoint (a monorepo's postinstall recreates each app's
+      // lockfile). Leave it exactly at the validated commit, or publishing sees "the branch changed".
+      await this.dependencies.clearByproducts(worktree);
       repositoryResults.push({ repository: workspace.repository, worktree, branchName, resultCommit: currentCommit, baseCommit: workspace.baseCommit, cumulativeChangedPaths, verification });
     }
     const primary = repositoryResults[0];
@@ -1165,3 +1189,22 @@ export class TaskAcceptanceService {
     return { decision: completedReport ? 'completed' : 'awaiting_approval', snapshot: awaitingApproval, evidence };
   }
 }
+/**
+ * A review that checks no build work: nothing it depends on, directly or not, is a code task.
+ * Its findings are about code that was there before the build, which no task owns and no
+ * correction can be routed to, so they are kept as advisory notes for the person.
+ */
+function isBaselineReview(task: OrchestrationTaskRecord, tasks: readonly OrchestrationTaskRecord[]): boolean {
+  return task.kind === 'review' && !tasks.some(candidate => isImplementationTask(candidate.kind) && dependsTransitivelyOn(task, candidate.id, tasks));
+}
+
+/** A baseline review's findings as report deliverables the person reads; no correction is routed. */
+function advisoryReport(report: Record<string, unknown>, findings: NonNullable<OrchestrationAgentReport['reviewFindings']>): Record<string, unknown> {
+  const notes = findings.map(finding => ({
+    summary: `Pre-existing issue (${finding.severity}): ${finding.title}. ${finding.evidence} Suggested fix: ${finding.instruction}`.slice(0, 4_000),
+    paths: finding.path ? [finding.path] : []
+  }));
+  const deliverables = [...((report.deliverables as unknown[]) ?? []), ...notes].slice(0, 20);
+  return { ...report, deliverables, reviewFindings: [] };
+}
+

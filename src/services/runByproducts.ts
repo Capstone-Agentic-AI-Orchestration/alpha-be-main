@@ -65,6 +65,31 @@ export function isRunByproduct(change: PathChange, changedPaths: ReadonlySet<str
   return parts.slice(0, -1).some(part => OUTPUT_DIRS.has(part));
 }
 
+/**
+ * A lockfile the change created next to a manifest it did not touch: what an install leaves when
+ * the repository had none, not a dependency decision. Kept only where the task names that exact
+ * file in its scope (a deliberate "add the lockfile" task); otherwise a UI task would commit
+ * thousands of generated lines for an app whose dependencies it never changed.
+ */
+export function isUnrequestedNewLockfile(change: PathChange, changedPaths: ReadonlySet<string>): boolean {
+  const name = change.path.replace(/\\/g, '/').split('/').pop() ?? '';
+  return change.status === 'A' && name in LOCKFILE_MANIFESTS && isRunByproduct(change, changedPaths);
+}
+
+/** What a task may keep: its allowed paths, minus new lockfiles it did not ask for by name. */
+export interface ByproductRules {
+  allowed(filePath: string): boolean;
+  /** Whether the task's scope names this exact file (no wildcard). */
+  namedInScope?(filePath: string): boolean;
+}
+
+function shouldRemove(change: PathChange, changedPaths: ReadonlySet<string>, rules?: ByproductRules): boolean {
+  if (!isRunByproduct(change, changedPaths)) return false;
+  if (!rules) return true;
+  if (isUnrequestedNewLockfile(change, changedPaths) && !rules.namedInScope?.(change.path)) return true;
+  return !rules.allowed(change.path);
+}
+
 async function git(cwd: string, args: string[]): Promise<string> {
   const { stdout } = await execFileAsync('git', args, { cwd, maxBuffer: 32 * 1024 * 1024 });
   return stdout;
@@ -100,13 +125,14 @@ export async function leaveOutRunByproducts(input: {
   cwd: string;
   startCommit: string;
   allowed(filePath: string): boolean;
+  namedInScope?(filePath: string): boolean;
 }): Promise<string[]> {
   await git(input.cwd, ['add', '-A']);
   const changes = parseNameStatus(await git(input.cwd, ['diff', '--cached', '--name-status', '--no-renames', '-z', input.startCommit]));
   const changedPaths = new Set(changes.map(change => change.path));
   const leftOut: string[] = [];
   for (const change of changes) {
-    if (input.allowed(change.path) || !isRunByproduct(change, changedPaths)) continue;
+    if (!shouldRemove(change, changedPaths, input)) continue;
     await restorePath(input.cwd, input.startCommit, change.path);
     leftOut.push(change.path);
   }
@@ -114,22 +140,74 @@ export async function leaveOutRunByproducts(input: {
 }
 
 /**
- * Another repository of the build that a task only ran or tested: put back by-products that are
- * not committed there, so its own task starts from a clean checkout. Committed work is untouched.
+ * Put back by-products that are not committed, so the checkout matches its last commit again.
+ * Committed work and real uncommitted edits are untouched. Without `rules` every by-product goes
+ * (another repository a task only ran or tested, or a build checkpoint where everything accepted is
+ * already committed); with them, a stopped task keeps what it may change.
  */
-export async function discardUncommittedByproducts(cwd: string): Promise<string[]> {
+export async function discardUncommittedByproducts(cwd: string, rules?: ByproductRules): Promise<string[]> {
   const head = (await git(cwd, ['rev-parse', 'HEAD'])).trim();
   await git(cwd, ['add', '-A']);
   const changes = parseNameStatus(await git(cwd, ['diff', '--cached', '--name-status', '--no-renames', '-z', head]));
   const changedPaths = new Set(changes.map(change => change.path));
   const discarded: string[] = [];
   for (const change of changes) {
-    if (!isRunByproduct(change, changedPaths)) continue;
+    if (!shouldRemove(change, changedPaths, rules)) continue;
     await restorePath(cwd, head, change.path);
     discarded.push(change.path);
   }
   // Leave anything real exactly as found: staged by this call only, so unstage it again.
   await git(cwd, ['reset', '-q']);
   return discarded;
+}
+
+/**
+ * Before a build checks that a checkpoint is clean (final checks, approval, publishing, milestone
+ * planning): clear what installing, building or testing left there. Everything accepted is
+ * committed by then, so an uncommitted by-product is never work. Never throws: when cleanup fails
+ * the clean check that follows still reports the folder as changed.
+ */
+export async function clearCheckpointByproducts(cwd: string): Promise<string[]> {
+  try {
+    return await discardUncommittedByproducts(cwd);
+  } catch {
+    return [];
+  }
+}
+
+/** Every path changed since `commit`: committed, staged, unstaged and new untracked files. */
+export async function changedPathsSince(cwd: string, commit: string): Promise<string[]> {
+  const tracked = (await git(cwd, ['diff', '--name-only', '--no-renames', '-z', commit])).split('\0').filter(Boolean);
+  const untracked = (await git(cwd, ['ls-files', '--others', '--exclude-standard', '-z'])).split('\0').filter(Boolean);
+  return [...new Set([...tracked, ...untracked])];
+}
+
+const GENERATED_LOCKFILES = 'generated-lockfiles.json';
+
+/** Note a lockfile a task generated on purpose (project_generate_lockfile), in that run's folder. */
+export function recordGeneratedLockfile(runDir: string, filePath: string): void {
+  try {
+    const file = path.join(runDir, GENERATED_LOCKFILES);
+    const known = generatedLockfiles([runDir]);
+    known.add(filePath.replace(/\\/g, '/'));
+    fs.mkdirSync(runDir, { recursive: true });
+    fs.writeFileSync(file, JSON.stringify([...known]), 'utf8');
+  } catch {
+    // Losing the note only means the lockfile must be named in the task's scope to be kept.
+  }
+}
+
+/** Every lockfile these runs generated on purpose. */
+export function generatedLockfiles(runDirs: readonly string[]): Set<string> {
+  const found = new Set<string>();
+  for (const dir of runDirs) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(path.join(dir, GENERATED_LOCKFILES), 'utf8'));
+      if (Array.isArray(parsed)) for (const item of parsed) if (typeof item === 'string') found.add(item);
+    } catch {
+      // No note for this run.
+    }
+  }
+  return found;
 }
 

@@ -34,9 +34,9 @@ import { workspaceQueue } from './workspaceQueue.js';
 import { runVerification, shouldRunRepositoryVerification, type VerificationResult } from './verificationService.js';
 import { describeRepositoryExecution } from './repositoryExecution.js';
 import { repositoryWorkspaceForTask, siblingReadRoots } from './orchestrationWorkspace.js';
-import { discardUncommittedByproducts, leaveOutRunByproducts } from './runByproducts.js';
+import { changedPathsSince, discardUncommittedByproducts, generatedLockfiles, leaveOutRunByproducts } from './runByproducts.js';
 import { taskChangeBaseline } from './orchestrationCheckpoints.js';
-import { codeTaskAllowsPath } from '../utils/pathScope.js';
+import { codeTaskAllowsPath, pathMatchesScope } from '../utils/pathScope.js';
 import { logInfo, logError } from '../utils/logger.js';
 import { PrototypeRun, PrototypeRunStage, StageId, Issue, RunActivity, RunActivityKind, SquadMemberAssignment } from '../models/index.js';
 import { ALPHA_CLOUD_RUN_ACTIVITY, ALPHA_ORCHESTRATION_TRANSPORT_RETRIES, RUNS_DIR } from '../config/env.js';
@@ -399,6 +399,29 @@ function buildSiblingRoots(orchestrationRunId: string, taskRepository: string) {
  */
 export function nativeTaskEditsEnabled(provider: string | undefined, env: NodeJS.ProcessEnv = process.env): boolean {
   return provider === 'OpenAI' && (env.ALPHA_NATIVE_TASK_EDITS ?? '').trim().toLowerCase() === 'codex';
+}
+
+/**
+ * Which run by-products a build task keeps. A code task keeps what its scope allows; a report task
+ * keeps none. A new lockfile from an unchanged manifest stays only when the scope names that file.
+ */
+export function taskByproductRules(task: { kind: string; scope: { includePaths: readonly string[]; excludePaths: readonly string[] } },
+  generated: ReadonlySet<string> = new Set()) {
+  const implementation = isImplementationTask(task.kind);
+  return {
+    allowed: (filePath: string) => implementation && codeTaskAllowsPath(task.scope, filePath),
+    namedInScope: (filePath: string) => implementation && (generated.has(filePath.replace(/\\/g, '/')) ||
+      task.scope.includePaths.some(pattern => !/[*?]/.test(pattern) && pathMatchesScope(filePath, pattern.replace(/\\/g, '/').replace(/^\.\//, ''))))
+  };
+}
+
+/** Lockfiles this task generated on purpose, in this run or an earlier attempt of the same task. */
+function taskGeneratedLockfiles(runId: string, orchestration: NonNullable<StartRunParams['orchestration']>): Set<string> {
+  const snapshot = sqliteService.getOrchestrationSnapshot(orchestration.orchestrationRunId);
+  const runIds = new Set([runId, ...(snapshot?.attempts ?? [])
+    .filter(attempt => attempt.taskId === orchestration.taskId && attempt.prototypeRunId && path.basename(attempt.prototypeRunId) === attempt.prototypeRunId)
+    .map(attempt => attempt.prototypeRunId!)]);
+  return generatedLockfiles([...runIds].map(id => path.join(RUNS_DIR, id)));
 }
 
 const NATIVE_EDITS_NOTICE = 'Native editing is on for this task. You may read, create and edit files and run commands with your own tools inside this repository folder; this replaces the instruction to edit only through Alpha\'s task file tools. Alpha\'s project tools still read the other repositories in this build. Stay inside this repository folder, never touch secrets, dependency folders or git internals, and do not commit, switch branches or push: Alpha commits your work. Before project_submit_work, run the assigned checks with project_run_check.';
@@ -1176,23 +1199,42 @@ ${instructions}${remoteSection}${hostingSection}`;
    */
   private async leaveOutByproducts(runId: string, cwd: string, orchestration: NonNullable<StartRunParams['orchestration']>, startCommit?: string): Promise<void> {
     const snapshot = sqliteService.getOrchestrationSnapshot(orchestration.orchestrationRunId);
-    const task = orchestration.taskPackage.task;
     // The same starting point the acceptance gate measures the task's changes from.
     const taskStart = (snapshot && taskChangeBaseline(snapshot, orchestration.taskId, repositoryWorkspaceForTask(snapshot, orchestration.taskId)?.baseCommit)) ?? startCommit;
     try {
       if (taskStart) {
-        const implementation = isImplementationTask(task.kind);
-        const leftOut = await leaveOutRunByproducts({ cwd, startCommit: taskStart, allowed: filePath => implementation && codeTaskAllowsPath(task.scope, filePath) });
+        const leftOut = await leaveOutRunByproducts({ cwd, startCommit: taskStart, ...taskByproductRules(orchestration.taskPackage.task, taskGeneratedLockfiles(runId, orchestration)) });
         for (const filePath of leftOut) this.appendLog(runId, 'review', `Left out ${filePath}: created while running or testing outside this task's paths.`);
       }
-      const own = path.resolve(cwd);
-      for (const workspace of snapshot?.run.repositoryWorkspaces ?? []) {
-        if (!workspace.worktreePath || path.resolve(workspace.worktreePath) === own || !fs.existsSync(workspace.worktreePath)) continue;
-        const discarded = await discardUncommittedByproducts(workspace.worktreePath);
-        for (const filePath of discarded) this.appendLog(runId, 'review', `Cleared ${filePath} in ${workspace.repository}: created while running or testing it.`);
-      }
+      await this.clearSiblingByproducts(runId, cwd, snapshot);
     } catch (error) {
       logError('Could not leave out run by-products before the commit:', (error as Error).message);
+    }
+  }
+
+  /** The build's other repositories, which this task may only run or test: clear what that left. */
+  private async clearSiblingByproducts(runId: string, cwd: string, snapshot: ReturnType<typeof sqliteService.getOrchestrationSnapshot>): Promise<void> {
+    const own = path.resolve(cwd);
+    for (const workspace of snapshot?.run.repositoryWorkspaces ?? []) {
+      if (!workspace.worktreePath || path.resolve(workspace.worktreePath) === own || !fs.existsSync(workspace.worktreePath)) continue;
+      const discarded = await discardUncommittedByproducts(workspace.worktreePath);
+      for (const filePath of discarded) this.appendLog(runId, 'review', `Cleared ${filePath} in ${workspace.repository}: created while running or testing it.`);
+    }
+  }
+
+  /**
+   * A task whose checks failed or were cancelled is not committed, but its checks still installed
+   * and built. Clear those by-products outside the task's paths (and in the build's other
+   * repositories) so "Review saved changes" and the retry see only the agent's own edits. The edits
+   * themselves stay for review and the bounded retry.
+   */
+  private async clearByproductsAfterStoppedChecks(runId: string, cwd: string, orchestration: NonNullable<StartRunParams['orchestration']>): Promise<void> {
+    try {
+      const cleared = await discardUncommittedByproducts(cwd, taskByproductRules(orchestration.taskPackage.task, taskGeneratedLockfiles(runId, orchestration)));
+      for (const filePath of cleared) this.appendLog(runId, 'tests', `Cleared ${filePath}: created by the checks outside this task's paths.`);
+      await this.clearSiblingByproducts(runId, cwd, sqliteService.getOrchestrationSnapshot(orchestration.orchestrationRunId));
+    } catch (error) {
+      logError('Could not clear check by-products after stopped checks:', (error as Error).message);
     }
   }
 
@@ -1263,6 +1305,9 @@ ${instructions}${remoteSection}${hostingSection}`;
               runId,
               cwd,
               requiredScripts: requiredChecks,
+              // A code task's own changes: an app folder the root scripts never run gets its own checks.
+              ...(orchestration && startCommit && isImplementationTask(taskPackage?.kind ?? '')
+                ? { changedPaths: await changedPathsSince(cwd, startCommit).catch(() => []) } : {}),
               shouldContinue: () => {
                 const latest = sqliteService.getPrototypeRuns().find(item => item.id === runId);
                 return !!latest && latest.status === 'running';
@@ -1325,8 +1370,12 @@ ${instructions}${remoteSection}${hostingSection}`;
         });
       }
 
-      if (verification.status === 'cancelled') return;
+      if (verification.status === 'cancelled') {
+        if (orchestration) await this.clearByproductsAfterStoppedChecks(runId, cwd, orchestration);
+        return;
+      }
       if (verification.status === 'failed') {
+        if (orchestration) await this.clearByproductsAfterStoppedChecks(runId, cwd, orchestration);
         this.advanceStage(runId, 'tests', 'failed');
         this.markRunFailed(runId, verification.summary);
         return;

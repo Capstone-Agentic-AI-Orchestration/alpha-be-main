@@ -64,6 +64,30 @@ describe('read-only orchestration planner', () => {
       expect(result.plan.tasks.find(task => task.id === 'verify')?.dependsOn).toContain('lock');
     } finally { fs.rmSync(directory, { recursive: true, force: true }); }
   });
+  it('names each monorepo app\'s missing lockfile in the task that may write it, without another planning turn', async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'alpha-monorepo-lock-'));
+    try {
+      fs.writeFileSync(path.join(directory, 'package.json'), '{"name":"hotel"}');
+      for (const app of ['api', 'web']) fs.mkdirSync(path.join(directory, 'apps', app), { recursive: true });
+      fs.writeFileSync(path.join(directory, 'apps', 'api', 'package.json'), '{"dependencies":{"express":"^5"}}');
+      fs.writeFileSync(path.join(directory, 'apps', 'web', 'package.json'), '{"dependencies":{"react":"^19"}}');
+      fs.writeFileSync(path.join(directory, 'apps', 'web', 'package-lock.json'), '{}');
+      const requirements = [{ id: 'SEC', description: 'Verify reproducible dependency versions.' }];
+      const proposed = { schemaVersion: 1, goal: 'Verify reproducible dependency versions.', requirements, tasks: [
+        { id: 'lock', title: 'Prepare API dependencies', description: 'Generate the API lockfile.', kind: 'backend', ownerAgentId: 'backend-agent',
+          repository: 'acme/hotel', requirementIds: ['SEC'], acceptanceCriteria: ['The lockfile is committed.'], requiredChecks: ['test'], scope: { includePaths: ['apps/api/**'] } },
+        { id: 'verify', title: 'Verify dependencies', description: 'Run the final Security scan.', kind: 'review', ownerAgentId: 'security', repository: 'acme/hotel',
+          dependsOn: ['lock'], requirementIds: ['SEC'], acceptanceCriteria: ['Current dependencies are verified.'], dependencyAudit: { scanner: 'npm', purpose: 'verification' } }] };
+      const turn = vi.fn(async (_options: CliTurnOptions) => response(plannedJson(proposed)));
+      const result = await new OrchestrationPlanner(turn).createPlan({ ...input, cwd: directory, goal: proposed.goal, buildSteps: [], approvedRequirements: requirements,
+        milestoneContext: { id: 'verify', title: 'Verify', objective: proposed.goal },
+        repositories: [{ repository: 'acme/hotel', repositoryContext: 'apps/api and apps/web.', availableScripts: ['test'] }],
+        repositoryRoots: [{ name: 'hotel', repo: 'acme/hotel', dir: directory }],
+        eligibleAgents: [...input.eligibleAgents, { id: 'security', role: 'Security / Code Quality Agent' }] });
+      expect(turn).toHaveBeenCalledTimes(1);
+      expect(result.plan.tasks.find(task => task.id === 'lock')?.scope.includePaths).toEqual(['apps/api/**', 'apps/api/package-lock.json']);
+    } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+  });
   it('uses a dedicated planner contract even when a fallback specialist has conflicting instructions', async () => {
     const turn = vi.fn(async (_options: CliTurnOptions) => response(plannedJson(plan)));
     const result = await new OrchestrationPlanner(turn).createPlan({ ...input,
@@ -336,7 +360,7 @@ describe('read-only orchestration planner', () => {
     expect(requests[1].prompt).toContain('eligible agents');
   });
 
-  it('corrects duplicate required review handoffs into one independent review', async () => {
+  it('merges duplicate required review handoffs into one independent review without another planning turn', async () => {
     const reviewReadyInput = {
       ...input,
       eligibleAgents: [
@@ -361,9 +385,8 @@ describe('read-only orchestration planner', () => {
     const result = await planner.createPlan(reviewReadyInput);
 
     expect(result.plan.tasks.filter(task => task.required && task.kind === 'review')).toHaveLength(1);
-    expect(requests).toHaveLength(2);
-    expect(requests[1].prompt).toContain('Use one initial independent review task');
-    expect(requests[1].prompt).toContain('Proposed plan to correct');
+    expect(result.plan.tasks.find(task => task.kind === 'review')?.id).toBe('review-one');
+    expect(requests).toHaveLength(1);
   });
 
   it('stops safely when the one semantic correction still fails validation', async () => {

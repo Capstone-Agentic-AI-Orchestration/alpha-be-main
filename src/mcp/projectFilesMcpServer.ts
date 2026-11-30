@@ -151,8 +151,9 @@ if (TASK) {
       run: args => changing(() => deleteTaskFile(ROOTS, TASK, args as any))
     };
     TOOLS.project_generate_lockfile = {
-      description: 'Generate package-lock.json for an npm project with lifecycle scripts disabled in a disposable folder. Requires package-lock.json in the assigned write scope.',
-      inputSchema: schema({}), run: () => changing(() => generateTaskLockfile(ROOTS, TASK))
+      description: 'Generate package-lock.json for an npm project with lifecycle scripts disabled in a disposable folder. In a repository with several apps, pass folder (for example apps/api) to generate that app\'s lockfile. Requires that lockfile in the assigned write scope.',
+      inputSchema: schema({ folder: str('Repository-relative package folder such as apps/api; omit for the repository root.') }),
+      run: args => changing(() => generateTaskLockfile(ROOTS, TASK, typeof (args as { folder?: unknown }).folder === 'string' ? (args as { folder: string }).folder : ''))
     };
   }
   if (!TASK.reportOnly && (TASK.kind === 'validation' || isImplementationTask(TASK.kind))) {

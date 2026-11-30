@@ -492,6 +492,16 @@ describe('buildTurnInvocation — Antigravity', () => {
     expect(args).not.toContain('--effort');
   });
 
+  it('runs a build task in its own home and allows only the MCP servers listed there', () => {
+    const task = buildTurnInvocation(options({ provider: 'Antigravity', mode: 'chat', approvalMode: 'ask' }),
+      { configPath: '/runs/r1/mcp.json', serverNames: ['alpha-task-files'], antigravityHome: '/runs/r1/agy-home' });
+    expect(task.env).toMatchObject({ HOME: '/runs/r1/agy-home', USERPROFILE: '/runs/r1/agy-home' });
+    expect(JSON.parse(valueOf(task.args, '--settings')!)).toEqual({ permissions: { allow: ['mcp(*)'] } });
+    expect(task.args.join(' ')).not.toContain('dangerously');
+    // Chat keeps the shared home and gets no MCP allow rule.
+    expect(agy().args).not.toContain('--settings');
+  });
+
   it('treats Google Gemini as the same family', () => {
     expect(buildTurnInvocation(options({ provider: 'Google Gemini' }), noMcp).family).toBe(
       'antigravity'

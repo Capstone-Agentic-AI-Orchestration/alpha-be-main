@@ -122,3 +122,22 @@ describe('scoped dependency audits and trusted evidence', () => {
     expect(fs.readdirSync(repo)).toEqual(['package.json']);
   });
 });
+
+describe('dependency audits on a monorepo', () => {
+  it('needs evidence for every app with dependencies, each checked against its own manifest', async () => {
+    fs.writeFileSync(path.join(repo, 'package.json'), JSON.stringify({ name: 'hotel' }));
+    for (const app of ['api', 'web']) {
+      fs.mkdirSync(path.join(repo, 'apps', app), { recursive: true });
+      fs.writeFileSync(path.join(repo, 'apps', app, 'package.json'), JSON.stringify({ name: app, dependencies: { example: '1.0.0' } }));
+    }
+    const api = await runDependencyAudit({ directory: repo, evidenceDirectory, taskId: 'audit-one', repository: 'owner/repo', spec, packagePath: 'apps/api' }, command(false));
+    const web = await runDependencyAudit({ directory: repo, evidenceDirectory, taskId: 'audit-one', repository: 'owner/repo', spec, packagePath: 'apps/web' }, command(false));
+    expect(api.packagePath).toBe('apps/api');
+    expect(api.inputHash).toBe(dependencyInputs(path.join(repo, 'apps', 'api')).inputHash);
+    const only = snapshot([api.id]);
+    expect(() => taskAuditEvidence(only.state, only.task, only.attempt, repo, only.ids, path.join(directory, 'runs'))).toThrow(/missing apps\/web/);
+    const both = snapshot([api.id, web.id]);
+    expect(taskAuditEvidence(both.state, both.task, both.attempt, repo, both.ids, path.join(directory, 'runs')).map(item => item.packagePath)).toEqual(['apps/api', 'apps/web']);
+  });
+});
+

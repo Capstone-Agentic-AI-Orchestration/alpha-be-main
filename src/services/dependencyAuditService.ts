@@ -75,11 +75,14 @@ function registryUrl(): string {
 /** Persisted by Alpha's MCP service, never by a model-provided file write. */
 export async function runDependencyAudit(input: {
   directory: string; evidenceDirectory: string; taskId: string; repository: string; spec: DependencyAuditSpec;
+  /** A package folder inside the repository (apps/api); the root when absent. */
+  packagePath?: string;
 }, command: AuditCommand = runCommand): Promise<DependencyAuditEvidence> {
-  const inputs = dependencyInputs(input.directory);
+  const packageDirectory = input.packagePath ? path.join(input.directory, input.packagePath) : input.directory;
+  const inputs = dependencyInputs(packageDirectory);
   const manifest = JSON.parse(inputs.manifest);
   assertRegistryDependencies(manifest);
-  if (!inputs.lockName && ['yarn.lock', 'pnpm-lock.yaml'].some(name => fs.existsSync(path.join(input.directory, name)))) throw new Error('Use the project package manager; npm cannot audit a Yarn/pnpm lockfile.');
+  if (!inputs.lockName && ['yarn.lock', 'pnpm-lock.yaml'].some(name => fs.existsSync(path.join(packageDirectory, name)))) throw new Error('Use the project package manager; npm cannot audit a Yarn/pnpm lockfile.');
   const registry = registryUrl();
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'alpha-dependency-audit-'));
   const controller = new AbortController();
@@ -88,6 +91,7 @@ export async function runDependencyAudit(input: {
   const deadline = setTimeout(() => controller.abort(), 90_000);
   const record: DependencyAuditEvidence = {
     schemaVersion: 1, id: 'audit-' + randomUUID(), taskId: input.taskId, repository: input.repository,
+    ...(input.packagePath ? { packagePath: input.packagePath } : {}),
     sourceCommit: '', inputHash: inputs.inputHash, resolvedLockHash: '', resolvedFromManifest: !inputs.lockName,
     createdAt: new Date().toISOString(), scanner: 'npm', scannerVersion: '', registry,
     purpose: input.spec.purpose, level: input.spec.level, status: 'error', passesPolicy: false, counts: {}, findings: []
