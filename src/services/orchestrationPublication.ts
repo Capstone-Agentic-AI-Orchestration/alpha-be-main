@@ -9,6 +9,7 @@ import { sqliteService, type SQLiteService } from './sqliteService.js';
 import { runWithWorkspace } from './workspaceContext.js';
 import { synchronizePublishedOrchestrationIssue } from './orchestrationFinalization.js';
 import { getCurrentBranch, getHeadCommit, isGitWorkingTreeClean } from '../utils/gitUtils.js';
+import { clearCheckpointByproducts } from './runByproducts.js';
 import type { OrchestrationPublicationRecord, OrchestrationSnapshot } from './orchestrationStateMachine.js';
 
 type GitHubPublisher = Pick<IGitHubService,
@@ -122,6 +123,8 @@ async function assertPublishedWorkspace(
   if (!inspection.isRepo || !inspection.ownerRepo || canonicalRepo(inspection.ownerRepo).toLowerCase() !== repo.toLowerCase()) {
     throw new Error('The build worktree remote does not match the project repository. Reconnect it and review the branch before publishing.');
   }
+  // Installs and previews since validation leave lockfiles and build output, never work.
+  await clearCheckpointByproducts(cwd);
   const [branch, head, clean] = await Promise.all([
     getCurrentBranch(cwd),
     getHeadCommit(cwd),

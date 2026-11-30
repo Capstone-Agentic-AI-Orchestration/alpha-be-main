@@ -3,6 +3,7 @@ import path from 'node:path';
 import { processManager } from './processManager.js';
 import { agentCredentialEnv } from './gitCredentialIsolation.js';
 import { discoverVerificationCommands, readManifest, packageManagerFor, packageManagerBinary, hasScript, verificationScriptProblem, VERIFICATION_TIMEOUT_MS, type PackageManifest, type VerificationCommand } from './repositoryExecution.js';
+import { packageFolderOf, packageFolders } from './packageFolders.js';
 export { discoverVerificationCommands, type VerificationCommand } from './repositoryExecution.js';
 
 /**
@@ -159,7 +160,79 @@ function resultSummary(results: VerificationCommandResult[], status: Verificatio
     : `Verification failed: ${details}. See the verification output in Run details.`;
 }
 
+/** Top-level folders whose children are separate apps (apps/api, packages/server). */
+const APP_CONTAINERS = new Set(['apps', 'packages', 'services']);
+const escapeRegExp = (text: string) => text.replace(/[.*+?^$()|[\]{}\\]/g, '\\$&');
+
+/**
+ * App folders a change touched that the repository's root scripts never run, so the root checks
+ * alone would pass them untested: a new apps/mobile next to root scripts that run only api and
+ * web. `withoutManifest` are touched app folders with no package.json at all. A root that uses
+ * npm workspaces, or has no package.json, is left to the root checks.
+ */
+export function packageDirsOutsideRootChecks(cwd: string, changedPaths: readonly string[]): { run: string[]; withoutManifest: string[] } {
+  const folders = packageFolders(cwd);
+  const root = folders.find(folder => folder.dir === '');
+  const manifest = root?.manifest as { scripts?: unknown; workspaces?: unknown } | null | undefined;
+  if (!manifest || manifest.workspaces) return { run: [], withoutManifest: [] };
+  const scriptsText = JSON.stringify(manifest.scripts ?? {}).replace(/\\\\/g, '/');
+  const reached = (dir: string) => new RegExp('(?:^|[\\s"\'=/])(?:\\./)?' + escapeRegExp(dir) + '(?![\\w-])').test(scriptsText);
+  const run = new Set<string>();
+  const withoutManifest = new Set<string>();
+  for (const changed of changedPaths) {
+    const normalized = changed.replace(/\\/g, '/');
+    const folder = packageFolderOf(folders, normalized);
+    if (folder && folder.dir && !reached(folder.dir)) { run.add(folder.dir); continue; }
+    const parts = normalized.split('/');
+    if (folder?.dir || parts.length < 3 || !APP_CONTAINERS.has(parts[0])) continue;
+    const app = parts[0] + '/' + parts[1];
+    const siblingsAreApps = folders.some(item => item.dir.startsWith(parts[0] + '/'));
+    if (siblingsAreApps && !reached(app) && fs.existsSync(path.join(cwd, app))) withoutManifest.add(app);
+  }
+  return { run: [...run], withoutManifest: [...withoutManifest] };
+}
+
+/**
+ * Run a repository's checks: its root scripts, then (given the paths a change touched) the same
+ * checks inside each touched app folder the root scripts do not reach. A touched app without the
+ * checks fails as missing checks, which its owner fixes by adding them; it never passes untested.
+ */
 export async function runVerification(options: {
+  runId: string;
+  cwd: string;
+  requiredScripts?: readonly string[];
+  shouldContinue?: () => boolean;
+  /** Repository-relative paths the work changed; enables the app-folder checks. */
+  changedPaths?: readonly string[];
+}): Promise<VerificationResult> {
+  const root = await runFolderVerification(options);
+  if (!options.changedPaths?.length || root.status === 'failed' || root.status === 'cancelled') return root;
+  const { run, withoutManifest } = packageDirsOutsideRootChecks(options.cwd, options.changedPaths);
+  if (!run.length && !withoutManifest.length) return root;
+  const wanted = options.requiredScripts?.length ? [...new Set(options.requiredScripts)] : ['test', 'build'];
+  if (withoutManifest.length) {
+    return {
+      ...root, status: 'failed',
+      missingScripts: [...root.missingScripts, ...withoutManifest.map(dir => `${dir}/package.json`)],
+      summary: `Changed code in ${withoutManifest.join(', ')} is not covered by any check. Add ${withoutManifest.map(dir => `${dir}/package.json`).join(', ')} with ${wanted.join(', ')} scripts, or run the folder from the root scripts.`
+    };
+  }
+  const commands = [...root.commands];
+  for (const dir of run) {
+    const result = await runFolderVerification({ ...options, runId: `${options.runId}-${dir.replace(/[^a-zA-Z0-9]/g, '-')}`, cwd: path.join(options.cwd, dir) });
+    commands.push(...result.commands.map(item => ({ ...item, command: { ...item.command, display: `${dir}: ${item.command.display}` } })));
+    if (result.status === 'cancelled') return { status: 'cancelled', commands, preparation: root.preparation, missingScripts: root.missingScripts, summary: resultSummary(commands, 'cancelled') };
+    if (result.status === 'failed') {
+      return { status: 'failed', commands, preparation: root.preparation, missingScripts: [...root.missingScripts, ...result.missingScripts.map(script => `${dir}: ${script}`)],
+        ...(result.refusal ? { refusal: result.refusal } : {}), summary: `${dir}: ${result.summary}` };
+    }
+  }
+  return commands.length
+    ? { status: 'passed', commands, preparation: root.preparation, missingScripts: root.missingScripts, summary: resultSummary(commands, 'passed') }
+    : root;
+}
+
+async function runFolderVerification(options: {
   runId: string;
   cwd: string;
   requiredScripts?: readonly string[];

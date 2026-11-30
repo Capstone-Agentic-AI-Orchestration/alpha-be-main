@@ -1,4 +1,4 @@
-import { MAX_INITIAL_PLAN_TASKS, MAX_TASK_DEPENDENCIES, MAX_TASK_REQUIREMENTS, roleCanOwnOrchestrationTask, type OrchestrationPlan } from './orchestrationContract.js';
+import { MAX_INITIAL_PLAN_TASKS, MAX_TASK_ACCEPTANCE_CRITERIA, MAX_TASK_DEPENDENCIES, MAX_TASK_REQUIREMENTS, roleCanOwnOrchestrationTask, type OrchestrationPlan } from './orchestrationContract.js';
 import { isImplementationTask } from './agentRoleContracts.js';
 import { canonicalRepository } from '../utils/repositoryName.js';
 import { taskRequiredChecks } from './repositoryChecks.js';
@@ -50,17 +50,107 @@ export function correctPlanSafely<P extends OrchestrationPlan>(
   const corrections: string[] = [];
   let tasks = plan.tasks.map(task => ({ ...task, dependsOn: [...task.dependsOn], requirementIds: [...task.requirementIds] }));
   tasks = firstMilestoneTasksOnly(tasks, plan.milestones ?? [], corrections);
+  const beforeMerge = new Set(tasks.map(task => task.id));
+  tasks = mergeDuplicateChecks(tasks, corrections);
+  const mergedAway = new Set([...beforeMerge].filter(id => !tasks.some(task => task.id === id)));
   narrowAnalysisTasks(tasks, plan.milestones ?? [], corrections);
   waitForManagerBriefs(tasks, agents, corrections);
   const added = reviewEveryCodeTask(tasks, agents, corrections);
   sameChecksPerRepository(tasks, scriptsFor, corrections);
   if (!corrections.length) return { plan, corrections };
   // A plan's fit check names every task; an added review only checks code the plan already holds.
-  const fitCheck = plan.fitCheck && added.length
-    ? [...plan.fitCheck, ...added.map(review => ({ subject: review.id, subjectType: 'task' as const, verdict: 'fits' as const,
+  const keptFit = plan.fitCheck?.filter(entry => !(entry.subjectType === 'task' && mergedAway.has(entry.subject)));
+  const fitCheck = keptFit && added.length
+    ? [...keptFit, ...added.map(review => ({ subject: review.id, subjectType: 'task' as const, verdict: 'fits' as const,
       reason: `Alpha added this independent review of ${review.dependsOn.join(', ')}; it reviews work the plan already contains and adds none.` }))]
-    : plan.fitCheck;
+    : keptFit;
   return { plan: { ...plan, tasks, ...(fitCheck ? { fitCheck } : {}) }, corrections };
+}
+
+const AUDIT_LEVELS = ['low', 'moderate', 'high', 'critical'] as const;
+
+/**
+ * One independent review, one baseline audit and one verification audit per repository and
+ * milestone. In a monorepo the planner naturally gives each app (apps/api, apps/web) its own, and
+ * the plan check refused the whole plan before anything started. The duplicates are merged into
+ * the first: it waits for everything they waited for, covers their requirements, criteria and
+ * paths, keeps the strictest audit threshold, and every task that waited for one of them waits for
+ * it instead. This only joins checking work; no code task changes. A merge that would break a
+ * limit, create a cycle or leave no independent owner is left to the planner and the check.
+ */
+function mergeDuplicateChecks(tasks: PlanTask[], corrections: string[]): PlanTask[] {
+  const place = (task: PlanTask) => [task.repository ? canonicalRepository(task.repository) : '', task.milestoneId ?? ''];
+  const keyOf = (task: PlanTask): string | undefined => {
+    if (!task.required) return undefined;
+    if (task.kind === 'review') return JSON.stringify(['review', ...place(task)]);
+    if (task.kind === 'audit' && task.dependencyAudit && task.dependencyAudit.purpose !== 'self-check') return JSON.stringify(['audit', task.dependencyAudit.purpose, ...place(task)]);
+    return undefined;
+  };
+  const groups = new Map<string, string[]>();
+  for (const task of tasks) {
+    const key = keyOf(task);
+    if (key) groups.set(key, [...(groups.get(key) ?? []), task.id]);
+  }
+  let result = tasks;
+  for (const ids of groups.values()) {
+    if (ids.length < 2) continue;
+    const merged = mergeGroup(result, ids);
+    if (!merged) continue;
+    result = merged;
+    corrections.push(`Merged ${ids.slice(1).join(', ')} into ${ids[0]}: one per repository and milestone, covering every app.`);
+  }
+  return result;
+}
+
+function mergeGroup(tasks: PlanTask[], ids: string[]): PlanTask[] | undefined {
+  const byId = new Map(tasks.map(task => [task.id, task]));
+  const group = ids.map(id => byId.get(id)!);
+  const groupIds = new Set(ids);
+  const removed = new Set(ids.slice(1));
+  const keep = group[0];
+  const unique = <T>(values: T[]) => [...new Set(values)];
+  const purposes = unique(group.map(task => task.dependencyAudit?.purpose).filter(Boolean));
+  if (purposes.length > 1) return undefined;
+  const dependsOn = unique(group.flatMap(task => task.dependsOn).filter(id => !groupIds.has(id)));
+  const requirementIds = unique(group.flatMap(task => task.requirementIds));
+  const acceptanceCriteria = unique(group.flatMap(task => task.acceptanceCriteria));
+  const requiredChecks = unique(group.flatMap(task => task.requiredChecks));
+  const includePaths = unique(group.flatMap(task => task.scope.includePaths));
+  const excludePaths = unique(group.flatMap(task => task.scope.excludePaths)).filter(pattern => !includePaths.includes(pattern));
+  if (dependsOn.length > MAX_TASK_DEPENDENCIES || requirementIds.length > MAX_TASK_REQUIREMENTS || acceptanceCriteria.length > MAX_TASK_ACCEPTANCE_CRITERIA ||
+      requiredChecks.length > 7 || includePaths.length > 60 || excludePaths.length > 60) return undefined;
+  // Independent means the owner wrote none of what it checks.
+  const checkedOwners = new Set(dependsOn.map(id => byId.get(id)?.ownerAgentId));
+  const ownerAgentId = group.map(task => task.ownerAgentId).find(owner => !checkedOwners.has(owner));
+  if (!ownerAgentId) return undefined;
+  const audits = group.map(task => task.dependencyAudit).filter((spec): spec is NonNullable<PlanTask['dependencyAudit']> => Boolean(spec));
+  const dependencyAudit = audits.length ? { ...audits[0], level: AUDIT_LEVELS[Math.min(...audits.map(spec => AUDIT_LEVELS.indexOf(spec.level)))] } : undefined;
+  const others = group.slice(1).map(task => task.title).join('; ');
+  const merged: PlanTask = {
+    ...keep, ownerAgentId, dependsOn, requirementIds, acceptanceCriteria, requiredChecks,
+    scope: { includePaths, excludePaths },
+    description: `${keep.description} Also covers: ${others}.`.slice(0, 4_000),
+    ...(dependencyAudit ? { dependencyAudit } : {})
+  };
+  const next = tasks.filter(task => !removed.has(task.id)).map(task => task.id === keep.id ? merged : {
+    ...task, dependsOn: unique(task.dependsOn.map(id => removed.has(id) ? keep.id : id)).filter(id => id !== task.id)
+  });
+  if (next.some(task => task.dependsOn.length > MAX_TASK_DEPENDENCIES) || hasCycle(next)) return undefined;
+  return next;
+}
+
+function hasCycle(tasks: readonly PlanTask[]): boolean {
+  const byId = new Map(tasks.map(task => [task.id, task]));
+  const state = new Map<string, 'visiting' | 'done'>();
+  const visit = (id: string): boolean => {
+    if (state.get(id) === 'done') return false;
+    if (state.get(id) === 'visiting') return true;
+    state.set(id, 'visiting');
+    const cyclic = (byId.get(id)?.dependsOn ?? []).some(visit);
+    state.set(id, 'done');
+    return cyclic;
+  };
+  return tasks.some(task => visit(task.id));
 }
 
 /**

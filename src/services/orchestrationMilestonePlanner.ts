@@ -8,6 +8,7 @@ import { type OrchestrationPlan, type OrchestrationTaskDefinition, type PlanFitC
 import { workspaceRegistry } from './workspaceRegistry.js';
 import { plannerModelName, repositoryPlanningContext } from './projectBuildOrchestrator.js';
 import { getGitChangedPaths, getGitFileAtCommit, getHeadCommit, isGitWorkingTreeClean } from '../utils/gitUtils.js';
+import { clearCheckpointByproducts } from './runByproducts.js';
 import { readMemoryAtCommit, renderProjectMemory } from './repositoryMemory.js';
 import { planRepositoryCoverage } from './orchestrationWorkspace.js';
 import { readAgentProductPicture, storeProductPictureSource } from './productPictureSource.js';
@@ -42,6 +43,7 @@ async function acceptedSource(dir: string, commit: string, changed: readonly str
 /** One codebase at its accepted checkpoint: the commit, what changed since the build began, and its planning context. */
 async function workspaceEvidence(snapshot: OrchestrationSnapshot, workspace: { repository: string; worktreePath: string; baseCommit: string }) {
   const { run } = snapshot;
+  if (workspace.worktreePath) await clearCheckpointByproducts(workspace.worktreePath);
   if (!workspace.worktreePath || !await isGitWorkingTreeClean(workspace.worktreePath)) throw new Error(`Repository ${workspace.repository} must have a clean checkpoint before milestone planning.`);
   const commit = await getHeadCommit(workspace.worktreePath);
   const latestAccepted = [...snapshot.attempts].reverse().find(attempt => attempt.status === 'accepted' &&
@@ -62,6 +64,7 @@ async function assertStillCurrent(snapshot: OrchestrationSnapshot, workspaces: R
   checkpoints: ReadonlyArray<{ commit: string }>, tasks: ReadonlyArray<{ ownerAgentId: string }>): Promise<void> {
   const { run } = snapshot;
   for (const [index, workspace] of workspaces.entries()) {
+    await clearCheckpointByproducts(workspace.worktreePath);
     if (!await isGitWorkingTreeClean(workspace.worktreePath) || await getHeadCommit(workspace.worktreePath) !== checkpoints[index].commit) throw new Error('The repository checkpoint changed during milestone planning.');
   }
   const refreshed = await workspaceRegistry.resolve(run.createdBy, run.workspaceId);

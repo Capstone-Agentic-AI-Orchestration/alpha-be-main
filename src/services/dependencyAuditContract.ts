@@ -11,6 +11,8 @@ export type DependencyAuditSpec = z.infer<typeof dependencyAuditSpecSchema>;
 export const dependencyAuditEvidenceSchema = z.object({
   schemaVersion: z.literal(1), id: z.string().regex(/^audit-[a-f0-9-]{36}$/),
   taskId: z.string(), repository: z.string(), sourceCommit: z.string(), inputHash: z.string(),
+  /** The audited package folder, repository-relative; absent for the repository root. */
+  packagePath: z.string().max(400).optional(),
   resolvedLockHash: z.string(), resolvedFromManifest: z.boolean(), createdAt: z.string(),
   scanner: z.literal('npm'), scannerVersion: z.string(), registry: z.string(),
   purpose: dependencyAuditSpecSchema.shape.purpose, level: dependencyAuditSpecSchema.shape.level,

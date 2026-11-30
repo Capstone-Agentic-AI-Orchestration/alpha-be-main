@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { deleteTaskFile, editTaskFile, generateTaskLockfile, parseTaskFileScope, runTaskCheck, writeTaskFile, type TaskFileScope } from './taskFileAccess.js';
+import { generatedLockfiles } from './runByproducts.js';
 
 let dir: string;
 let roots: Array<{ name: string; repo: string; dir: string }>;
@@ -152,3 +153,20 @@ describe('managed task commands', () => {
     await expect(generateTaskLockfile(roots, { ...scope, excludePaths: ['package-lock.json'] })).rejects.toThrow('excluded');
   }, 30_000);
 });
+
+describe('lockfiles in a repository with several apps', () => {
+  it('generates an app\'s own lockfile and records it as asked for', async () => {
+    fs.mkdirSync(path.join(dir, 'apps', 'api'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'apps', 'api', 'package.json'), JSON.stringify({ name: 'api', version: '1.0.0' }));
+    const runDir = path.join(dir, '..', path.basename(dir) + '-run');
+    try {
+      const appScope = { ...scope, includePaths: ['apps/api/**'], auditDirectory: path.join(runDir, 'audits') };
+      await expect(generateTaskLockfile(roots, appScope, 'apps/api')).resolves.toContain('apps/api/package-lock.json');
+      expect(fs.existsSync(path.join(dir, 'apps', 'api', 'package-lock.json'))).toBe(true);
+      expect(fs.existsSync(path.join(dir, 'package-lock.json'))).toBe(false);
+      expect([...generatedLockfiles([runDir])]).toEqual(['apps/api/package-lock.json']);
+      await expect(generateTaskLockfile(roots, appScope, '../outside')).rejects.toThrow('package folder');
+    } finally { fs.rmSync(runDir, { recursive: true, force: true }); }
+  }, 30_000);
+});
+

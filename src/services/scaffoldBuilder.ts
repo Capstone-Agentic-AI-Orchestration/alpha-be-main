@@ -12,6 +12,7 @@
 // because repositories created from a source directory never get that.
 
 import { MONOREPO_APPS } from './monorepoLayout.js';
+import { buildReactAppSpec } from './scaffoldStarterTests.js';
 
 export interface ScaffoldFile {
   path: string;
@@ -826,24 +827,6 @@ function buildReactApp(serviceName: string): string {
   ].join('\n');
 }
 
-function buildReactAppSpec(serviceName: string, importPath = './App'): string {
-  return [
-    "import { renderToString } from 'react-dom/server';",
-    '',
-    `import { App } from '${importPath}';`,
-    '',
-    "describe('App', () => {",
-    "  it('renders the default title', () => {",
-    `    expect(renderToString(<App />)).toContain('${serviceName}');`,
-    '  });',
-    '',
-    "  it('renders a custom title', () => {",
-    "    expect(renderToString(<App title=\"custom\" />)).toContain('custom');",
-    '  });',
-    '});',
-    ''
-  ].join('\n');
-}
 
 // ─── Docker ───────────────────────────────────────────────────────────────────
 

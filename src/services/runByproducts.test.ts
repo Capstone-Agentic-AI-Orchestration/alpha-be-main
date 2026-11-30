@@ -4,7 +4,8 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { discardUncommittedByproducts, isRunByproduct, leaveOutRunByproducts } from './runByproducts.js';
+import { clearCheckpointByproducts, discardUncommittedByproducts, isRunByproduct, isUnrequestedNewLockfile, leaveOutRunByproducts } from './runByproducts.js';
+import { taskByproductRules } from './runnerService.js';
 import { codeTaskAllowsPath } from '../utils/pathScope.js';
 
 const changed = (...paths: string[]) => new Set(paths);
@@ -29,6 +30,14 @@ describe('what counts as a by-product of running an app', () => {
       expect(isRunByproduct({ path: source, status: 'A' }, changed(source))).toBe(false);
     }
   });
+
+  it('calls a lockfile unrequested only when it is new and its manifest did not change', () => {
+    expect(isUnrequestedNewLockfile({ path: 'apps/web/package-lock.json', status: 'A' }, changed('apps/web/package-lock.json'))).toBe(true);
+    // An existing lockfile rewritten (npm audit fix) and one beside a changed manifest are dependency work.
+    expect(isUnrequestedNewLockfile({ path: 'apps/web/package-lock.json', status: 'M' }, changed('apps/web/package-lock.json'))).toBe(false);
+    expect(isUnrequestedNewLockfile({ path: 'apps/web/package-lock.json', status: 'A' }, changed('apps/web/package-lock.json', 'apps/web/package.json'))).toBe(false);
+    expect(isUnrequestedNewLockfile({ path: 'apps/web/dist/app.js', status: 'A' }, changed('apps/web/dist/app.js'))).toBe(false);
+  });
 });
 
 const repos: string[] = [];
@@ -52,7 +61,7 @@ function repo(files: Record<string, string>): { dir: string; git(...args: string
 const frontendScope = { includePaths: ['apps/web/src/App.tsx'], excludePaths: ['apps/api/**'] };
 
 describe('leaving run by-products out of a task commit', () => {
-  it('removes a lockfile an earlier attempt committed in a forbidden app, and keeps the task\'s own work', async () => {
+  it('removes lockfiles an earlier attempt committed from unchanged manifests, and keeps the task\'s own work', async () => {
     const r = repo({ 'apps/api/package.json': '{}', 'apps/web/package.json': '{}', 'apps/web/src/App.tsx': 'old' });
     const start = r.git('rev-parse', 'HEAD').trim();
     // Attempt 1 (AHO-106): testing the API created its lockfile, and it was committed.
@@ -63,12 +72,22 @@ describe('leaving run by-products out of a task commit', () => {
     // Attempt 2 runs the API again.
     r.write('apps/api/dist/index.js', 'built');
     const leftOut = await leaveOutRunByproducts({ cwd: r.dir, startCommit: start, allowed: file => codeTaskAllowsPath(frontendScope, file) });
-    expect(leftOut.sort()).toEqual(['apps/api/dist/index.js', 'apps/api/package-lock.json']);
+    expect(leftOut.sort()).toEqual(['apps/api/dist/index.js', 'apps/api/package-lock.json', 'apps/web/package-lock.json']);
     r.commit('attempt 2');
     const changedFiles = r.git('diff', '--name-only', start, 'HEAD').trim().split('\n').sort();
-    // Only the task's own paths remain; its own app's lockfile is allowed and kept.
-    expect(changedFiles).toEqual(['apps/web/package-lock.json', 'apps/web/src/App.tsx']);
+    // Only the task's own work remains: even its own app's new lockfile came from an install, not a dependency change.
+    expect(changedFiles).toEqual(['apps/web/src/App.tsx']);
     expect(fs.existsSync(path.join(r.dir, 'apps/api/package-lock.json'))).toBe(false);
+  });
+
+  it('keeps a new lockfile the task names in its scope, as a planned "add the lockfile" task does', async () => {
+    const r = repo({ 'apps/api/package.json': '{}', 'apps/api/src/app.ts': 'old' });
+    const start = r.git('rev-parse', 'HEAD').trim();
+    r.write('apps/api/package-lock.json', '{"lockfileVersion":3}');
+    const named = taskByproductRules({ kind: 'backend', scope: { includePaths: ['apps/api/package-lock.json', 'apps/api/src/**'], excludePaths: [] } });
+    expect(await leaveOutRunByproducts({ cwd: r.dir, startCommit: start, ...named })).toEqual([]);
+    const globbed = taskByproductRules({ kind: 'backend', scope: { includePaths: ['apps/api/**'], excludePaths: [] } });
+    expect(await leaveOutRunByproducts({ cwd: r.dir, startCommit: start, ...globbed })).toEqual(['apps/api/package-lock.json']);
   });
 
   it('keeps a real edit in a forbidden path for the acceptance gate, and a lockfile whose manifest changed', async () => {
@@ -104,6 +123,30 @@ describe('leaving run by-products out of a task commit', () => {
     expect(fs.existsSync(path.join(backend.dir, 'package-lock.json'))).toBe(false);
     expect(fs.readFileSync(path.join(backend.dir, 'src/app.ts'), 'utf8')).toBe('someone is editing this');
     expect(backend.git('diff', '--cached', '--name-only').trim()).toBe('');
+  });
+
+  it('after failed checks, clears by-products outside the task and keeps the agent\'s uncommitted edits', async () => {
+    const r = repo({ 'apps/api/package.json': '{}', 'apps/web/package.json': '{}', 'apps/web/src/App.tsx': 'old' });
+    r.write('apps/web/src/App.tsx', 'work in progress');
+    r.write('apps/api/package-lock.json', '{}');
+    r.write('apps/web/package-lock.json', '{}');
+    r.write('apps/web/dist/app.js', 'built');
+    const rules = taskByproductRules({ kind: 'frontend', scope: { includePaths: ['apps/web/src/**'], excludePaths: ['apps/api/**'] } });
+    const cleared = await discardUncommittedByproducts(r.dir, rules);
+    // Build output is never a task's work, and neither lockfile came from a dependency change.
+    expect(cleared.sort()).toEqual(['apps/api/package-lock.json', 'apps/web/dist/app.js', 'apps/web/package-lock.json']);
+    expect(fs.readFileSync(path.join(r.dir, 'apps/web/src/App.tsx'), 'utf8')).toBe('work in progress');
+    expect(r.git('diff', '--cached', '--name-only').trim()).toBe('');
+  });
+
+  it('clears a checkpoint before a clean check, and never throws', async () => {
+    const r = repo({ 'package.json': '{}', 'src/app.ts': 'accepted' });
+    r.write('package-lock.json', '{}');
+    expect(await clearCheckpointByproducts(r.dir)).toEqual(['package-lock.json']);
+    expect(r.git('status', '--porcelain')).toBe('');
+    const notARepo = fs.mkdtempSync(path.join(os.tmpdir(), 'alpha-not-a-repo-'));
+    repos.push(notARepo);
+    expect(await clearCheckpointByproducts(notARepo)).toEqual([]);
   });
 });
 

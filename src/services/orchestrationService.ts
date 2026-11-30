@@ -35,6 +35,7 @@ import { DomainRefusal } from './domainRefusal.js';
 import { milestoneDecisionAbout } from './milestoneDecisions.js';
 import { memorySources, readMemoryAtCommit, renderProjectMemory } from './repositoryMemory.js';
 import { preserveAndRestoreWorktree, worktreeChangesHash } from './orchestrationWorktreeRecovery.js';
+import { clearCheckpointByproducts } from './runByproducts.js';
 import { isBuildWorkspaceLost, latestCheckpointCommit, taskChangeBaseline } from './orchestrationCheckpoints.js';
 import { logError } from '../utils/logger.js';
 import {
@@ -1080,7 +1081,10 @@ export class OrchestrationService {
         const copies = (snapshot.run.repositoryWorkspaces ?? []).map(workspace => workspace.worktreePath);
         if (!copies.length && snapshot.run.worktreePath) copies.push(snapshot.run.worktreePath);
         for (const worktree of copies) {
-          if (fs.existsSync(worktree)) await preserveAndRestoreWorktree({ worktree, runId: snapshot.run.id, label: 'final-checks', keepChanges: false });
+          if (!fs.existsSync(worktree)) continue;
+          // Lockfiles and build output from the last check are cleared; only real changes are set aside.
+          await clearCheckpointByproducts(worktree);
+          await preserveAndRestoreWorktree({ worktree, runId: snapshot.run.id, label: 'final-checks', keepChanges: false });
         }
       }
       this.store.resolveAnsweredReportFindings(input.runId, input.now);

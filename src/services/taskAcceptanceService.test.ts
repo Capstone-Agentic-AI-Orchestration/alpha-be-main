@@ -773,6 +773,69 @@ describe('task acceptance and targeted correction', () => {
     expect(finalAcceptance.evidence).toHaveProperty('checks.status', 'passed');
   });
 
+  it('leaves a monorepo checkpoint clean after the final checks install in it, so it can be published', async () => {
+    const tempRoot = path.resolve(process.cwd(), '..', '.tmp-tests');
+    fs.mkdirSync(tempRoot, { recursive: true });
+    directory = fs.mkdtempSync(path.join(tempRoot, 'alpha-final-byproducts-'));
+    const repository = path.join(directory, 'repository');
+    fs.mkdirSync(path.join(repository, 'apps', 'api', 'src'), { recursive: true });
+    fs.mkdirSync(path.join(repository, 'apps', 'web'), { recursive: true });
+    git(directory, ['init', '-b', 'main', repository]);
+    fs.writeFileSync(path.join(repository, 'package.json'), '{"scripts":{"postinstall":"npm install --prefix apps/api && npm install --prefix apps/web"}}\n');
+    fs.writeFileSync(path.join(repository, 'apps', 'api', 'package.json'), '{}\n');
+    fs.writeFileSync(path.join(repository, 'apps', 'web', 'package.json'), '{}\n');
+    fs.writeFileSync(path.join(repository, 'apps', 'api', 'src', 'rooms.ts'), 'export const rooms = [];\n');
+    commit(repository, 'Monorepo scaffold');
+
+    store = new SQLiteService({ dbPath: path.join(directory, 'alpha.db'), seedDefaults: false });
+    runWithWorkspace(workspaceId, () => store!.addAllowedPath(directory, 'final by-product fixture'));
+    let branchName = '';
+    const launches: OrchestrationLaunchRequest[] = [];
+    const orchestration = new OrchestrationService(store, {
+      async prepare(request) {
+        branchName ||= `alpha/orchestration/${request.runId.replace(/[^a-zA-Z0-9]/g, '').slice(-20).toLowerCase()}`;
+        if (git(repository, ['branch', '--show-current']) !== branchName) git(repository, ['checkout', '-b', branchName]);
+        return { startingCommit: await getHeadCommit(repository), branchName, baseRef: 'HEAD', workingDir: repository };
+      },
+      async launch(request) { launches.push(request); return { prototypeRunId: `prototype-${request.attemptId}` }; }
+    });
+    const plan = parseOrchestrationPlan({
+      schemaVersion: 1, goal: 'List rooms from the API.', exclusions: [],
+      requirements: [{ id: 'REQ-ROOMS', description: 'The API lists rooms.' }],
+      tasks: [{ id: 'rooms-api', title: 'Rooms API', description: 'List rooms.', kind: 'backend', ownerAgentId: 'backend-agent',
+        dependsOn: [], requirementIds: ['REQ-ROOMS'], acceptanceCriteria: ['Rooms are listed.'], requiredChecks: ['test'],
+        scope: { includePaths: ['apps/api/src/**'], excludePaths: ['apps/web/**'] } }]
+    });
+    const snapshot = await startAndApprove(orchestration, {
+      workspaceId, projectId, issueId, repository: 'acme/hotel', requestKey: 'final-byproducts', requestFingerprint: 'final-byproducts',
+      createdBy: 'user-test', executorId: 'desktop-test', eligibleAgents: [{ id: 'backend-agent', role: 'Backend Agent' }], plan
+    });
+    const request = launches[0];
+    fs.writeFileSync(path.join(repository, 'apps', 'api', 'src', 'rooms.ts'), 'export const rooms = [{ id: 101 }];\n');
+    const resultCommit = commit(repository, 'List rooms');
+    const completed = (await orchestration.handleRunnerCompleted(completedRun(request, resultCommit, ['apps/api/src/rooms.ts'])))!;
+    // An earlier check (or a preview) already installed the web app here.
+    fs.writeFileSync(path.join(repository, 'apps', 'web', 'package-lock.json'), '{"lockfileVersion":3}\n');
+    const acceptance = new TaskAcceptanceService(store, orchestration, {
+      worktreePathFor: () => repository,
+      runVerification: async ({ cwd }) => {
+        // npm install at the root: postinstall recreates each app's lockfile and build output.
+        fs.writeFileSync(path.join(cwd, 'apps', 'api', 'package-lock.json'), '{"lockfileVersion":3}\n');
+        fs.mkdirSync(path.join(cwd, 'apps', 'api', 'dist'), { recursive: true });
+        fs.writeFileSync(path.join(cwd, 'apps', 'api', 'dist', 'rooms.js'), 'built');
+        return { status: 'passed', missingScripts: [], summary: 'Verification passed: npm test.',
+          commands: [{ command: { script: 'test', bin: 'npm', args: ['test'], display: 'npm test' }, exitCode: 0, signal: null, output: '' }] };
+      }
+    });
+    const outcome = await acceptance.evaluateAndAccept({
+      workspaceId, runId: completed.run.id, taskId: 'rooms-api', attemptId: request.attemptId, acceptedBy: 'orchestrator'
+    });
+    expect(outcome.decision, outcome.reason).toBe('awaiting_approval');
+    expect(git(repository, ['status', '--porcelain'])).toBe('');
+    expect(git(repository, ['rev-parse', 'HEAD'])).toBe(resultCommit);
+    expect(snapshot.run.id).toBe(completed.run.id);
+  });
+
   it('measures a retried task from where the task started, so its owner and review see the rejected attempt\'s work', async () => {
     // A retry continues the rejected attempt's checkpoint. Measured from the retry's own start, a retry
     // that changed nothing was accepted with no files: nobody owned the code and the review diff was empty.

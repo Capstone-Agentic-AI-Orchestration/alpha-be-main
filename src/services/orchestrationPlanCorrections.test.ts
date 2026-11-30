@@ -159,3 +159,56 @@ describe('safe plan corrections', () => {
     expect(after.filter(issue => /review/.test(issue.code))).toEqual([]);
   });
 });
+
+describe('one review and one audit of each kind per repository and milestone', () => {
+  const monorepoAgents = [
+    { id: 'backend', role: 'Backend Agent' },
+    { id: 'frontend', role: 'Frontend Agent' },
+    { id: 'reviewer', role: 'Security / Code Quality Agent' },
+    { id: 'tester', role: 'Validation / Checking Agent' }
+  ];
+  const audit = (purpose: string) => ({ scanner: 'npm', purpose, level: 'low' });
+  /** Probe A: "fix npm vulnerabilities" on apps/api + apps/web, planned per app. */
+  function perAppAuditPlan(): OrchestrationPlan {
+    const repository = 'acme/hotel';
+    return {
+      schemaVersion: 1, goal: 'Check and fix any npm dependency vulnerabilities in this project.', exclusions: [],
+      requirements: [{ id: 'R1', description: 'No dependency vulnerabilities remain.' }],
+      tasks: [
+        task({ id: 'api-baseline', kind: 'audit', ownerAgentId: 'reviewer', repository, requirementIds: ['R1'], dependencyAudit: audit('baseline'), scope: { includePaths: ['apps/api/**'], excludePaths: [] } }),
+        task({ id: 'web-baseline', kind: 'audit', ownerAgentId: 'reviewer', repository, requirementIds: ['R1'], dependencyAudit: audit('baseline'), scope: { includePaths: ['apps/web/**'], excludePaths: [] } }),
+        task({ id: 'api-fix', kind: 'backend', ownerAgentId: 'backend', repository, requirementIds: ['R1'], dependsOn: ['api-baseline'], requiredChecks: ['test'], scope: { includePaths: ['apps/api/**'], excludePaths: [] } }),
+        task({ id: 'web-fix', kind: 'frontend', ownerAgentId: 'frontend', repository, requirementIds: ['R1'], dependsOn: ['web-baseline'], requiredChecks: ['test'], scope: { includePaths: ['apps/web/**'], excludePaths: [] } }),
+        task({ id: 'api-review', kind: 'review', ownerAgentId: 'reviewer', repository, requirementIds: ['R1'], dependsOn: ['api-fix'], dependencyAudit: audit('verification'), scope: { includePaths: ['apps/api/**'], excludePaths: [] } }),
+        task({ id: 'web-review', kind: 'review', ownerAgentId: 'reviewer', repository, requirementIds: ['R1'], dependsOn: ['web-fix'], dependencyAudit: { ...audit('verification'), level: 'moderate' }, scope: { includePaths: ['apps/web/**'], excludePaths: [] } }),
+        task({ id: 'api-validate', kind: 'validation', ownerAgentId: 'tester', repository, requirementIds: ['R1'], dependsOn: ['api-review'], requiredChecks: ['test'], scope: { includePaths: [], excludePaths: [] } }),
+        task({ id: 'web-validate', kind: 'validation', ownerAgentId: 'tester', repository, requirementIds: ['R1'], dependsOn: ['web-review'], requiredChecks: ['test'], scope: { includePaths: [], excludePaths: [] } })
+      ]
+    } as unknown as OrchestrationPlan;
+  }
+  const check = (plan: OrchestrationPlan) => validateOrchestrationPlan(plan, monorepoAgents as unknown as Parameters<typeof validateOrchestrationPlan>[1], { initialPlan: true, repositories: ['acme/hotel'], maxTaskCount: 12 });
+
+  it('merges per-app reviews and audits so a monorepo vulnerability plan passes the plan check', () => {
+    const original = perAppAuditPlan();
+    expect(check(original).map(issue => issue.detail)).toContain('Use one initial independent review task per repository and milestone; Alpha will create bounded follow-up reviews when corrections are needed.');
+    const { plan, corrections } = correctPlanSafely(original, monorepoAgents, () => ['test']);
+    expect(plan.tasks.map(item => item.id)).toEqual(['api-baseline', 'api-fix', 'web-fix', 'api-review', 'api-validate', 'web-validate']);
+    const review = plan.tasks.find(item => item.id === 'api-review')!;
+    expect(review.dependsOn).toEqual(['api-fix', 'web-fix']);
+    expect(review.scope.includePaths).toEqual(['apps/api/**', 'apps/web/**']);
+    // The stricter threshold of the two stays.
+    expect(review.dependencyAudit?.level).toBe('low');
+    expect(plan.tasks.find(item => item.id === 'web-fix')!.dependsOn).toEqual(['api-baseline']);
+    expect(plan.tasks.find(item => item.id === 'web-validate')!.dependsOn).toEqual(['api-review']);
+    expect(corrections.some(note => note.startsWith('Merged web-baseline into api-baseline'))).toBe(true);
+    expect(check(plan)).toEqual([]);
+  });
+
+  it('leaves a plan alone when one review would have to check its own owner\'s code', () => {
+    const original = perAppAuditPlan();
+    const selfReviewing = { ...original, tasks: original.tasks.map(item => item.id === 'web-fix' ? { ...item, ownerAgentId: 'reviewer' } : item) } as OrchestrationPlan;
+    const { plan } = correctPlanSafely(selfReviewing, [...monorepoAgents], () => ['test']);
+    expect(plan.tasks.some(item => item.id === 'web-review')).toBe(true);
+  });
+});
+

@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { codeTaskAllowsPath } from '../utils/pathScope.js';
+import { auditablePackageDirs, inPackage, packageFolders, scopePackageFolders, type PackageFolder } from './packageFolders.js';
 import { agentRoleContract, roleCanOwnTask, roleCanPlan, isImplementationTask } from './agentRoleContracts.js';
 import type { CliTurnOptions, CliTurnResult } from './cliRunner.js';
 import { runCliTurn } from './cliRunner.js';
@@ -53,12 +54,24 @@ const DATA_LAYER_PATHS = ['prisma', 'migrations', 'drizzle', 'db/migrations', 's
  * (no readable manifest) is treated as "has one", so the rule below only acts
  * on a checkout it has positively seen to be empty.
  */
-function repositoryHasDataLayer(directory: string): boolean {
-  let manifest: { dependencies?: Record<string, string>; devDependencies?: Record<string, string> };
-  try { manifest = JSON.parse(fs.readFileSync(path.join(directory, 'package.json'), 'utf8')); } catch { return true; }
+function folderHasDataLayer(directory: string, folder: PackageFolder): boolean {
+  if (!folder.manifest) return true;
+  const manifest = folder.manifest as { dependencies?: Record<string, string>; devDependencies?: Record<string, string> };
   const names = [...Object.keys(manifest.dependencies ?? {}), ...Object.keys(manifest.devDependencies ?? {})];
   if (names.some(name => DATA_LAYER_PACKAGES.has(name) || DATA_LAYER_SCOPES.some(scope => name.startsWith(scope)))) return true;
-  return DATA_LAYER_PATHS.some(entry => fs.existsSync(path.join(directory, entry)));
+  return DATA_LAYER_PATHS.some(entry => fs.existsSync(path.join(directory, folder.dir, entry)));
+}
+
+/**
+ * Whether the app a backend task works in already stores records. In a monorepo the app is the
+ * package folder its scope points into (apps/api/** -> apps/api), so apps/api/src/db or an
+ * apps/api dependency on better-sqlite3 counts; a scope that names no package checks them all.
+ */
+export function repositoryHasDataLayerFor(directory: string, includePaths: readonly string[]): boolean {
+  const folders = packageFolders(directory);
+  if (!folders.length) return true;
+  const targets = scopePackageFolders(folders, includePaths);
+  return (targets.length ? targets : folders).some(folder => folderHasDataLayer(directory, folder));
 }
 
 /**
@@ -86,10 +99,57 @@ function accountStorageIssue(plan: OrchestrationPlan, input: OrchestrationPlanni
     if (!ACCOUNT_WORK.test([task.title, task.description, ...task.acceptanceCriteria].join(' '))) continue;
     const repository = repositoryOf(task);
     const root = roots.find(item => item.repo.toLowerCase() === repository);
-    if (!root || repositoryHasDataLayer(root.dir) || dependsOnDatabase(task, repository)) continue;
-    return `Backend task ${task.id} stores accounts, but ${task.repository ?? root.repo} has no data layer. Add a required kind:"database" task owned by the Database agent in the same repository that sets up repository-local account storage (scope must include package.json and package-lock.json plus its data-layer paths), write its data-access contract into both tasks, and make ${task.id} depend on it.`;
+    if (!root || repositoryHasDataLayerFor(root.dir, task.scope.includePaths) || dependsOnDatabase(task, repository)) continue;
+    const app = scopePackageFolders(packageFolders(root.dir), task.scope.includePaths).find(folder => folder.dir)?.dir ?? '';
+    const where = app ? `${app} in ${task.repository ?? root.repo}` : task.repository ?? root.repo;
+    return `Backend task ${task.id} stores accounts, but ${where} has no data layer. Add a required kind:"database" task owned by the Database agent in the same repository that sets up repository-local account storage (scope must include ${inPackage(app, 'package.json')} and ${inPackage(app, 'package-lock.json')} plus its data-layer paths${app ? ` under ${app}` : ''}), write its data-access contract into both tasks, and make ${task.id} depend on it.`;
   }
   return undefined;
+}
+
+/** Required verification audits, by the package folders in their repository that still have no npm lockfile. */
+function foldersMissingLockfiles(plan: OrchestrationPlan, roots: ProjectRoot[]): Array<{ repository: string; root: ProjectRoot; folders: PackageFolder[]; all: PackageFolder[] }> {
+  const result: Array<{ repository: string; root: ProjectRoot; folders: PackageFolder[]; all: PackageFolder[] }> = [];
+  for (const audit of plan.tasks.filter(task => task.required && task.dependencyAudit?.purpose === 'verification')) {
+    const repository = (audit.repository ?? roots[0]?.repo ?? '').toLowerCase();
+    const root = roots.find(item => item.repo.toLowerCase() === repository);
+    if (!root || result.some(item => item.repository === repository)) continue;
+    const all = packageFolders(root.dir);
+    // The same folders the audit scans (a repository with no dependencies still audits its root).
+    const audited = new Set(auditablePackageDirs(root.dir));
+    const folders = all.filter(folder => audited.has(folder.dir) && !folder.hasNpmLock);
+    if (folders.length) result.push({ repository, root, folders, all });
+  }
+  return result;
+}
+
+/**
+ * A final Security verification needs each audited app's lockfile committed. When an
+ * implementation task in that repository may already write the lockfile but its scope does not
+ * name it, name it: Alpha keeps a new lockfile only when the task asked for it by name, and this
+ * adds a file the task was already allowed to change.
+ */
+function nameRequiredLockfiles<P extends OrchestrationPlan>(plan: P, input: OrchestrationPlanningInput): P {
+  const roots = planningRoots(input);
+  const missing = foldersMissingLockfiles(plan, roots);
+  if (!missing.length) return plan;
+  const tasks = plan.tasks.map(task => ({ ...task, scope: { ...task.scope, includePaths: [...task.scope.includePaths] } }));
+  const notes: string[] = [];
+  for (const { repository, folders, all } of missing) {
+    for (const folder of folders) {
+      const lock = inPackage(folder.dir, 'package-lock.json');
+      const owners = tasks.filter(task => task.required && isImplementationTask(task.kind) &&
+        (task.repository ?? roots[0]?.repo ?? '').toLowerCase() === repository && codeTaskAllowsPath(task.scope, lock));
+      if (!owners.length || owners.some(task => task.scope.includePaths.includes(lock))) continue;
+      const owner = owners.find(task => scopePackageFolders(all, task.scope.includePaths).some(item => item.dir === folder.dir)) ?? owners[0];
+      if (owner.scope.includePaths.length >= 60) continue;
+      owner.scope.includePaths.push(lock);
+      notes.push(`Named ${lock} in ${owner.id}'s scope so its lockfile is committed for final Security verification.`);
+    }
+  }
+  if (!notes.length) return plan;
+  logInfo(`Plan corrected before its checks: ${notes.join(' ')}`);
+  return { ...plan, tasks };
 }
 const MAX_REPOSITORY_CONTEXT_CHARS = 16_000;
 const MAX_REPAIR_INPUT_CHARS = 12_000;
@@ -282,7 +342,7 @@ function planningScripts(input: OrchestrationPlanningInput): (repository: string
 function correctedPlan<P extends Parameters<typeof correctPlanSafely>[0]>(plan: P, input: OrchestrationPlanningInput): P {
   const { plan: corrected, corrections } = correctPlanSafely(plan, input.eligibleAgents, planningScripts(input));
   if (corrections.length) logInfo(`Plan corrected before its checks: ${corrections.join(' ')}`);
-  return noteUntouchedRepositories(notePictureMissing(corrected, input), input);
+  return noteUntouchedRepositories(notePictureMissing(nameRequiredLockfiles(corrected, input), input), input);
 }
 
 /**
@@ -313,7 +373,8 @@ export function pictureMissingDecision(reason: string): NonNullable<Orchestratio
 function notePictureMissing<P extends OrchestrationPlan>(plan: P, input: OrchestrationPlanningInput): P {
   const reason = pictureMissing(input);
   if (!reason) return plan;
-  const own = (plan.decisions ?? []).filter(item => !(item.by === 'alpha' && item.about === FIT_DECISION_ABOUT));
+  // Alpha's own entry replaces any the planner wrote about fit: it could not check fit without the picture.
+  const own = (plan.decisions ?? []).filter(item => item.about !== FIT_DECISION_ABOUT);
   // Never push one of the planner's decisions off the list: with no room left, validatePlan refuses instead.
   if (own.length >= MAX_PLAN_DECISIONS) return plan;
   return { ...plan, decisions: [pictureMissingDecision(reason), ...own] };
@@ -387,6 +448,7 @@ function plannerSystemPrompt(agent: PlannerAgentIdentity, repositoryMemory?: str
     'Security & Code Quality leads independent security/dependency audits; specialists may self-check their own work. You decide the audit scope and fix assignments. For dependency vulnerability remediation with missing audit evidence, assign one Security kind:audit baseline task per affected repository before code changes. Give it dependencyAudit:{scanner:"npm",purpose:"baseline",level:"low"} and no requiredChecks. For a direct plan include a required Security audit with purpose:"verification" after the implementation/review in each affected repository; functional validation follows that verification. Implementation must depend on its baseline audit, consume the findings, and create/update package-lock.json for reproducible final verification. A baseline-only first adaptive milestone is allowed; later milestones consume its accepted evidence and add remediation and final Security verification. Never ask a backend-only task to audit both repositories. This operation is a built-in capability, not an availableScripts entry. Do not invent shell access or support for other scanners. A specifically named unsupported CI scanner requires its actual report or a setup clarification.',
     'When required code work and an eligible independent reviewer are both available, include required read-only review per affected repository, owned by an agent who owns none of that code work. Each review depends on all required code tasks in its own repository; required functional validation in that repository follows the review. For dependency remediation combine the independent code review and final scan in ONE kind:"review" task with dependencyAudit:{scanner:"npm",purpose:"verification",level:"low"}; that task must return reviewFindings as well as auditEvidenceIds. The complete per-repository chain is kind:audit/purpose:baseline -> kind:backend or frontend (fixes and lockfile) -> kind:review/purpose:verification -> kind:validation. Do not use a standalone kind:audit task instead of the independent review after fixes. If no independent reviewer is available, leave semantic review to the existing human approval step.',
     'Use explicit dependencies and relative path scopes. Keep the plan within the stated goal and exclusions. Code tasks need at least one check, taken only from the availableScripts of the task\'s own repository. If no appropriate check exists, do not invent one; return a plan that validation can block safely.',
+    'A repository may hold several apps (apps/api, apps/web, packages/*), each with its own package.json and package-lock.json. Scope each code task to its app folder, and read "package.json" and "package-lock.json" in these rules as that app\'s own files (for example apps/api/package-lock.json). Still plan one initial independent review and at most one baseline and one verification dependency audit per repository and milestone, each covering all of its apps. A request for an app the repository does not have yet (for example a mobile client) gets a task that creates it under its own folder (apps/<name>/**) with its own test and build scripts, and may edit the root package.json to run them.',
     'Durable data has an owner. When the goal needs data that must survive a restart (accounts, signup or login, sessions, saved records) and the backend repository shows no data layer (no database driver, ORM, schema or migrations), plan a required kind:"database" task owned by the eligible Database agent first, in that backend repository, and make every backend task that reads or writes that data depend on it. Never tell a specialist to stop and report missing persistence that another eligible specialist in this plan can provide. Unsafe stores stay forbidden: no plaintext passwords and no in-memory credential stores.',
     'Specialists see only their repository checkout, their task package and the product picture Alpha gives them. They cannot open the chat, Alpha issues, earlier builds, saved plans, or failure records. Never create a task to review, recover, or continue an earlier build, plan, issue, or failure, and never cite issue keys or saved records in task text. If the goal refers to earlier work, plan the concrete product changes it implies, writing all needed context into the task description, and let the specialist read the current code to see what already exists.',
     'Return one JSON object matching the supplied plan schema, with no prose around it. The application validates all ownership, role, dependency, requirement coverage, scope, build-step, and check rules before any task can start.'
@@ -444,7 +506,7 @@ function outputInstructions(input: OrchestrationPlanningInput): string {
     'For account work, tell the backend task to hash passwords with Node\'s built-in crypto.scrypt and a per-user random salt, compare hashes in constant time, and issue random opaque session tokens from crypto.randomBytes that are stored only as hashes. That needs no signing secret, so the specialist never has to invent a credential.',
     `Allowed enum values (these are schema rules, not plan fields): task.kind = ${orchestrationTaskKindSchema.options.join(', ')}; task.requiredChecks = ${orchestrationRequiredCheckSchema.options.join(', ')}.`,
     'Optional task.dependencyAudit is {scanner:"npm",purpose:"baseline"|"verification"|"self-check",level:"low"|"moderate"|"high"|"critical"}. Independent baseline/verification belongs to Security audit/review tasks. Self-check belongs only to an implementation or validation task and cannot satisfy final Security assessment. The server starts with low severity; do not weaken it to evade findings.',
-    'Every final Security dependency verification needs a committed npm lockfile. If its repository has no package-lock.json or npm-shrinkwrap.json, assign its implementation specialist to generate one and make verification depend on that task, even when the baseline found no vulnerabilities. Security must stay read-only.',
+    'Every final Security dependency verification needs a committed npm lockfile in every app folder with dependencies. For each folder without package-lock.json or npm-shrinkwrap.json, assign its implementation specialist a task whose scope names that exact lockfile (for example apps/web/package-lock.json) to generate it, and make verification depend on that task, even when the baseline found no vulnerabilities. Security must stay read-only.',
     input.settledDecisions?.length
       ? 'settledDecisions are answers the person already gave for this request. They are final and take priority over projectContext: plan with them and never ask about them again, even in other words.'
       : '',
@@ -721,16 +783,14 @@ function validatePlan(
   if (issues.length || fitProblems.length) {
     throw new OrchestrationPlanningError([...issues.map(issue => issue.detail), ...fitProblems].join(' '), 'invalid_plan');
   }
-  const lockfiles = ['package-lock.json', 'npm-shrinkwrap.json'];
   const roots = planningRoots(input);
-  for (const audit of plan.tasks.filter(task => task.required && task.dependencyAudit?.purpose === 'verification')) {
-    const repository = (audit.repository ?? roots[0]?.repo ?? '').toLowerCase();
-    const root = roots.find(item => item.repo.toLowerCase() === repository);
-    if (!root || lockfiles.some(file => fs.existsSync(path.join(root.dir, file)))) continue;
-    const owner = plan.tasks.some(task => task.required && isImplementationTask(task.kind) &&
-      (task.repository ?? roots[0]?.repo ?? '').toLowerCase() === repository && lockfiles.some(file =>
-        codeTaskAllowsPath(task.scope, file)));
-    if (!owner) throw new OrchestrationPlanningError(`Final Security verification for ${repository} requires a committed npm lockfile. Assign its implementation specialist a required scoped lockfile task before verification, including when its baseline is clean.`, 'invalid_plan');
+  for (const { repository, folders } of foldersMissingLockfiles(plan, roots)) {
+    for (const folder of folders) {
+      const lock = inPackage(folder.dir, 'package-lock.json');
+      const owner = plan.tasks.some(task => task.required && isImplementationTask(task.kind) &&
+        (task.repository ?? roots[0]?.repo ?? '').toLowerCase() === repository && codeTaskAllowsPath(task.scope, lock));
+      if (!owner) throw new OrchestrationPlanningError(`Final Security verification for ${repository} requires a committed npm lockfile at ${lock}. Assign its implementation specialist a required task whose scope names ${lock} before verification, including when its baseline is clean.`, 'invalid_plan');
+    }
   }
   const storageIssue = accountStorageIssue(plan, input, roots);
   if (storageIssue) throw new OrchestrationPlanningError(storageIssue, 'invalid_plan');

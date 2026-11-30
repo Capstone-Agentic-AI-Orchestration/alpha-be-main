@@ -14,6 +14,8 @@ import { dependencyAuditSpecSchema } from './dependencyAuditContract.js';
 import { agentRoleContract, roleCanOwnTask } from './agentRoleContracts.js';
 import { runDependencyAudit, stopDependencyAudits } from './dependencyAuditService.js';
 import { childProcessEnv } from './childProcessEnv.js';
+import { auditablePackageDirs, inPackage } from './packageFolders.js';
+import { recordGeneratedLockfile } from './runByproducts.js';
 
 const scopeSchema = z.object({
   taskId: z.string().min(1), repository: z.string().min(1), kind: orchestrationTaskKindSchema,
@@ -61,8 +63,23 @@ export function taskCanAudit(scope: TaskFileScope): boolean {
 export async function auditTaskDependencies(roots: ProjectRoot[], scope: TaskFileScope) {
   if (stopping || !taskCanAudit(scope)) throw new Error('A dependency audit is not authorized for this task role and purpose.');
   const root = pickRoot(roots, scope.repository);
-  return runDependencyAudit({ directory: root.dir, repository: scope.repository, taskId: scope.taskId,
-    evidenceDirectory: scope.auditDirectory!, spec: scope.dependencyAudit! });
+  const dirs = auditablePackageDirs(root.dir);
+  const audit = (packagePath: string) => runDependencyAudit({ directory: root.dir, repository: scope.repository, taskId: scope.taskId,
+    evidenceDirectory: scope.auditDirectory!, spec: scope.dependencyAudit!, ...(packagePath ? { packagePath } : {}) });
+  // One app at the root: the same single evidence record as always.
+  if (dirs.length === 1 && dirs[0] === '') return audit('');
+  if (dirs.length > 10) throw new Error(`This repository has ${dirs.length} npm packages; one audit covers at most 10. Split the audit by package folder.`);
+  // A monorepo: every app with dependencies (apps/api, apps/web, ...) is audited from its own manifest and lockfile.
+  const audits = [];
+  for (const dir of dirs) {
+    if (stopping) throw new Error('The task was stopped.');
+    audits.push(await audit(dir));
+  }
+  return {
+    note: 'This repository has several npm packages, so each was audited. Include every id in auditEvidenceIds.',
+    auditEvidenceIds: audits.map(item => item.id),
+    audits: audits.map(item => ({ ...item, packagePath: item.packagePath ?? '' }))
+  };
 }
 /**
  * The form an agent sees a file in (project_read_file shows lines without \r and drops a
@@ -200,17 +217,23 @@ export async function runTaskCheck(roots: ProjectRoot[], scope: TaskFileScope, s
 }
 
 /** A fixed package operation, without arbitrary flags or lifecycle scripts. */
-export async function generateTaskLockfile(roots: ProjectRoot[], scope: TaskFileScope): Promise<string> {
+export async function generateTaskLockfile(roots: ProjectRoot[], scope: TaskFileScope, folder = ''): Promise<string> {
   if (stopping) throw new Error('The task was stopped.');
-  writablePath(roots, scope, 'package-lock.json');
+  const dir = folder.replace(/\\/g, '/').replace(/^\.\/+/, '').replace(/\/+$/, '');
+  if (dir && (dir.startsWith('/') || dir.includes(':') || dir.split('/').some(part => !part || part === '.' || part === '..'))) {
+    throw new Error('folder must be a repository-relative package folder such as apps/api.');
+  }
+  const lockPath = inPackage(dir, 'package-lock.json');
+  writablePath(roots, scope, lockPath);
   const root = pickRoot(roots, scope.repository);
-  const manifestPath = resolveInProject(roots, scope.repository, 'package.json').abs;
+  const packageDir = dir ? path.join(root.dir, dir) : root.dir;
+  const manifestPath = resolveInProject(roots, scope.repository, inPackage(dir, 'package.json')).abs;
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
   if (manifest.packageManager && !String(manifest.packageManager).startsWith('npm@')) throw new Error('This bounded operation supports npm projects only.');
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'alpha-task-lock-'));
   try {
     fs.copyFileSync(manifestPath, path.join(scratch, 'package.json'));
-    if (fs.existsSync(path.join(root.dir, 'package-lock.json'))) fs.copyFileSync(path.join(root.dir, 'package-lock.json'), path.join(scratch, 'package-lock.json'));
+    if (fs.existsSync(path.join(packageDir, 'package-lock.json'))) fs.copyFileSync(path.join(packageDir, 'package-lock.json'), path.join(scratch, 'package-lock.json'));
     await new Promise<void>((resolve, reject) => {
       const child = spawn('npm', ['install', '--package-lock-only', '--ignore-scripts', '--no-audit', '--no-fund'], {
         cwd: scratch, windowsHide: true, env: childProcessEnv({ npm_config_ignore_scripts: 'true' })
@@ -223,9 +246,12 @@ export async function generateTaskLockfile(roots: ProjectRoot[], scope: TaskFile
       child.once('error', error => { clearTimeout(timer); reject(error); });
       child.once('close', code => { clearTimeout(timer); if (child.pid) activeLocks.delete(child.pid); code === 0 && !stopping ? resolve() : reject(new Error(`npm lockfile generation failed or stopped: ${output}`)); });
     });
-    const target = path.join(root.dir, 'package-lock.json');
-    return writeTaskFile(roots, scope, { path: 'package-lock.json', content: fs.readFileSync(path.join(scratch, 'package-lock.json'), 'utf8'),
+    const target = path.join(packageDir, 'package-lock.json');
+    const written = await writeTaskFile(roots, scope, { path: lockPath, content: fs.readFileSync(path.join(scratch, 'package-lock.json'), 'utf8'),
       ...(fs.existsSync(target) ? { expected_content: fs.readFileSync(target, 'utf8') } : {}) });
+    // Asked for on purpose: Alpha keeps this lockfile when it commits the task.
+    if (scope.auditDirectory) recordGeneratedLockfile(path.dirname(scope.auditDirectory), lockPath);
+    return written;
   } finally {
     if (path.dirname(scratch) === path.resolve(os.tmpdir()) && path.basename(scratch).startsWith('alpha-task-lock-')) fs.rmSync(scratch, { recursive: true, force: true });
   }

@@ -7,6 +7,7 @@ import type { PrototypeRun, RunVerificationEvidence } from '../models/index.js';
 import { normalizeAndValidateAgentReport } from './orchestrationAgentReport.js';
 import { getCurrentBranch, getGitChangedPaths, getGitFileAtCommit, getHeadCommit, isGitWorkingTreeClean } from '../utils/gitUtils.js';
 import { runVerification, type VerificationResult } from './verificationService.js';
+import { clearCheckpointByproducts } from './runByproducts.js';
 import { projectRunWorkspacePath } from './workspaceService.js';
 import { runWithWorkspace } from './workspaceContext.js';
 import { SQLiteService } from './sqliteService.js';
@@ -17,6 +18,7 @@ import { repositoryWorkspaceForRun, repositoryWorkspaceForTask } from './orchest
 import { codeTaskAllowsPath } from '../utils/pathScope.js';
 import { buildTaskRequiredChecks, repositoryChecks } from './repositoryChecks.js';
 import { isTestFile, testFileWeakeningDetail, testsNotKeptExactly } from './testWeakening.js';
+import { scaffoldStarterTestTitles } from './scaffoldStarterTests.js';
 import { classifyRisk } from './riskTier.js';
 import { ORCHESTRATOR_FIX_REVIEW_CHECK, unapprovedOrchestratorFix, unapprovedOrchestratorTask } from './blockerResolutionRecord.js';
 import { taskChangeBaseline } from './orchestrationCheckpoints.js';
@@ -53,6 +55,8 @@ interface AcceptanceDependencies {
   getGitFileAtCommit: typeof getGitFileAtCommit;
   worktreePathFor: typeof projectRunWorkspacePath;
   runVerification: typeof runVerification;
+  /** Clear install/build by-products from a checkpoint before it is checked for cleanliness. */
+  clearByproducts: (cwd: string) => Promise<string[]>;
 }
 
 const REPORT_ONLY_CORRECTION_CHECKS = REPORT_FORMAT_CHECKS;
@@ -194,6 +198,7 @@ export class TaskAcceptanceService {
       getGitFileAtCommit,
       worktreePathFor: projectRunWorkspacePath,
       runVerification,
+      clearByproducts: clearCheckpointByproducts,
       ...dependencies
     };
   }
@@ -625,6 +630,8 @@ export class TaskAcceptanceService {
     if (!authorizedWorkspace.branchName || !this.store.isPathAllowed(worktreePath)) {
       return fail('The orchestration branch or approved local worktree is missing.', { check: 'workspace_authority' });
     }
+    // The submitted work is committed; lockfiles or build output left since then are not edits.
+    await this.dependencies.clearByproducts(worktreePath);
     const [branchResult, commitResult, cleanResult] = await Promise.allSettled([
       this.dependencies.getCurrentBranch(worktreePath),
       this.dependencies.getHeadCommit(worktreePath),
@@ -950,7 +957,8 @@ export class TaskAcceptanceService {
     if (before === undefined) return undefined;
     const after = await this.readForWeakening(worktreePath, filePath, resultCommit);
     if (before === null || after === null) return { reason: 'changed a test file too large to compare', titles: [] };
-    return testFileWeakeningDetail(filePath, before, after, retired);
+    // Alpha's own untouched placeholder spec is there to be replaced by the first real feature.
+    return testFileWeakeningDetail(filePath, before, after, [...retired, ...scaffoldStarterTestTitles(before)]);
   }
 
   /**
@@ -1012,6 +1020,8 @@ export class TaskAcceptanceService {
         const blocked = this.store.transitionOrchestrationRun({ runId: current.run.id, expectedRevision: current.run.revision, nextStatus: 'blocked', actorId, reason: auditProblem, evidence, now });
         return { decision: 'blocked', snapshot: blocked, reason: auditProblem, evidence };
       }
+      // A previous run of these checks (or a preview) may have installed here; that is not a change.
+      await this.dependencies.clearByproducts(worktree);
       const [branchName, currentCommit, clean] = await Promise.all([
         this.dependencies.getCurrentBranch(worktree), this.dependencies.getHeadCommit(worktree), this.dependencies.isGitWorkingTreeClean(worktree)
       ]);
@@ -1047,7 +1057,8 @@ export class TaskAcceptanceService {
         } : await this.dependencies.runVerification({
           runId: `orchestration-final-${current.run.id}-${Buffer.from(workspace.repository).toString('hex').slice(0, 16)}`,
           cwd: worktree,
-          requiredScripts: requiredScripts.length ? requiredScripts : undefined
+          requiredScripts: requiredScripts.length ? requiredScripts : undefined,
+          changedPaths: cumulativeChangedPaths
         });
       } catch (error) {
         const detail = safeRecoverySummary(error instanceof Error ? error.message : String(error));
@@ -1058,6 +1069,9 @@ export class TaskAcceptanceService {
           summary: `Alpha could not start final validation: ${detail || 'The verification service failed unexpectedly.'}`
         };
       }
+      // The checks install and build in the checkpoint (a monorepo's postinstall recreates each app's
+      // lockfile). Leave it exactly at the validated commit, or publishing sees "the branch changed".
+      await this.dependencies.clearByproducts(worktree);
       repositoryResults.push({ repository: workspace.repository, worktree, branchName, resultCommit: currentCommit, baseCommit: workspace.baseCommit, cumulativeChangedPaths, verification });
     }
     const primary = repositoryResults[0];

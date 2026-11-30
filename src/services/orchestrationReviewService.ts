@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { getCurrentBranch, getGitChangedPaths, getHeadCommit, isGitRepo, isGitWorkingTreeClean } from '../utils/gitUtils.js';
+import { clearCheckpointByproducts } from './runByproducts.js';
 import { sqliteService, type SQLiteService } from './sqliteService.js';
 import { runWithWorkspace } from './workspaceContext.js';
 import type { OrchestrationSnapshot } from './orchestrationStateMachine.js';
@@ -170,6 +171,7 @@ export async function assertOrchestrationApprovalCheckpointCurrent(
     if (!worktree || !store.isPathAllowed(worktree) || workspace.branchName !== expectedBranch) {
       throw new Error(`The reviewed workspace for ${workspace.repository} is unavailable or no longer authorized. Reconcile the build before approval.`);
     }
+    await clearCheckpointByproducts(worktree);
     const [branchName, headCommit, clean] = await Promise.all([getCurrentBranch(worktree), getHeadCommit(worktree), isGitWorkingTreeClean(worktree)]);
     if (branchName !== expectedBranch || headCommit !== expectedCommit || !clean) {
       throw new Error(`${workspace.repository} changed after final checks. Refresh and run the final checks again before approval.`);
