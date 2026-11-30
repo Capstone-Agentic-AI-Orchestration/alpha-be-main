@@ -510,7 +510,7 @@ export class RunnerService extends EventEmitter {
     const branchName =
       params.orchestration?.branchName ??
       params.squad?.branchName ??
-      agentBranchName(agent.name, `${issue.identifier}-${branchSlug(issue.title, 36)}-${Date.now().toString().slice(-4)}`);
+      agentBranchName(agent.name, `${issue.identifier}-${branchSlug(issue.title ?? '', 36)}-${Date.now().toString().slice(-4)}`);
 
     /**
      * Is anything already using this checkout?

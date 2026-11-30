@@ -28,7 +28,7 @@ describe('SquadRunner first-agent startup failure', () => {
     vi.doMock('./runUsage.js', () => ({ totalTokens: () => 0 }));
     vi.doMock('../utils/logger.js', () => ({ logInfo: vi.fn(), logError: vi.fn() }));
     vi.doMock('./boardWriteThrough.js', () => ({ addCommentAndShare: vi.fn(), updateIssueAndPush }));
-    vi.doMock('./githubRepoWorkspace.js', () => ({ agentBranchName: () => 'alpha/build-alpha-1', branchSlug: (value: string) => value.toLowerCase() }));
+    vi.doMock('./githubRepoWorkspace.js', () => ({ agentBranchName: () => 'alpha/build-alpha-1', branchSlug: (value?: string) => String(value ?? '').toLowerCase() }));
     vi.doMock('./workspaceContext.js', () => ({
       currentWorkspaceId: () => 'workspace-1',
       runWithWorkspace: (_workspaceId: string, operation: () => unknown) => operation()

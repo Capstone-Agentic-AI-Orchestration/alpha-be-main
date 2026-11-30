@@ -232,7 +232,7 @@ export class SquadRunner {
       issueId: issue.id,
       projectId: issue.projectId,
       // Decided once, here, because every member commits to it.
-      branchName: agentBranchName(`squad-${squad.name}`, `${issue.identifier}-${branchSlug(issue.title, 36)}-${Date.now().toString().slice(-4)}`),
+      branchName: agentBranchName(`squad-${squad.name}`, `${issue.identifier}-${branchSlug(issue.title ?? '', 36)}-${Date.now().toString().slice(-4)}`),
       memberAgentIds: members,
       currentMemberIndex: 0,
       status: 'running',
