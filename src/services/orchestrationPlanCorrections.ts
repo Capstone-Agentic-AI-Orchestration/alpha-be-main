@@ -114,7 +114,10 @@ function mergeGroup(tasks: PlanTask[], ids: string[]): PlanTask[] | undefined {
   const dependsOn = unique(group.flatMap(task => task.dependsOn).filter(id => !groupIds.has(id)));
   const requirementIds = unique(group.flatMap(task => task.requirementIds));
   const acceptanceCriteria = unique(group.flatMap(task => task.acceptanceCriteria));
-  const requiredChecks = unique(group.flatMap(task => task.requiredChecks));
+  // Checks come from one rule (repositoryChecks); duplicates that disagree are left to the planner.
+  const checkSet = (task: PlanTask) => JSON.stringify([...task.requiredChecks].sort());
+  if (group.some(task => checkSet(task) !== checkSet(keep))) return undefined;
+  const requiredChecks = [...keep.requiredChecks];
   const includePaths = unique(group.flatMap(task => task.scope.includePaths));
   const excludePaths = unique(group.flatMap(task => task.scope.excludePaths)).filter(pattern => !includePaths.includes(pattern));
   if (dependsOn.length > MAX_TASK_DEPENDENCIES || requirementIds.length > MAX_TASK_REQUIREMENTS || acceptanceCriteria.length > MAX_TASK_ACCEPTANCE_CRITERIA ||
