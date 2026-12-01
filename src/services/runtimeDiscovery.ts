@@ -198,6 +198,14 @@ export function findCodex(): string {
         path.join(os.homedir(), '.local', 'bin', 'codex.exe')
       ]
     : [
+        path.join(
+          '/Applications', 'ChatGPT.app', 'Contents', 'Resources', 'codex-cli',
+          'CodexCLI.app', 'Contents', 'MacOS', 'codex'
+        ),
+        path.join(
+          os.homedir(), 'Applications', 'ChatGPT.app', 'Contents', 'Resources', 'codex-cli',
+          'CodexCLI.app', 'Contents', 'MacOS', 'codex'
+        ),
         '/Applications/ChatGPT.app/Contents/Resources/codex',
         path.join(os.homedir(), 'Applications', 'ChatGPT.app', 'Contents', 'Resources', 'codex'),
         path.join(os.homedir(), '.local', 'bin', 'codex'),
