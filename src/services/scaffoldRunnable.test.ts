@@ -52,6 +52,16 @@ describe('every scaffold', () => {
 });
 
 describe('web stacks', () => {
+  it.each(WEB_STACKS)('%s calls its backend through one helper built from the configured address', stack => {
+    const files = buildProjectScaffold({ serviceName: 'Demo App', stack });
+    const api = files.find(f => f.path === 'src/api.ts')?.content ?? '';
+    expect(api).toContain('export async function apiFetch');
+    expect(api).toContain(stack === 'react' ? '__API_URL__' : 'NEXT_PUBLIC_API_URL');
+    expect(files.map(f => f.path)).toContain('tests/unit/api.spec.ts');
+    // Vite fills the address in from VITE_API_URL; without it the helper would call the website itself.
+    if (stack === 'react') expect(files.find(f => f.path === 'vite.config.ts')?.content).toContain('__API_URL__: JSON.stringify(env.VITE_API_URL');
+  });
+
   /**
    * The check that would have caught it.
    *
@@ -84,6 +94,14 @@ describe('web stacks', () => {
     const { scripts, devDependencies } = pkg(stack);
     expect(scripts.dev).not.toMatch(/\bts-node\b/);
     if (/\btsx\b/.test(scripts.dev)) expect(devDependencies).toHaveProperty('tsx');
+  });
+
+  it('nodejs serves on Express 5 and answers route errors with JSON', () => {
+    // Express 4 dropped errors thrown in async routes; a review flagged it on the first auth routes.
+    expect(pkg('nodejs').dependencies.express).toMatch(/^\^5\./);
+    const index = buildProjectScaffold({ serviceName: 'Demo App', stack: 'nodejs' }).find(f => f.path === 'src/index.ts')!.content;
+    expect(index.indexOf('app.use(jsonErrors)')).toBeGreaterThan(-1);
+    expect(index.indexOf('app.use(jsonErrors)')).toBeLessThan(index.indexOf('app.listen('));
   });
 
   it('react mounts its component', () => {
