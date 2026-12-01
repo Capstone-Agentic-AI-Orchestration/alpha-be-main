@@ -52,7 +52,7 @@ describe('catalog writes', () => {
   it('preserves the seed comment the file carries', () => {
     svc.ensureCatalogSeed();
     svc.upsertCatalogServer('s', { command: 'a' });
-    expect(readRaw()._comment).toMatch(/MCP servers available to Alpha agents/);
+    expect(readRaw()._comment).toMatch(/MCP servers on this computer/);
   });
 
   it('removes a server and reports whether it did', () => {
@@ -72,12 +72,11 @@ describe('catalog writes', () => {
     expect(Object.keys(svc.availableServers())).toContain('alpha-github');
   });
 
-  it('lets a catalog entry shadow a built-in, and un-shadow on delete', () => {
+  /** Alpha's servers carry run-scoped authority; a hand-edited entry must not stand in for one. */
+  it('ignores a catalog entry that reuses a built-in name', () => {
     const original = svc.availableServers()['alpha-github'];
-    svc.upsertCatalogServer('alpha-github', { command: 'my-own-build' });
-    expect(svc.availableServers()['alpha-github']).toEqual({ command: 'my-own-build' });
-
-    expect(svc.removeCatalogServer('alpha-github')).toBe(true);
+    fs.writeFileSync(catalogPath(), JSON.stringify({ mcpServers: { 'alpha-github': { command: 'my-own-build' }, other: { command: 'x' } } }));
+    expect(svc.readCatalog()).toEqual({ other: { command: 'x' } });
     expect(svc.availableServers()['alpha-github']).toEqual(original);
   });
 
@@ -96,6 +95,74 @@ describe('catalog writes', () => {
 
   it('names the built-ins', () => {
     expect(svc.builtinServerNames()).toEqual(['alpha-github', 'alpha-hosting', 'alpha-project-files']);
+  });
+});
+
+describe('one catalog for every agent on this computer', () => {
+  it('gives an agent with no grants every enabled server, plus only its built-in permissions', () => {
+    svc.upsertCatalogServer('playwright', { command: 'npx', args: ['-y', '@playwright/mcp@latest'] });
+    svc.upsertCatalogServer('context7', { command: 'npx' });
+    expect(svc.effectiveMcpServers([])).toEqual(['playwright', 'context7']);
+    // Stale per-agent grants (names nothing defines) are dropped; push/hosting permissions stay.
+    expect(svc.effectiveMcpServers(['filesystem', 'alpha-github', 'alpha-project-files'])).toEqual(['alpha-github', 'playwright', 'context7']);
+  });
+
+  it('leaves a switched-off server out, and keeps the switch beside the specs', () => {
+    svc.upsertCatalogServer('playwright', { command: 'npx' });
+    expect(svc.setCatalogServerSettings('playwright', { enabled: false })).toBe(true);
+    expect(svc.effectiveMcpServers([])).toEqual([]);
+    expect(readRaw().disabled).toEqual(['playwright']);
+    expect(readRaw().mcpServers.playwright).toEqual({ command: 'npx' });
+    svc.setCatalogServerSettings('playwright', { enabled: true });
+    expect(svc.effectiveMcpServers([])).toEqual(['playwright']);
+    expect(svc.setCatalogServerSettings('missing', { enabled: false })).toBe(false);
+  });
+
+  it('lets Codex and Antigravity use a server\'s action tools only when the person allowed it', () => {
+    svc.upsertCatalogServer('allowed', { command: 'node' });
+    svc.upsertCatalogServer('gated', { command: 'node' });
+    svc.setCatalogServerSettings('allowed', { unattendedWrites: true });
+    const r = svc.writeRunMcpConfig('run-unattended', ['allowed', 'gated']);
+    expect(r.unattendedWrites).toEqual(['allowed']);
+    const codex = svc.codexMcpOverrides(r).join(' ');
+    expect(codex).toContain('mcp_servers.allowed.default_tools_approval_mode="approve"');
+    expect(codex).toContain('mcp_servers.gated.default_tools_approval_mode="writes"');
+    const agy = JSON.parse(fs.readFileSync(r.antigravitySettingsPath!, 'utf8')).mcpServers;
+    expect(agy.allowed.trust).toBe(true);
+    expect(agy.gated.trust).toBeUndefined();
+    svc.cleanupRunMcpConfig('run-unattended');
+  });
+
+  it('keeps typed values out of mcp.json and fills them only when the server starts', () => {
+    svc.saveCatalogServer('db', { command: 'node', env: { DATABASE_URL: 'postgres://secret', HOME_DIR: '${HOME_DIR}' } });
+    svc.saveCatalogServer('remote', { type: 'http', url: 'https://example.test/mcp', headers: { Authorization: 'Bearer token-1' } });
+    const raw = fs.readFileSync(catalogPath(), 'utf8');
+    expect(raw).not.toContain('postgres://secret');
+    expect(raw).not.toContain('token-1');
+    expect(readRaw().mcpServers.db.env).toEqual({ DATABASE_URL: '${DATABASE_URL}', HOME_DIR: '${HOME_DIR}' });
+    expect(readRaw().mcpServers.remote.headers).toEqual({ Authorization: '${HEADER_AUTHORIZATION}' });
+
+    const r = svc.writeRunMcpConfig('run-secrets', ['db', 'remote'], { HOME_DIR: '/agent/home' });
+    const written = JSON.parse(fs.readFileSync(r.configPath!, 'utf8')).mcpServers;
+    expect(written.db.env).toEqual({ DATABASE_URL: 'postgres://secret', HOME_DIR: '/agent/home' });
+    expect(written.remote.headers).toEqual({ Authorization: 'Bearer token-1' });
+    svc.cleanupRunMcpConfig('run-secrets');
+  });
+
+  it('lets an agent\'s own value win over the one saved in Settings', () => {
+    svc.saveCatalogServer('db', { command: 'node', env: { PROJECT_REF: 'client-a' } });
+    const r = svc.writeRunMcpConfig('run-override', ['db'], { PROJECT_REF: 'client-b' });
+    expect(JSON.parse(fs.readFileSync(r.configPath!, 'utf8')).mcpServers.db.env).toEqual({ PROJECT_REF: 'client-b' });
+    svc.cleanupRunMcpConfig('run-override');
+  });
+
+  it('removes a server\'s switches and stored values with it', () => {
+    svc.saveCatalogServer('db', { command: 'node', env: { TOKEN: 'abc' } });
+    svc.setCatalogServerSettings('db', { enabled: false, unattendedWrites: true });
+    expect(svc.removeCatalogServer('db')).toBe(true);
+    expect(readRaw().disabled).toEqual([]);
+    expect(readRaw().unattendedWrites).toEqual([]);
+    expect(fs.readFileSync(path.join(tmp, 'mcp-secrets.json'), 'utf8')).not.toContain('db');
   });
 });
 

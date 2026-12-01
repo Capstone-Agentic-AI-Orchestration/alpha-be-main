@@ -9,7 +9,7 @@
  * ## Why this is stricter than the other validators
  *
  * A catalog entry is not data. It is `{ command, args, env }`, and Alpha spawns
- * it as a child process on every turn of every agent granted it. Writing one
+ * it as a child process on every run of every agent on this computer. Writing one
  * over HTTP is therefore writing a command the machine will execute later — so
  * the shape is checked properly rather than trusted.
  *
@@ -79,6 +79,22 @@ export function mcpNameError(name: unknown): string | null {
    */
   if (name.includes('__')) {
     return 'name cannot contain a double underscore: it is the separator in the mcp__<server>__<tool> pattern';
+  }
+  // Alpha's own servers carry run-scoped authority; a catalog entry must never stand in for one.
+  if (name.startsWith('alpha-')) {
+    return 'names starting with "alpha-" are reserved for Alpha\'s built-in servers';
+  }
+  return null;
+}
+
+/** The reason this settings change is invalid, or null when it is fine. */
+export function mcpSettingsError(body: any): string | null {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return 'a settings object is required';
+  const keys = Object.keys(body);
+  if (!keys.length) return 'send enabled or unattendedWrites';
+  for (const key of keys) {
+    if (key !== 'enabled' && key !== 'unattendedWrites') return `unknown setting "${key}"`;
+    if (typeof body[key] !== 'boolean') return `${key} must be true or false`;
   }
   return null;
 }

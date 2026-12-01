@@ -14,6 +14,7 @@ import { resourceApps, repoResource } from './monorepoApps.js';
 import type { Project } from '../models/index.js';
 import type { ProjectRoot as ProjectFolderRoot } from './projectFiles.js';
 import type { TaskFileScope } from './taskFileAccess.js';
+import { mcpSecretsFor, setMcpSecrets } from './mcpSecretStore.js';
 
 /**
  * One MCP server as the CLIs expect it.
@@ -55,9 +56,17 @@ export function isHttpSpec(spec: McpServerSpec): spec is McpHttpServerSpec {
 
 export interface McpCatalog {
   mcpServers: Record<string, McpServerSpec>;
+  /** Servers kept in the catalog but switched off: no agent receives them. */
+  disabled?: string[];
+  /**
+   * Servers whose action tools agents may call without a person to approve each one.
+   * Codex declines a third-party write tool in an unattended turn and Antigravity declines
+   * an untrusted server, so without this a server is read-only for those agents.
+   */
+  unattendedWrites?: string[];
 }
 
-/** Machine-local MCP fallback for solo/offline workspaces. */
+/** This computer's MCP catalog: every server in it reaches every agent the person runs here. */
 export const MCP_CATALOG_PATH = path.join(ALPHA_DIR, 'mcp.json');
 
 /**
@@ -130,26 +139,96 @@ export const BUILTIN_SERVERS: Record<string, McpServerSpec> = {
 };
 
 /**
- * Read the machine-local fallback catalog, if any.
+ * Read this computer's catalog, if any.
  *
  * A malformed file is reported and treated as empty rather than thrown: a typo
  * in an optional config should cost the agent its extra tools, not the turn.
+ * Entries using one of Alpha's reserved names are ignored, so a catalog entry
+ * can never stand in for a built-in server.
  */
 export function readCatalog(): Record<string, McpServerSpec> {
   try {
     if (!fs.existsSync(MCP_CATALOG_PATH)) return {};
     const parsed = JSON.parse(fs.readFileSync(MCP_CATALOG_PATH, 'utf8')) as McpCatalog;
-    return parsed?.mcpServers ?? {};
+    return Object.fromEntries(Object.entries(parsed?.mcpServers ?? {}).filter(([name]) => !isReservedMcpName(name)));
   } catch (err: any) {
     logError(`Ignoring malformed ${MCP_CATALOG_PATH}: ${err?.message ?? err}`);
     return {};
   }
 }
 
-/** Built-ins plus the machine-local fallback; workspace entries are layered at run time. */
+/** Built-ins plus this computer's catalog. Built-ins win: their names are reserved. */
 export function availableServers(): Record<string, McpServerSpec> {
-  // Local fallback wins on a name collision when no shared entry is present.
-  return { ...BUILTIN_SERVERS, ...readCatalog() };
+  return { ...readCatalog(), ...BUILTIN_SERVERS };
+}
+
+/**
+ * Alpha's built-in servers an agent is still granted one by one.
+ *
+ * They are permissions rather than tools from the catalog: `alpha-github`
+ * decides whether a run may push and open pull requests, `alpha-hosting`
+ * whether it reaches the project's hosting. Everything else an agent runs with
+ * comes from this computer's catalog, for every agent alike.
+ */
+export const BUILTIN_PERMISSION_SERVERS: readonly string[] = ['alpha-github', 'alpha-hosting'];
+
+/** Names Alpha keeps for its own servers; the catalog cannot add or replace one. */
+export function isReservedMcpName(name: string): boolean {
+  return name.startsWith('alpha-');
+}
+
+/** An agent's stored grants, reduced to the built-in permissions they may still hold. */
+export function agentPermissionServers(names: readonly string[] | undefined): string[] {
+  return [...new Set((names ?? []).filter(name => BUILTIN_PERMISSION_SERVERS.includes(name)))];
+}
+
+export interface CatalogSettings {
+  disabled: string[];
+  unattendedWrites: string[];
+}
+
+function readCatalogFile(): Partial<McpCatalog> & Record<string, unknown> {
+  try {
+    if (!fs.existsSync(MCP_CATALOG_PATH)) return {};
+    return JSON.parse(fs.readFileSync(MCP_CATALOG_PATH, 'utf8')) ?? {};
+  } catch {
+    return {};
+  }
+}
+
+const stringList = (value: unknown): string[] =>
+  Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
+
+/** Per-server switches, kept beside `mcpServers` so the specs stay exactly what the CLIs read. */
+export function readCatalogSettings(): CatalogSettings {
+  const file = readCatalogFile();
+  return { disabled: stringList(file.disabled), unattendedWrites: stringList(file.unattendedWrites) };
+}
+
+/** Turn one catalog server on or off, or allow its action tools unattended. False when it is not in the catalog. */
+export function setCatalogServerSettings(name: string, changes: { enabled?: boolean; unattendedWrites?: boolean }): boolean {
+  if (!(name in readCatalog())) return false;
+  const settings = readCatalogSettings();
+  const toggle = (list: string[], on: boolean) => on ? [...new Set([...list, name])] : list.filter(item => item !== name);
+  updateCatalogFile({
+    ...(changes.enabled !== undefined ? { disabled: toggle(settings.disabled, !changes.enabled) } : {}),
+    ...(changes.unattendedWrites !== undefined ? { unattendedWrites: toggle(settings.unattendedWrites, changes.unattendedWrites) } : {})
+  });
+  return true;
+}
+
+/**
+ * The servers a standalone run receives: the agent's built-in permissions,
+ * plus every enabled server in this computer's catalog. Names an agent still
+ * stores from per-agent grants are ignored.
+ */
+export function effectiveMcpServers(
+  agentGrants: readonly string[] | undefined,
+  catalog: Record<string, McpServerSpec> = readCatalog(),
+  settings: CatalogSettings = readCatalogSettings()
+): string[] {
+  const disabled = new Set(settings.disabled);
+  return [...new Set([...agentPermissionServers(agentGrants), ...Object.keys(catalog).filter(name => !disabled.has(name))])];
 }
 
 /** TOML for one value in a `-c key=value` override: strings and arrays, JSON-quoted (a TOML basic string). */
@@ -209,8 +288,10 @@ export function codexMcpOverrides(mcp: RunMcpConfig): string[] {
     args.push('-c', `mcp_servers.${name}.command=${toml(launcher.command)}`);
     args.push('-c', `mcp_servers.${name}.args=${toml([...(launcher.args ?? []), mcp.configPath, name])}`);
     // Alpha MCP servers mark read tools explicitly. Let those reads run in
-    // unattended Codex turns while leaving every unmarked/write tool gated.
-    args.push('-c', `mcp_servers.${name}.default_tools_approval_mode=${toml(PREAPPROVED_SERVERS.has(name) ? 'approve' : 'writes')}`);
+    // unattended Codex turns while leaving every unmarked/write tool gated,
+    // unless the person allowed this server's action tools in Settings.
+    const approved = PREAPPROVED_SERVERS.has(name) || Boolean(mcp.unattendedWrites?.includes(name));
+    args.push('-c', `mcp_servers.${name}.default_tools_approval_mode=${toml(approved ? 'approve' : 'writes')}`);
     // Only the reserved task server receives internal, already-approved path authority.
     // Native tools and arbitrary MCP servers keep their existing approval boundary.
     if (name === 'alpha-task-files') args.push('-c', `mcp_servers.${name}.required=true`, '-c', `mcp_servers.${name}.tool_timeout_sec=180`);
@@ -285,14 +366,16 @@ export interface RunMcpConfig {
   antigravityHome?: string;
   /** Names actually resolved, for the allowlist and for logging. */
   serverNames: string[];
+  /** Catalog servers whose action tools the person allowed in unattended runs. */
+  unattendedWrites?: string[];
 }
 
 /**
  * Write the MCP config for a single run.
  *
- * Per-run rather than pointing every agent at the shared catalog: that is what
- * makes `agent.mcpServers` mean anything. Passed to a global config, every
- * agent would inherit every configured server no matter what it was granted.
+ * Per-run rather than pointing the CLI at the catalog itself: a build task, a
+ * planner turn and a chat each get a different set (see effectiveMcpServers),
+ * and Alpha's own servers carry a token scoped to this one run.
  *
  * Names the agent lists that resolve to nothing are skipped with a log rather
  * than failing the run — an agent referencing a server the user has since
@@ -304,10 +387,10 @@ export function writeRunMcpConfig(
   /**
    * Values layered over the daemon's own environment when resolving `${VAR}`.
    *
-   * The catalog is global — one `supabase` entry — but what it points at is
-   * not. A project supplies its own `SUPABASE_PROJECT_REF`, and an agent may
-   * override that again, so the same catalog entry reaches a different Supabase
-   * project depending on which board the card came from.
+   * The catalog is one per computer — one `supabase` entry — but what it points
+   * at is not. An agent may supply its own `SUPABASE_PROJECT_REF`, so the same
+   * catalog entry reaches a different Supabase project depending on which
+   * agent runs. These values also win over the ones saved in Settings.
    *
    * Least specific first, so the caller composes them in reading order.
    */
@@ -352,8 +435,6 @@ export function writeRunMcpConfig(
   projectFolder?: { dir: string; repos: string[] },
   /** Internal task authority, never accepted from a tool call or agent environment. */
   taskScope?: TaskFileScope,
-  workspaceCatalog?: Record<string, McpServerSpec>,
-  workspaceCatalogAuthoritative = false,
   /** Who the board tools act for and what they may do. Without it `alpha-board` is left out. */
   board?: BoardRunScope,
   /** A planning turn's log of the files it opens, given to `alpha-project-files` only (see plannerReads). */
@@ -362,8 +443,7 @@ export function writeRunMcpConfig(
   const names = (requested ?? []).map(n => n.trim()).filter(Boolean);
 
   const available: Record<string, McpServerSpec> = {
-    ...(workspaceCatalogAuthoritative ? BUILTIN_SERVERS : availableServers()),
-    ...(workspaceCatalog ?? {}),
+    ...availableServers(),
     'alpha-task-files': builtinServer('projectFilesMcpServer'),
     /*
      * The project's board, as the developer the agent acts for -- see
@@ -384,10 +464,9 @@ export function writeRunMcpConfig(
    * means "I have no value for this", not "use the empty string" — so it falls
    * through to the layer beneath.
    */
-  const env: NodeJS.ProcessEnv = { ...process.env };
-  for (const [key, value] of Object.entries(overrides)) {
-    if (value !== '') env[key] = value;
-  }
+  const layered = Object.fromEntries(Object.entries(overrides).filter(([, value]) => value !== ''));
+  const env: NodeJS.ProcessEnv = { ...process.env, ...layered };
+  const unattended = new Set(readCatalogSettings().unattendedWrites);
 
   for (const name of names) {
     const spec = available[name];
@@ -404,7 +483,14 @@ export function writeRunMcpConfig(
      * answers 401, and the agent spends its turn discovering that. Skipping is
      * the same treatment an unknown name gets, and for the same reason.
      */
-    const { spec: resolved, missing } = expandEnvRefs(resolveForPlatform(spec), env);
+    /*
+     * Values saved in Settings sit in the secret store, under the reference the
+     * catalog entry holds. They fill that reference for this server only, below
+     * the agent's own values so an agent can still point a server elsewhere.
+     */
+    const secrets = isReservedMcpName(name) ? {} : mcpSecretsFor(name);
+    const serverEnv = Object.keys(secrets).length ? { ...process.env, ...secrets, ...layered } : env;
+    const { spec: resolved, missing } = expandEnvRefs(resolveForPlatform(spec), serverEnv);
     if (missing.length) {
       logError(
         `MCP server "${name}" needs ${missing.join(', ')} in the environment — skipping. ` +
@@ -511,7 +597,7 @@ export function writeRunMcpConfig(
     const agyServers = Object.fromEntries(Object.entries(mcpServers).map(([name, spec]) => [
       name,
       // See ANTIGRAVITY_TRUSTED_SERVERS.
-      { ...spec, ...(antigravityTrustsServer(name) ? { trust: true } : {}) }
+      { ...spec, ...(antigravityTrustsServer(name) || unattended.has(name) ? { trust: true } : {}) }
     ]));
     fs.writeFileSync(antigravitySettingsPath, JSON.stringify({ mcp: { allowed: Object.keys(mcpServers) }, mcpServers: agyServers }, null, 2), 'utf8');
     if (antigravityHome) writeAntigravityHome(antigravityHome, mcpServers);
@@ -520,7 +606,11 @@ export function writeRunMcpConfig(
     return { configPath: null, serverNames: [] };
   }
 
-  return { configPath, antigravitySettingsPath, ...(antigravityHome ? { antigravityHome } : {}), serverNames: Object.keys(mcpServers) };
+  const serverNames = Object.keys(mcpServers);
+  return {
+    configPath, antigravitySettingsPath, ...(antigravityHome ? { antigravityHome } : {}), serverNames,
+    unattendedWrites: serverNames.filter(name => unattended.has(name) && !isReservedMcpName(name))
+  };
 }
 
 /**
@@ -676,7 +766,7 @@ export function ensureCatalogSeed(): void {
       JSON.stringify(
         {
           _comment:
-            'MCP servers available to Alpha agents. Grant them per agent via its mcpServers list. "alpha-github" is built in and needs no entry here.',
+            'MCP servers on this computer. Every server here is available to all your Alpha agents, in every workspace. Alpha\'s own servers (alpha-*) are built in and need no entry here.',
           mcpServers: {}
         },
         null,
@@ -701,6 +791,11 @@ export function ensureCatalogSeed(): void {
  * explanation of what it is for.
  */
 function writeCatalog(servers: Record<string, McpServerSpec>): void {
+  updateCatalogFile({ mcpServers: servers });
+}
+
+/** Replace some top-level keys of the catalog file, keeping the rest (the seed comment, the switches). */
+function updateCatalogFile(changes: Partial<McpCatalog>): void {
   let existing: Record<string, unknown> = {};
   try {
     if (fs.existsSync(MCP_CATALOG_PATH)) {
@@ -715,7 +810,7 @@ function writeCatalog(servers: Record<string, McpServerSpec>): void {
   fs.mkdirSync(ALPHA_DIR, { recursive: true });
   fs.writeFileSync(
     MCP_CATALOG_PATH,
-    JSON.stringify({ ...existing, mcpServers: servers }, null, 2),
+    JSON.stringify({ ...existing, ...changes }, null, 2),
     'utf8'
   );
 }
@@ -733,6 +828,33 @@ export function upsertCatalogServer(name: string, spec: McpServerSpec): void {
   writeCatalog(servers);
 }
 
+const HAS_ENV_REF = /\$\{[A-Za-z_][A-Za-z0-9_]*\}/;
+const referenceName = (prefix: string, key: string) => `${prefix}${key.toUpperCase().replace(/[^A-Z0-9_]/g, '_')}`;
+
+/**
+ * Save a server from Settings, keeping typed values out of `mcp.json`.
+ *
+ * Each environment or header value is moved to the secret store and replaced
+ * in the catalog by a `${NAME}` reference that `writeRunMcpConfig` fills when
+ * the server starts. A value that already refers to a variable stays as typed,
+ * so servers configured from the machine's environment keep working.
+ */
+export function saveCatalogServer(name: string, spec: McpServerSpec): void {
+  const secrets: Record<string, string> = {};
+  const seal = (values: Record<string, string>, reference: (key: string) => string) =>
+    Object.fromEntries(Object.entries(values).map(([key, value]) => {
+      if (HAS_ENV_REF.test(value)) return [key, value];
+      const ref = reference(key);
+      secrets[ref] = value;
+      return [key, `\${${ref}}`];
+    }));
+  const stored: McpServerSpec = isHttpSpec(spec)
+    ? { ...spec, ...(spec.headers ? { headers: seal(spec.headers, key => referenceName('HEADER_', key)) } : {}) }
+    : { ...spec, ...(spec.env ? { env: seal(spec.env, key => /^[A-Za-z_][A-Za-z0-9_]*$/.test(key) ? key : referenceName('ENV_', key)) } : {}) };
+  setMcpSecrets(name, secrets);
+  upsertCatalogServer(name, stored);
+}
+
 /**
  * Remove one user-catalog server.
  *
@@ -740,20 +862,23 @@ export function upsertCatalogServer(name: string, spec: McpServerSpec): void {
  * turns into a 404 rather than a silent success — deleting a built-in, or a
  * name that was never there, should not report that something was removed.
  *
- * Grants are left alone on purpose. An agent still listing a deleted server
- * loses that tool and keeps working (`writeRunMcpConfig` skips unknown names),
- * so re-adding the server restores it. Rewriting every agent here would make
- * a delete destructive and unrecoverable.
+ * Its switches and stored values go with it, so re-adding the name starts clean.
  */
 export function removeCatalogServer(name: string): boolean {
   const servers = readCatalog();
   if (!(name in servers)) return false;
   delete servers[name];
   writeCatalog(servers);
+  const settings = readCatalogSettings();
+  updateCatalogFile({
+    disabled: settings.disabled.filter(item => item !== name),
+    unattendedWrites: settings.unattendedWrites.filter(item => item !== name)
+  });
+  setMcpSecrets(name, {});
   return true;
 }
 
-/** Names that ship with Alpha and cannot be deleted, only shadowed. */
+/** Names that ship with Alpha; they cannot be deleted or replaced from the catalog. */
 export function builtinServerNames(): string[] {
   return Object.keys(BUILTIN_SERVERS);
 }

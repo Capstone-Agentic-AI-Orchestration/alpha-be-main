@@ -1021,8 +1021,6 @@ async function runCliTurnOnce(options: CliTurnOptions): Promise<CliTurnResult> {
     options.projectRoots,
     options.projectFolder,
     options.taskScope,
-    undefined,
-    false,
     options.boardScope,
     options.readLogPath
   );

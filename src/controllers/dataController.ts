@@ -22,6 +22,7 @@ import { relayToCloud } from './cloudRelay.js';
 import { reposForProject } from '../services/githubIssueMapping.js';
 import { GitHubApiError } from '../services/githubApi.js';
 import { agentValidationError } from './agentValidation.js';
+import { agentPermissionServers } from '../services/mcpConfigService.js';
 import { checkWorkspace } from './workspaceValidation.js';
 import {
   BindingError,
@@ -1070,6 +1071,18 @@ dataRouter.delete('/agents/:id/share', route(async (req: Request, res: Response)
   res.json(withFileOverlay(agent));
 }));
 
+/**
+ * An agent stores only Alpha's built-in permissions (`alpha-github`,
+ * `alpha-hosting`). MCP servers come from each computer's catalog for every
+ * agent, so a per-agent grant to one is dropped rather than kept as a promise
+ * nothing reads.
+ */
+function keepPermissionServers(body: any): void {
+  if (body && 'mcpServers' in body) {
+    body.mcpServers = agentPermissionServers(Array.isArray(body.mcpServers) ? body.mcpServers : []);
+  }
+}
+
 dataRouter.post('/agents', route(async (req: Request, res: Response) => {
   if (!requireWorkspaceCapability(req, res, 'agent.manage')) return;
   /**
@@ -1082,6 +1095,7 @@ dataRouter.post('/agents', route(async (req: Request, res: Response) => {
   if (!req.body?.owner || req.body.owner === 'You') req.body.owner = req.workspace!.userId;
   const error = agentValidationError(req.body, { partial: false });
   if (error) return res.status(400).json({ error });
+  keepPermissionServers(req.body);
 
   const agent = await agentStore().create(req.workspace!.workspaceId, req.body);
   workspaceRegistry.bind('agents', agent.id, req.workspace!.workspaceId);
@@ -1096,6 +1110,7 @@ dataRouter.put('/agents/:id', route(async (req: Request, res: Response) => {
   // cleared — and must not be validated as if they had been sent empty.
   const error = agentValidationError(req.body, { partial: true });
   if (error) return res.status(400).json({ error });
+  keepPermissionServers(req.body);
   // Alpha's official agents run the orchestration, so none of them can be archived.
   if (req.body?.isArchived === true && (await agentStore().get(req.workspace!.workspaceId, req.params.id))?.templateKey) {
     return res.status(409).json({ error: 'Alpha\'s official agents can\'t be archived.' });

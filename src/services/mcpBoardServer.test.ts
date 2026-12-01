@@ -33,7 +33,7 @@ const scope = (role: string) => ({
 });
 
 function boardEnv(mcp: any, runId: string, board?: unknown) {
-  const res = mcp.writeRunMcpConfig(runId, ['alpha-board'], {}, path.join(tmp, 'workspace'), 'read', undefined, undefined, undefined, undefined, undefined, false, board);
+  const res = mcp.writeRunMcpConfig(runId, ['alpha-board'], {}, path.join(tmp, 'workspace'), 'read', undefined, undefined, undefined, undefined, board);
   if (!res.configPath) return null;
   return JSON.parse(fs.readFileSync(res.configPath, 'utf8')).mcpServers['alpha-board']?.env ?? null;
 }

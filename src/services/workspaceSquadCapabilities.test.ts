@@ -25,11 +25,11 @@ describe('workspace squad management capabilities', () => {
     expect(workspaceRegistry.can('dev', 'squad.manage')).toBe(true);
   });
 
-  it('gives project managers exactly the agent rights a developer has, and no MCP catalog writes', () => {
-    // A workspace MCP server is a command every member's desktop launches: adding one stays admin-only.
-    for (const role of ['dev', 'pm', 'client'] as const) expect(workspaceRegistry.can(role, 'mcp.manage')).toBe(false);
-    expect(workspaceRegistry.can('admin', 'mcp.manage')).toBe(true);
-    for (const capability of ['agent.run', 'agent.manage', 'squad.run', 'squad.manage', 'mcp.read', 'mcp.execute', 'chat.read', 'chat.write'] as const) {
+  it('gives project managers exactly the agent rights a developer has, including their own MCP catalog', () => {
+    // MCP servers are configured per desktop, so everyone who runs agents manages their own; clients never do.
+    for (const role of ['dev', 'pm', 'admin'] as const) expect(workspaceRegistry.can(role, 'mcp.manage')).toBe(true);
+    expect(workspaceRegistry.can('client', 'mcp.manage')).toBe(false);
+    for (const capability of ['agent.run', 'agent.manage', 'squad.run', 'squad.manage', 'mcp.read', 'mcp.manage', 'mcp.execute', 'chat.read', 'chat.write'] as const) {
       expect(workspaceRegistry.can('pm', capability)).toBe(workspaceRegistry.can('dev', capability));
     }
   });
