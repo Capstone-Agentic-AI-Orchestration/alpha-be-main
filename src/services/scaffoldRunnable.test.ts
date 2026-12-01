@@ -79,6 +79,13 @@ describe('web stacks', () => {
     expect(scripts.start).not.toMatch(/^node\s/);
   });
 
+  it.each(['nodejs', 'nestjs'] as const)('%s develops with a runner that resolves its NodeNext imports', stack => {
+    // Sources import './app.js'; ts-node could not map that to app.ts, so npm run dev failed.
+    const { scripts, devDependencies } = pkg(stack);
+    expect(scripts.dev).not.toMatch(/\bts-node\b/);
+    if (/\btsx\b/.test(scripts.dev)) expect(devDependencies).toHaveProperty('tsx');
+  });
+
   it('react mounts its component', () => {
     const files = buildProjectScaffold({ serviceName: 'Demo App', stack: 'react' });
     const main = files.find(f => f.path === 'src/main.tsx');
