@@ -444,7 +444,8 @@ export class ClientProjectStages {
       throw new TicketWorkflowError(409, 'uat_build_changed', 'A newer UAT build is ready. Share the current preview first, then try again.');
     }
     const { repository, deploymentId, commitSha, url } = build.frontend;
-    return { repository, branch: 'uat', deploymentId, commitSha, url, verifiedAt: build.verifiedAt };
+    const backends = build.backends.map(part => ({ repository: part.repository, deploymentId: part.deploymentId, commitSha: part.commitSha, url: part.url }));
+    return { repository, branch: 'uat', deploymentId, commitSha, url, verifiedAt: build.verifiedAt, backends };
   }
 
   /** Round `round`, locked, when its status is one of `statuses`; otherwise a stage mismatch. */

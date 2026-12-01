@@ -7,6 +7,8 @@ import { newTicketWorkflow } from '../ticketing/workflow.js';
 import { PostgresClientProjectPortal } from './clientProjectPortal.js';
 import { ClientProjectConversation } from './clientProjectConversation.js';
 import { ClientProjectStages } from './clientProjectStages.js';
+import { pinnedBuildHash } from '../store/clientProjectStageStore.js';
+import { contentHash } from './projectStageRules.js';
 
 export const client: TicketSubject = { kind: 'client', userId: 'client-a', sessionId: 'a'.repeat(64) };
 export const other: TicketSubject = { kind: 'client', userId: 'client-b', sessionId: 'b'.repeat(64) };
@@ -21,8 +23,11 @@ let op = 0;
 const cmd = (extra: Record<string, unknown> = {}) => ({ schemaVersion: 1, operationId: `op-${++op}`, ...extra });
 /** The project's current verified UAT deployment, as the hosting provider reports it. */
 let uat = { url: 'https://project-a-dpl1.vercel.app', deploymentId: 'dpl_1', commitSha: 'a'.repeat(40) };
+/** The project's live UAT API deployments (none: a frontend-only project). */
+let api: Array<{ url: string; deploymentId: string; commitSha: string }> = [];
 const builds = {
-  resolve: async () => ({ frontend: { repository: 'org/project-a', branch: 'uat' as const, ...uat }, backends: [],
+  resolve: async () => ({ frontend: { repository: 'org/project-a', branch: 'uat' as const, ...uat },
+    backends: api.map(part => ({ repository: 'org/project-a-api', branch: 'uat' as const, ...part })),
     verifiedAt: '2026-12-01T00:00:00.000Z', embeddable: true, reason: null }),
 };
 /** The PM shares the current UAT build as the project's preview. */
@@ -63,6 +68,7 @@ beforeEach(async () => {
   }
   await ticket('t-1', 'client-a');
   uat = { url: 'https://project-a-dpl1.vercel.app', deploymentId: 'dpl_1', commitSha: 'a'.repeat(40) };
+  api = [];
   await sharePreview();
 });
 
@@ -112,6 +118,29 @@ describe('project stages: POC', () => {
     expect(approved.stage.nextAction).toMatchObject({ who: 'pm', kind: 'start_development' });
     const events = (await conversation.timeline(target, pm, 'client-a')).items.filter(item => item.kind === 'stage_event');
     expect(events.at(-1)?.stage).toMatchObject({ action: 'poc_approved', number: 5, name: 'Juan Dela Cruz' });
+  });
+
+  it('records the UAT API deployment each mockup was shared with, and approval covers it', async () => {
+    api = [{ url: 'https://project-a-api-uat.onrender.com', deploymentId: 'dep_1', commitSha: 'c'.repeat(40) }];
+    const first = (await stages.publishPoc(target, pm, cmd(), 'client-a')).stage.pocMockups[0]!;
+    expect(first.build.backends).toEqual([
+      { repository: 'org/project-a-api', deploymentId: 'dep_1', commitSha: 'c'.repeat(40), url: 'https://project-a-api-uat.onrender.com' }]);
+
+    // Same frontend, newer API: a new version with a different hash.
+    api = [{ ...api[0]!, deploymentId: 'dep_2', commitSha: 'd'.repeat(40) }];
+    await stages.requestPocChanges(target, client, first.id, cmd({ note: 'Fix the totals' }));
+    const second = (await stages.publishPoc(target, pm, cmd(), 'client-a')).stage.pocMockups[0]!;
+    expect(second.build.backends?.[0]).toMatchObject({ deploymentId: 'dep_2', commitSha: 'd'.repeat(40) });
+    expect(second.build.deploymentId).toBe('dpl_1');
+    expect(pinnedBuildHash(second.build, { number: 2, note: '' })).toBe(second.buildHash);
+    expect(pinnedBuildHash({ ...second.build, backends: first.build.backends }, { number: 2, note: '' })).not.toBe(second.buildHash);
+  });
+
+  it('hashes a build pinned before backends were recorded as it always did', () => {
+    const legacy = { repository: 'org/project-a', branch: 'uat' as const, deploymentId: 'dpl_1', commitSha: 'a'.repeat(40),
+      url: 'https://project-a-dpl1.vercel.app', verifiedAt: '2026-12-01T00:00:00.000Z' };
+    expect(pinnedBuildHash(legacy, { number: 1, note: '' })).toBe(contentHash({
+      build: { repository: legacy.repository, deploymentId: legacy.deploymentId, commitSha: legacy.commitSha, url: legacy.url }, number: 1, note: '' }));
   });
 
   it('lets only the PM start development, once, after the client approves a mockup, with three rounds', async () => {
