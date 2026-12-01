@@ -79,6 +79,19 @@ describe('runtimeDiscovery', () => {
       expect(findOpenCode()).toBeTruthy();
     });
 
+    const macOnly = it.skipIf(process.platform !== 'darwin');
+    macOnly('finds the Codex CLI nested in the ChatGPT macOS app bundle', () => {
+      delete process.env.CODEX_PATH;
+      process.env.PATH = '';
+      const bundledCodex = path.join(
+        '/Applications', 'ChatGPT.app', 'Contents', 'Resources', 'codex-cli',
+        'CodexCLI.app', 'Contents', 'MacOS', 'codex'
+      );
+      vi.spyOn(fs, 'existsSync').mockImplementation(file => String(file) === bundledCodex);
+
+      expect(findCodex()).toBe(bundledCodex);
+    });
+
     it('falls back to the CLI command when only the Gemini desktop GUI exists', () => {
       delete process.env.GEMINI_PATH;
       process.env.PATH = '';
