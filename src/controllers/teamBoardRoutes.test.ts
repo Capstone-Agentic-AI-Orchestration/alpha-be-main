@@ -377,6 +377,20 @@ describe('incremental board reads on a team desktop', () => {
     expect(svc.getBoardSyncCursor('ws-default')).toBeNull();
   });
 
+  it('asks a desktop whose cursor was issued under the previous sync version to start over', async () => {
+    const { app, svc } = await startApi();
+
+    const page = await call(app, 'POST', '/api/board/changes', {
+      cursor: { workspaceId: 'ws-default', epoch: BOARD_SYNC_EPOCH - 1, value: '1' },
+      limit: 10
+    });
+
+    expect(page.status).toBe(200);
+    expect(page.body).toMatchObject({ resetRequired: true, changes: [] });
+    expect(boardChangeCalls.some(([name]) => name === 'readAfter')).toBe(false);
+    expect(svc.getBoardSyncCursor('ws-default')).toBeNull();
+  });
+
   it('uses the signed-in board source for bootstrap and catch-up pages', async () => {
     const { app, svc } = await startApi();
     const info = vi.spyOn(console, 'info').mockImplementation(() => {});

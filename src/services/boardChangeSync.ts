@@ -23,8 +23,12 @@ export interface BoardCursor {
  *
  * 2: desktop delta pages dropped projects created on the web, because the visible
  *    set came from the desktop's own SQLite copy, which did not have them yet.
+ * 3: a desktop that updated kept its saved cursor and only asked for changes after it,
+ *    so the full pull that renumbers a leftover card holding a team task's number (and
+ *    brings the team's card in) never ran on it. Raising the version makes every desktop
+ *    take one full pull the first time it syncs after updating.
  */
-export const BOARD_SYNC_EPOCH = 2;
+export const BOARD_SYNC_EPOCH = 3;
 
 /** A cursor for this workspace, issued under the current sync version. */
 export function boardCursor(workspaceId: string, value: string): BoardCursor {
