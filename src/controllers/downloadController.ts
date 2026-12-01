@@ -38,10 +38,20 @@ interface Release {
   assets: ReleaseAsset[];
 }
 
-/** The Windows installer, which is what a person downloading this wants. */
-const installerOf = (release: Release): ReleaseAsset | undefined =>
-  release.assets.find(asset => /\.exe$/i.test(asset.name) && !/portable/i.test(asset.name))
-  ?? release.assets.find(asset => /\.exe$/i.test(asset.name));
+type DesktopPlatform = 'windows' | 'macos';
+
+const requestedPlatform = (req: Request): DesktopPlatform =>
+  req.query.platform === 'macos' ? 'macos' : 'windows';
+
+/** The native installer disk image or Windows setup executable. */
+const installerOf = (release: Release, platform: DesktopPlatform): ReleaseAsset | undefined => {
+  if (platform === 'macos') {
+    return release.assets.find(asset => /\.dmg$/i.test(asset.name) && /universal/i.test(asset.name))
+      ?? release.assets.find(asset => /\.dmg$/i.test(asset.name));
+  }
+  return release.assets.find(asset => /\.exe$/i.test(asset.name) && !/portable/i.test(asset.name))
+    ?? release.assets.find(asset => /\.exe$/i.test(asset.name));
+};
 
 downloadRouter.get(
   '/download/desktop',
@@ -68,10 +78,13 @@ downloadRouter.get(
       return;
     }
 
-    const installer = installerOf(release);
+    const platform = requestedPlatform(req);
+    const installer = installerOf(release, platform);
     if (!installer) {
       res.status(404).json({
-        error: `Release ${release.tag_name} has no Windows installer attached.`
+        error: platform === 'macos'
+          ? `Release ${release.tag_name} has no macOS disk image attached.`
+          : `Release ${release.tag_name} has no Windows installer attached.`
       });
       return;
     }
@@ -120,10 +133,11 @@ downloadRouter.get(
     }
     try {
       const release = await githubApi().get<Release>(`/repos/${ALPHA_DESKTOP_REPO}/releases/latest`);
+      const platform = requestedPlatform(_req);
       res.json({
         version: release.tag_name,
         name: release.name ?? release.tag_name,
-        available: Boolean(installerOf(release))
+        available: Boolean(installerOf(release, platform))
       });
     } catch {
       res.json({ version: null, available: false });
