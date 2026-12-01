@@ -249,7 +249,9 @@ function buildPackageJson(packageName: string, stack: CanonicalStack, styling: S
       // separate production build step yet -- but a host that runs
       // `npm run start:prod` (as most Nest deploy guides assume) finds it.
       'start:prod': 'node dist/main.js',
-      dev: 'ts-node src/main.ts',
+      // Built, then run: the sources import './app.module.js' (NodeNext), which ts-node cannot
+      // resolve, and tsx drops the decorator metadata Nest injects by.
+      dev: 'tsc -p tsconfig.build.json && node dist/main.js',
       test: 'jest',
       'test:cov': COVERAGE_SCRIPT,
       typecheck: 'tsc --noEmit',
@@ -259,7 +261,9 @@ function buildPackageJson(packageName: string, stack: CanonicalStack, styling: S
     scripts = {
       build: 'tsc -p tsconfig.build.json',
       start: 'node dist/index.js',
-      dev: 'ts-node src/index.ts',
+      // tsx maps the sources' './app.js' imports (NodeNext) to the .ts files; ts-node did not, so
+      // npm run dev failed with "Cannot find module './app.js'".
+      dev: 'tsx watch src/index.ts',
       test: 'jest',
       'test:cov': COVERAGE_SCRIPT,
       typecheck: 'tsc --noEmit',
@@ -317,6 +321,7 @@ function buildPackageJson(packageName: string, stack: CanonicalStack, styling: S
   }
 
   if (stack === 'nodejs') {
+    pkg.devDependencies['tsx'] = '^4.19.2';
     // A plain `nodejs` stack used to compile to a command-line program with
     // nothing listening on a port -- unrunnable as an API, and unhostable on
     // Render, which health-checks over HTTP. Express is the least surprising
