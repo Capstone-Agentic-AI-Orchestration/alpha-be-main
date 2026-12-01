@@ -34,11 +34,24 @@ export interface ContractView {
  * A verified UAT build, pinned to one deployment: what a POC mockup, a feedback
  * round or the final delivery showed the client. The URL is the deployment's
  * own address, so it keeps showing exactly this build.
+ *
+ * `backends` records the UAT API deployments that were live when the build was
+ * pinned (empty for a frontend-only project). The frontend keeps calling the
+ * live API service, so this is the record of which API build the client saw,
+ * not a frozen copy. Builds pinned before backends were recorded have none.
  */
-export interface PinnedBuild { repository: string; branch: 'uat'; deploymentId: string; commitSha: string; url: string; verifiedAt: string }
-/** The hash a client's approval or acceptance is checked against. */
+export interface PinnedBuild {
+  repository: string; branch: 'uat'; deploymentId: string; commitSha: string; url: string; verifiedAt: string;
+  backends?: PinnedBackend[];
+}
+export interface PinnedBackend { repository: string; deploymentId: string; commitSha: string; url: string }
+/**
+ * The hash a client's approval or acceptance is checked against. It covers the
+ * backends when they were recorded; a build pinned before that hashes as it always did.
+ */
 export function pinnedBuildHash(build: PinnedBuild, extra: Record<string, unknown> = {}): string {
-  return contentHash({ build: { repository: build.repository, deploymentId: build.deploymentId, commitSha: build.commitSha, url: build.url }, ...extra });
+  const backends = build.backends?.map(({ repository, deploymentId, commitSha, url }) => ({ repository, deploymentId, commitSha, url }));
+  return contentHash({ build: { repository: build.repository, deploymentId: build.deploymentId, commitSha: build.commitSha, url: build.url, backends }, ...extra });
 }
 export interface PocMockupView {
   id: string; number: number; status: PocStatus; note: string; build: PinnedBuild; buildHash: string;
