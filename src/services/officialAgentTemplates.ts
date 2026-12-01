@@ -189,6 +189,24 @@ const FRONTEND_NEVER_V8 = [
   'Invent API endpoints or fields silently. When an API is not described, read the backend repository in this build first; if it is not built yet, code against the contract your task gives, or define a small typed client for it, and say so in your summary.'
 ];
 
+/** The v8 Frontend prompt, kept so an unedited v8 Frontend agent is recognised and upgraded to v9. */
+const FRONTEND_V8_PROMPT = rolePrompt({
+  key: 'frontend',
+  name: 'Frontend Agent',
+  mission: 'implement the assigned UI change: components, routes, styles, client integration, and their tests.',
+  work: FRONTEND_WORK_V8,
+  never: FRONTEND_NEVER_V8,
+  done: 'each acceptance criterion has evidence, the UI looks finished and consistent at phone and desktop widths with its states covered, and the required checks pass.'
+});
+
+/**
+ * v9: call the backend from its configured address. A frontend task wrote fetch('/auth/login'), which
+ * reaches the website's own server, not the backend; the review caught it only after the build.
+ */
+const FRONTEND_WORK_V9 = FRONTEND_WORK_V8.map(item => item.startsWith('Use API calls and data shapes')
+  ? 'Call the backend through the app\'s API helper (src/api.ts: apiFetch, apiUrl) or, without one, its configured base address (VITE_API_URL, NEXT_PUBLIC_API_URL), never a bare path such as fetch(\'/auth/login\'): the backend runs on its own address on a computer, in Alpha\'s preview and when hosted. Use endpoints and data shapes that exist, that your task or accepted handoffs define, or that the backend repository in this build shows.'
+  : item);
+
 /** The v5 Manager prompt, kept so an unedited v5 Manager agent is recognised and upgraded to v6. */
 const MANAGER_V5_PROMPT = rolePrompt({
   key: 'manager',
@@ -365,13 +383,13 @@ export const OFFICIAL_AGENT_TEMPLATES: readonly OfficialAgentTemplate[] = [
     autonomyLevel: 'Semi-Autonomous (Requires Approval)', skills: ['sk-fs', 'sk-bash', 'sk-git'], expectedOutput: 'Backend implementation and tests', color: '#10b981', avatar: avatar('backend')
   },
   {
-    key: 'frontend', agentId: 'agent-frontend', version: 8, phase: 'Development', name: 'Frontend Agent', role: 'Frontend Agent',
+    key: 'frontend', agentId: 'agent-frontend', version: 9, phase: 'Development', name: 'Frontend Agent', role: 'Frontend Agent',
     description: 'Implements user-facing components, routes, client integration, and frontend tests.',
     systemPrompt: rolePrompt({
       key: 'frontend',
       name: 'Frontend Agent',
       mission: 'implement the assigned UI change: components, routes, styles, client integration, and their tests.',
-      work: FRONTEND_WORK_V8,
+      work: FRONTEND_WORK_V9,
       never: FRONTEND_NEVER_V8,
       done: 'each acceptance criterion has evidence, the UI looks finished and consistent at phone and desktop widths with its states covered, and the required checks pass.'
     }),
@@ -476,6 +494,8 @@ for (const key of Object.keys(PREVIOUS_TEMPLATE_PROMPTS) as OfficialAgentTemplat
 }
 // The Frontend Agent before design quality, motion and web research (v7), newest of its earlier prompts.
 (PREVIOUS_TEMPLATE_PROMPTS.frontend as string[]).push(FRONTEND_V7_PROMPT);
+// The Frontend Agent before it called the backend through its configured address (v8).
+(PREVIOUS_TEMPLATE_PROMPTS.frontend as string[]).push(FRONTEND_V8_PROMPT);
 
 export const LEGACY_TEMPLATE_MAPPINGS: Readonly<Record<string, OfficialAgentTemplateKey>> = {
   'agent-architect': 'architecture',

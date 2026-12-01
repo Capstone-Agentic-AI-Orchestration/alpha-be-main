@@ -326,9 +326,11 @@ function buildPackageJson(packageName: string, stack: CanonicalStack, styling: S
     // nothing listening on a port -- unrunnable as an API, and unhostable on
     // Render, which health-checks over HTTP. Express is the least surprising
     // choice for the stack labelled "Node.js API".
-    pkg.dependencies['express'] = '^4.21.2';
+    // Express 5: an error thrown in an async route reaches the error handler. Express 4 dropped it,
+    // which a review of a real build flagged on the first auth routes an agent wrote.
+    pkg.dependencies['express'] = '^5.1.0';
     pkg.dependencies['cors'] = '^2.8.5';
-    pkg.devDependencies['@types/express'] = '^4.17.21';
+    pkg.devDependencies['@types/express'] = '^5.0.3';
     pkg.devDependencies['@types/cors'] = '^2.8.17';
     pkg.devDependencies['supertest'] = '^7.1.0';
     pkg.devDependencies['@types/supertest'] = '^6.0.2';
@@ -483,9 +485,20 @@ function buildNodeApp(serviceName: string): string {
 
 function buildNodeIndex(): string {
   return [
+    "import type { ErrorRequestHandler } from 'express';",
+    '',
     "import { app, SERVICE_NAME } from './app.js';",
     '',
     'const port = Number(process.env.PORT) || 3000;',
+    '',
+    '// Added after every route in app.ts. Express 5 sends errors from async routes here, so a',
+    '// failure answers JSON the website can read instead of an HTML error page.',
+    'const jsonErrors: ErrorRequestHandler = (error, _req, res, next) => {',
+    '  if (res.headersSent) return next(error);',
+    '  console.error(error);',
+    "  res.status(500).json({ error: 'Internal server error' });",
+    '};',
+    'app.use(jsonErrors);',
     '',
     'app.listen(port, () => {',
     "  console.log(`${SERVICE_NAME} listening on port ${port}`);",
@@ -963,21 +976,106 @@ function buildViteMain(): string {
 function buildViteConfig(styling: ScaffoldStyling): string {
   const tailwind = styling === 'tailwind';
   return [
-    "import { defineConfig } from 'vite';",
+    "import { defineConfig, loadEnv } from 'vite';",
     "import react from '@vitejs/plugin-react';",
     ...(tailwind ? ["import tailwindcss from '@tailwindcss/vite';"] : []),
     '',
-    'export default defineConfig({',
-    tailwind ? '  plugins: [react(), tailwindcss()],' : '  plugins: [react()],',
-    '  server: {',
-    '    port: 5173,',
-    '    // Fail rather than silently taking the next port, so the URL printed',
-    '    // is the URL that works.',
-    '    strictPort: true',
-    '  },',
-    '  build: {',
-    "    outDir: 'dist'",
+    'export default defineConfig(({ mode }) => {',
+    '  // The backend address for src/api.ts: VITE_API_URL from .env or the environment.',
+    "  const env = loadEnv(mode, process.cwd(), 'VITE_');",
+    '  return {',
+    tailwind ? '    plugins: [react(), tailwindcss()],' : '    plugins: [react()],',
+    "    define: { __API_URL__: JSON.stringify(env.VITE_API_URL ?? '') },",
+    '    server: {',
+    '      port: 5173,',
+    '      // Fail rather than silently taking the next port, so the URL printed',
+    '      // is the URL that works.',
+    '      strictPort: true',
+    '    },',
+    '    build: {',
+    "      outDir: 'dist'",
+    '    }',
+    '  };',
+    '});',
+    ''
+  ].join('\n');
+}
+
+/**
+ * How the website calls its backend. Agents wrote `fetch('/auth/login')`, which reaches the website's
+ * own server, never the backend on its own address; a review caught it only after the build. With
+ * one helper in the scaffold, every call starts from the configured address. Vite fills
+ * `__API_URL__` in at build time (see vite.config.ts), so the file also runs under Jest, where
+ * `import.meta` cannot be compiled; Next inlines `NEXT_PUBLIC_API_URL` itself.
+ */
+function buildFrontendApi(stack: 'react' | 'nextjs'): string {
+  const base = stack === 'react'
+    ? ['declare const __API_URL__: string | undefined;', '', "const configured = typeof __API_URL__ === 'string' ? __API_URL__ : '';"]
+    : ["const configured = process.env.NEXT_PUBLIC_API_URL ?? '';"];
+  const variable = stack === 'react' ? 'VITE_API_URL' : 'NEXT_PUBLIC_API_URL';
+  return [
+    '/**',
+    ' * The backend this website talks to. Call it through apiFetch or apiUrl, never with a bare',
+    " * fetch('/path'): the backend runs on its own address (" + variable + ' in .env), on your',
+    " * computer, in Alpha's preview and when hosted.",
+    ' */',
+    ...base,
+    "export const API_URL = configured.replace(/\\/+$/, '');",
+    '',
+    "/** The full address of a backend path, such as apiUrl('/auth/login'). */",
+    'export function apiUrl(path: string): string {',
+    "  return API_URL + (path.startsWith('/') ? path : '/' + path);",
+    '}',
+    '',
+    '/** A backend response that was not successful, with its status and message. */',
+    'export class ApiError extends Error {',
+    '  constructor(readonly status: number, message: string) {',
+    '    super(message);',
+    "    this.name = 'ApiError';",
     '  }',
+    '}',
+    '',
+    '/** Calls the backend and returns its JSON reply. A failed response throws an ApiError. */',
+    'export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {',
+    '  const headers = new Headers(init.headers);',
+    "  if (init.body !== undefined && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');",
+    '  const response = await fetch(apiUrl(path), { ...init, headers });',
+    '  const text = await response.text();',
+    '  let body: unknown = text;',
+    '  try {',
+    '    body = text ? JSON.parse(text) : undefined;',
+    '  } catch {',
+    '    // Not JSON: keep the text.',
+    '  }',
+    '  if (!response.ok) {',
+    "    const message = body && typeof body === 'object' && 'error' in body ? String((body as { error: unknown }).error) : response.statusText;",
+    '    throw new ApiError(response.status, message || ' + "'Request failed'" + ');',
+    '  }',
+    '  return body as T;',
+    '}',
+    ''
+  ].join('\n');
+}
+
+function buildFrontendApiSpec(importPath: string): string {
+  return [
+    "import { apiFetch, apiUrl } from '" + importPath + "';",
+    '',
+    "describe('backend calls', () => {",
+    '  afterEach(() => jest.restoreAllMocks());',
+    '',
+    "  it('builds every address from the configured backend', () => {",
+    "    expect(apiUrl('/health')).toMatch(/\\/health$/);",
+    "    expect(apiUrl('health')).toBe(apiUrl('/health'));",
+    '  });',
+    '',
+    "  it('returns JSON and reports a failed response with its status and message', async () => {",
+    "    jest.spyOn(globalThis, 'fetch')",
+    "      .mockResolvedValueOnce(new Response(JSON.stringify({ status: 'ok' }), { status: 200 }))",
+    "      .mockResolvedValueOnce(new Response(JSON.stringify({ error: 'Email already used' }), { status: 409 }));",
+    "    await expect(apiFetch('/health')).resolves.toEqual({ status: 'ok' });",
+    "    await expect(apiFetch('/auth/signup', { method: 'POST', body: '{}' })).rejects.toMatchObject({ name: 'ApiError', status: 409, message: 'Email already used' });",
+    '  });',
     '});',
     ''
   ].join('\n');
@@ -1124,6 +1222,8 @@ function buildStandaloneScaffold(options: BuildScaffoldOptions): ScaffoldFile[] 
       { path: 'src/app/layout.tsx', content: buildNextLayout(serviceName) },
       { path: 'src/app/page.tsx', content: buildNextPage(serviceName, styling) },
       { path: 'src/app/globals.css', content: buildStylesheet(styling) },
+      { path: 'src/api.ts', content: buildFrontendApi('nextjs') },
+      { path: 'tests/unit/api.spec.ts', content: buildFrontendApiSpec('../../src/api') },
       { path: 'next.config.ts', content: buildNextConfig() },
       ...(styling === 'tailwind' ? [{ path: 'postcss.config.mjs', content: buildPostcssConfig() }] : [])
     );
@@ -1134,6 +1234,8 @@ function buildStandaloneScaffold(options: BuildScaffoldOptions): ScaffoldFile[] 
       { path: 'src/main.tsx', content: buildViteMain() },
       { path: 'src/App.tsx', content: buildReactApp(serviceName, styling) },
       { path: 'src/index.css', content: buildStylesheet(styling) },
+      { path: 'src/api.ts', content: buildFrontendApi('react') },
+      { path: 'tests/unit/api.spec.ts', content: buildFrontendApiSpec('../../src/api') },
       { path: 'tests/unit/App.spec.tsx', content: buildReactAppSpec(serviceName, '../../src/App') }
     );
   }
