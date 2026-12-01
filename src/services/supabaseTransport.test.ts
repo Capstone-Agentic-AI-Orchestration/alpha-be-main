@@ -18,6 +18,7 @@ afterEach(() => {
   delete process.env.SUPABASE_URL;
   delete process.env.SUPABASE_ANON_KEY;
   delete process.env.ALPHA_MODE;
+  delete process.env.ALPHA_PACKAGED;
   vi.doUnmock('@supabase/supabase-js');
   vi.resetModules();
 });
@@ -71,5 +72,21 @@ describe('a desktop whose team board client did not start', () => {
     const { supabaseService } = await import('./supabaseService.js');
 
     expect(supabaseService.connectionProblem()).toBeNull();
+  });
+
+  it('explains missing cloud database settings in a packaged desktop build', async () => {
+    delete process.env.SUPABASE_URL;
+    delete process.env.SUPABASE_ANON_KEY;
+    process.env.SUPABASE_URL = '';
+    process.env.SUPABASE_ANON_KEY = '';
+    process.env.ALPHA_PACKAGED = '1';
+    delete process.env.ALPHA_MODE;
+    vi.resetModules();
+    const { supabaseService } = await import('./supabaseService.js');
+
+    expect(supabaseService.sharesBoard()).toBe(false);
+    expect(supabaseService.connectionProblem()).toBe(
+      'This installed Alpha build is missing required cloud database settings: SUPABASE_URL, SUPABASE_ANON_KEY.'
+    );
   });
 });
