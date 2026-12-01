@@ -6,7 +6,8 @@ import {
   SUPABASE_URL,
   SUPABASE_ANON_KEY,
   ALPHA_CLOUD_API,
-  IS_CLOUD
+  IS_CLOUD,
+  IS_PACKAGED_DESKTOP
 } from '../config/env.js';
 import { logInfo, logError } from '../utils/logger.js';
 import { PrototypeRun, Issue, IssueComment, Agent, Squad, ChatMessage, ChatThread, Project, SquadRun } from '../models/index.js';
@@ -261,7 +262,15 @@ export class SupabaseService {
    * symptom was a Sync refused with a project manager's permission error.
    */
   connectionProblem(): string | null {
-    if (IS_CLOUD || this.isConfigured() || !(SUPABASE_URL && SUPABASE_ANON_KEY)) return null;
+    if (IS_CLOUD || this.isConfigured()) return null;
+    if (IS_PACKAGED_DESKTOP && !(SUPABASE_URL && SUPABASE_ANON_KEY)) {
+      const missing = [
+        !SUPABASE_URL && 'SUPABASE_URL',
+        !SUPABASE_ANON_KEY && 'SUPABASE_ANON_KEY'
+      ].filter(Boolean);
+      return `This installed Alpha build is missing required cloud database settings: ${missing.join(', ')}.`;
+    }
+    if (!(SUPABASE_URL && SUPABASE_ANON_KEY)) return null;
     return this.initError ?? 'The team board client did not start.';
   }
 
