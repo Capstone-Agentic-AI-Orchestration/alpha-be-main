@@ -95,6 +95,22 @@ describe('tasks side by side', () => {
     expect(launched(launch)).toEqual(['web-ui', 'api-routes']);
   });
 
+  it('picks both repositories\' reviews together, and holds build work while a review runs', () => {
+    const record = (id: string, kind: string, repository: string, status: string, dependsOn: string[] = []) =>
+      ({ id, kind, repository, status, dependsOn, required: true, revision: 1, attemptCount: 0 });
+    const tasks = [
+      record('web-ui', 'frontend', 'acme/web', 'accepted'), record('api-routes', 'backend', 'acme/api', 'accepted'),
+      record('web-review', 'review', 'acme/web', 'ready', ['web-ui', 'api-routes']), record('api-review', 'review', 'acme/api', 'ready', ['web-ui', 'api-routes']),
+      record('web-fix', 'frontend', 'acme/web', 'ready')
+    ];
+    const snapshot = (currentTaskId?: string) => ({ run: { repository: 'acme/web', currentTaskId, parallelTaskIds: [],
+      plan: { tasks: tasks.map(task => ({ id: task.id, required: true })) } }, tasks }) as unknown as OrchestrationSnapshot;
+    expect(dispatchableTasks(snapshot(), 2).map(task => task.id)).toEqual(['web-review', 'api-review']);
+    // A correction a review added waits until the running review settles.
+    tasks[2].status = 'running';
+    expect(dispatchableTasks(snapshot('web-review'), 2).map(task => task.id)).toEqual(['api-review']);
+  });
+
   it('finishes a rate-limited build one task at a time and runs the limited task again', async () => {
     const { orchestration, launch, snapshot } = await running(2);
     const limited = attemptFor(snapshot, 'web-ui');

@@ -11,7 +11,7 @@ import {
   type OrchestrationPlan,
   type OrchestrationTaskDefinition
 } from './orchestrationContract.js';
-import type { OrchestrationSnapshot, OrchestrationTaskRecord } from './orchestrationStateMachine.js';
+import { isActiveTask, type OrchestrationSnapshot, type OrchestrationTaskRecord } from './orchestrationStateMachine.js';
 import { checkRunPlan } from './orchestrationRunChecks.js';
 import { repositoryChecks } from './repositoryChecks.js';
 
@@ -95,7 +95,7 @@ export function buildOrchestrationReviewAmendment(
   reviewFindings: readonly OrchestrationReviewFinding[],
   eligibleAgents: readonly Pick<Agent, 'id' | 'role'>[]
 ): OrchestrationReviewAmendment {
-  if (reviewTask.kind !== 'review' || reviewTask.status !== 'submitted' || snapshot.run.currentTaskId !== reviewTask.id) {
+  if (reviewTask.kind !== 'review' || reviewTask.status !== 'submitted' || !isActiveTask(snapshot.run, reviewTask.id)) {
     throw new OrchestrationReviewPlanError('Only the active submitted review task can amend this plan.');
   }
 

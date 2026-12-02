@@ -23,21 +23,34 @@ export function dispatchableTasks(snapshot: OrchestrationSnapshot, maxConcurrent
   const byId = new Map(snapshot.tasks.map(task => [task.id, task]));
   const running = active.map(id => byId.get(id)).filter((task): task is OrchestrationTaskRecord => Boolean(task));
   if (running.some(task => !runsInParallel(task))) return [];
+  // Implementation tasks run beside implementation tasks, reviews beside reviews, never mixed:
+  // a review must see settled code, and its plan changes must not land under a running build task.
+  const runningClass = running.length ? parallelClass(running[0]) : undefined;
   const occupied = new Set(running.map(task => repositoryOf(snapshot, task)));
   const chosen: OrchestrationTaskRecord[] = [];
   for (const candidate of selectReadyTasks(snapshot.run.plan, snapshot.tasks)) {
     if (running.length + chosen.length >= maxConcurrentTasks) break;
     if (!running.length && !chosen.length && !runsInParallel(candidate)) return [candidate];
     if (!runsInParallel(candidate) || occupied.has(repositoryOf(snapshot, candidate))) continue;
+    const candidateClass = parallelClass(candidate);
+    if ((runningClass ?? parallelClass(chosen[0] ?? candidate)) !== candidateClass) continue;
     occupied.add(repositoryOf(snapshot, candidate));
     chosen.push(candidate);
   }
   return chosen;
 }
 
-/** Writes code in its own repository and cannot change the plan: safe beside other such tasks. */
+/**
+ * May run beside others of its class in other repositories: implementation tasks (each writes only
+ * its own repository), or reviews (read-only; a plan change from one is applied while the other
+ * keeps running, and a review overtaken by it is run again on the new plan).
+ */
 export function runsInParallel(task: Pick<OrchestrationTaskRecord, 'kind' | 'dependencyAudit'>): boolean {
-  return isImplementationTask(task.kind) && !task.dependencyAudit;
+  return !task.dependencyAudit && (isImplementationTask(task.kind) || task.kind === 'review');
+}
+
+function parallelClass(task: Pick<OrchestrationTaskRecord, 'kind'>): 'build' | 'review' {
+  return task.kind === 'review' ? 'review' : 'build';
 }
 
 /** A required task that stopped while others ran beside it; the build stops on it once they settle. */

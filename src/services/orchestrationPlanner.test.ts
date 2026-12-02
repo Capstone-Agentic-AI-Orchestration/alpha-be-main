@@ -132,6 +132,7 @@ describe('read-only orchestration planner', () => {
     expect(prompt).toContain('Make the review in each of their repositories depend on both tasks');
     expect(prompt).toContain('only when later work cannot be specified yet');
     expect(prompt).not.toContain('By default the frontend task goes first');
+    expect(prompt).toContain('do not make the whole frontend wait');
     expect(prompt).toContain('also return apiContract');
     expect(prompt).toContain('"apiContract"');
   });
