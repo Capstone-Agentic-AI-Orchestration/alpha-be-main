@@ -35,6 +35,7 @@ import { workspaceQueue } from './workspaceQueue.js';
 import { runQueuedVerification, shouldRunRepositoryVerification, verificationTargets, type VerificationResult } from './verificationService.js';
 import { reusableTaskChecks, sourceFingerprint, TASK_CHECKS_FILE } from './taskCheckRecord.js';
 import { describeRepositoryExecution } from './repositoryExecution.js';
+import { writeSharedApiContract } from './orchestrationApiContract.js';
 import { removeSiblingReadCopies, repositoryWorkspaceForTask, siblingReadRootsForTask, type SiblingReadCopy } from './orchestrationWorkspace.js';
 import { discardUncommittedByproducts, generatedLockfiles, leaveOutRunByproducts, workChangedSince } from './runByproducts.js';
 import { taskChangeBaseline } from './orchestrationCheckpoints.js';
@@ -775,6 +776,9 @@ export class RunnerService extends EventEmitter {
           throw new Error('Task worktree contains uncheckpointed changes. Reconcile the previous attempt before dispatching another task.');
         }
         ctx.orchestration.startingCommit = await getHeadCommit(cwd);
+        // After the clean check: the generated API contract is the one file Alpha adds before the specialist starts.
+        const contractSnapshot = sqliteService.getOrchestrationSnapshot?.(ctx.orchestration.orchestrationRunId);
+        if (contractSnapshot) writeSharedApiContract(contractSnapshot, ctx.orchestration.taskId, cwd);
         this.appendLog(runId, 'workspace', `Continuing on orchestration branch ${branchName}`);
       } else if (!ctx.squad || ctx.squad.order === 0) {
         // A pipeline repository (dev -> uat -> main): start from what the team
