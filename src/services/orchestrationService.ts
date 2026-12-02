@@ -19,6 +19,7 @@ import { readSubmittedReport } from './taskReportFile.js';
 export { parseAgentReport } from './orchestrationAgentReport.js';
 import { initialTaskRecords, selectNextReadyTask, allRequiredTasksAccepted, activeTaskIds, isActiveTask, type OrchestrationPublicationRecord, type OrchestrationSnapshot } from './orchestrationStateMachine.js';
 import { dispatchableTasks, stoppedRequiredTask } from './orchestrationParallelism.js';
+import { contractFileForTask } from './orchestrationApiContract.js';
 import { SQLiteService } from './sqliteService.js';
 import { agentProductPicture, storeProductPictureSource } from './productPictureSource.js';
 import { runWithWorkspace } from './workspaceContext.js';
@@ -186,6 +187,11 @@ export interface OrchestrationTaskPackage {
   reportSchemaVersion: number;
   goal: string;
   projectContext: string;
+  /**
+   * The generated API contract file in this task's repository (orchestrationApiContract.ts). An
+   * implementation task builds to it and must leave it unchanged; a review checks both sides use it.
+   */
+  sharedApiContract?: { path: string; role: 'build' | 'review' };
   /**
    * The team product picture (brief, board, chat requests, builds, recorded decisions, open
    * questions), read fresh when the task is dispatched, so a decision made during the build reaches
@@ -364,6 +370,8 @@ export class OrchestrationPlanError extends DomainRefusal {
 export class OrchestrationService {
   private readonly transitionQueues = new Map<string, Promise<unknown>>();
   private readonly planningMilestones = new Set<string>();
+  /** Builds that hit a provider rate limit with tasks side by side: they finish one task at a time. */
+  private readonly serialRuns = new Set<string>();
   private readonly publication: OrchestrationPublicationService;
 
   constructor(
@@ -1342,7 +1350,15 @@ export class OrchestrationService {
       // would discard their results, so keep it executing: a focused repair starts at once, and any
       // other failure stops new work until they settle (stopOnParallelFailure).
       const failedTask = failed.tasks.find(candidate => candidate.id === taskId);
-      return canAutomaticallyRepair && failedTask ? this.retryFailedTaskUnlocked(failed, failedTask, reason) : failed;
+      if (failedTask && RATE_LIMITED.test(reason) && attemptsUsed < AUTO_REPAIR_ATTEMPT_LIMIT) {
+        // The provider is out of capacity for two specialists at once: finish this build one task
+        // at a time, and run this task again once the others settle.
+        this.serialRuns.add(runKey(failed.run));
+        return this.retryFailedTaskUnlocked(failed, failedTask, reason);
+      }
+      if (canAutomaticallyRepair && failedTask) return this.retryFailedTaskUnlocked(failed, failedTask, reason);
+      await this.noticeStopAfterSiblings(failed, taskId, attemptId, issue);
+      return failed;
     }
     const repairAction = pauseWasRequested
       ? `The current specialist failed while a pause was pending. The work is preserved for review; inspect the failed checks before retrying.`
@@ -1367,6 +1383,37 @@ export class OrchestrationService {
     if (!canAutomaticallyRepair || !failedTask) return blocked;
 
     return this.retryFailedTaskUnlocked(blocked, failedTask, reason);
+  }
+
+  /** The live attempt of each task holding an execution slot (one in a serial build). */
+  private maxFor(snapshot: OrchestrationSnapshot): number {
+    return this.serialRuns.has(runKey(snapshot.run)) ? 1 : this.maxConcurrentTasks;
+  }
+
+  /**
+   * Say in the build's chat, as soon as it happens, that a task stopped while others run: they
+   * finish first, then the build stops for review. Cancelling the build stops them now.
+   */
+  private async noticeStopAfterSiblings(snapshot: OrchestrationSnapshot, taskId: string, attemptId: string, issue: string): Promise<void> {
+    try {
+      const binding = this.store.getOrchestrationChatBinding(snapshot.run.id);
+      if (!binding) return;
+      const id = `parallel-stop-${attemptId}`;
+      if (this.store.getChatMessages(binding.threadId).some(message => message.id === id)) return;
+      const task = snapshot.tasks.find(item => item.id === taskId);
+      const running = activeTaskIds(snapshot.run).map(active => snapshot.tasks.find(item => item.id === active)?.title ?? active);
+      const message = {
+        id, threadId: binding.threadId, senderType: 'agent' as const, senderName: 'Alpha Orchestrator',
+        content: `${task?.title ?? taskId} stopped: ${issue}. ${running.join(' and ')} ${running.length === 1 ? 'is' : 'are'} still running, so Alpha is letting ${running.length === 1 ? 'it' : 'them'} finish and starting nothing new; then the build stops for your review with every result kept. To stop now instead, cancel the build.`,
+        messageType: 'build_milestone' as const, orchestrationRunId: snapshot.run.id, timestamp: new Date().toISOString()
+      };
+      const { saveChatMessageAndShare } = await import('./chatWriteThrough.js');
+      saveChatMessageAndShare(message);
+      const { chatService } = await import('./chatService.js');
+      chatService.emit('chat_message', message);
+    } catch (error) {
+      logError(`${snapshot.run.id}: could not post the stopped-task notice:`, error instanceof Error ? error.message : String(error));
+    }
   }
 
   /** The live attempt of each task holding an execution slot (one in a serial build). */
@@ -1420,7 +1467,7 @@ export class OrchestrationService {
     if (snapshot.run.currentTaskId) {
       // Serial: one task at a time. Parallel: fill free slots beside the running tasks, never
       // while a pause waits for them to settle.
-      if (this.maxConcurrentTasks <= 1 || snapshot.run.pauseRequestedAt) return snapshot;
+      if (this.maxFor(snapshot) <= 1 || snapshot.run.pauseRequestedAt) return snapshot;
       return this.startBesideUnlocked(snapshot, actorId, now, retriedTaskId ? { taskId: retriedTaskId, startingCommit, reportCorrection, developerGuidance } : undefined);
     }
     try {
@@ -1429,7 +1476,7 @@ export class OrchestrationService {
       return this.store.transitionOrchestrationRun({ runId: snapshot.run.id, expectedRevision: snapshot.run.revision, nextStatus: 'blocked', actorId,
         reason: `Plan document could not be saved before dispatch: ${error instanceof Error ? error.message : 'Storage unavailable'}`, now });
     }
-    const parallel = this.maxConcurrentTasks > 1;
+    const parallel = this.maxFor(snapshot) > 1;
     const stopped = parallel ? stoppedRequiredTask(snapshot) : undefined;
     if (stopped) return this.stopOnParallelFailure(snapshot, stopped.id, actorId, now);
     if (snapshot.run.pauseRequestedAt) {
@@ -1443,7 +1490,7 @@ export class OrchestrationService {
         now
       });
     }
-    const candidates = parallel ? dispatchableTasks(snapshot, this.maxConcurrentTasks) : [];
+    const candidates = parallel ? dispatchableTasks(snapshot, this.maxFor(snapshot)) : [];
     const next = parallel
       ? candidates.find(task => task.id === retriedTaskId) ?? candidates[0]
       : selectNextReadyTask(snapshot.run.plan, snapshot.tasks);
@@ -1484,7 +1531,7 @@ export class OrchestrationService {
       if (current.run.status !== 'executing' || !current.run.currentTaskId || current.run.pauseRequestedAt) break;
       // A spent budget stops the build at the next serial handoff, once the running tasks settle.
       if (this.recoveryBudgetStop(current)) break;
-      const candidates = dispatchableTasks(current, this.maxConcurrentTasks).filter(task => !isActiveTask(current.run, task.id));
+      const candidates = dispatchableTasks(current, this.maxFor(current)).filter(task => !isActiveTask(current.run, task.id));
       const candidate = candidates.find(task => task.id === retry?.taskId) ?? candidates[0];
       if (!candidate) break;
       current = candidate.id === retry?.taskId
@@ -1588,7 +1635,7 @@ export class OrchestrationService {
       taskId: next.id,
       expectedTaskRevision: next.revision,
       attemptId,
-      maxConcurrentTasks: this.maxConcurrentTasks,
+      maxConcurrentTasks: this.maxFor(snapshot),
       startingCommit: prepared.startingCommit ?? startingCommit,
       personaHash: prepared.personaHash,
       modelProvider: prepared.modelProvider,
@@ -1644,7 +1691,7 @@ export class OrchestrationService {
       taskId: next.id,
       expectedTaskRevision: next.revision,
       attemptId,
-      maxConcurrentTasks: this.maxConcurrentTasks,
+      maxConcurrentTasks: this.maxFor(snapshot),
       startingCommit: baseCommit,
       contextManifest: { ...contextManifest, orchestrationPreparationFailed: true },
       actorId,
@@ -1991,6 +2038,7 @@ export class OrchestrationService {
       reportSchemaVersion: ORCHESTRATION_AGENT_REPORT_SCHEMA_VERSION,
       goal: snapshot.run.plan.goal,
       projectContext: snapshot.run.plan.projectContext ?? '',
+      ...sharedApiContractFor(snapshot, task),
       ...(productPicture ? { productPicture } : {}),
       ...(memory.text ? { repositoryMemory: memory.text, repositoryMemorySources: memory.sources } : {}),
       ...(snapshot.run.plan.chatSkillIds?.length ? { chatSkillIds: snapshot.run.plan.chatSkillIds } : {}),
@@ -2266,6 +2314,22 @@ export class OrchestrationService {
 }
 
 /** Preserve direct one-repository service integrations while product builds use saved per-repository workspaces. */
+/** A provider refusing for capacity (HTTP 429, rate or quota limits), not a code failure. */
+const RATE_LIMITED = /\b429\b|rate.?limit|too many requests|quota/i;
+
+const runKey = (run: { workspaceId: string; id: string }) => `${run.workspaceId}/${run.id}`;
+
+/** Where this task's repository keeps the generated API contract, and what the task does with it. */
+function sharedApiContractFor(snapshot: OrchestrationSnapshot, task: OrchestrationSnapshot['tasks'][number]): Pick<OrchestrationTaskPackage, 'sharedApiContract'> {
+  const contract = snapshot.run.plan.apiContract;
+  if (!contract) return {};
+  const buildPath = contractFileForTask(contract, task, snapshot.run.repository);
+  if (buildPath) return { sharedApiContract: { path: buildPath, role: 'build' } };
+  if (task.kind !== 'review') return {};
+  const file = contract.files.find(item => sameRepository(item.repository, task.repository ?? snapshot.run.repository));
+  return file ? { sharedApiContract: { path: file.path, role: 'review' } } : {};
+}
+
 function legacySingleRepositoryWorkspace(
   run: OrchestrationSnapshot['run'],
   repository: string

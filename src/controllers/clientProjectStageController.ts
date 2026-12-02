@@ -29,6 +29,8 @@ export function createPmProjectStageRouter(app: ClientProjectStages, relay = rel
   router.post(base + '/starting-stage', handle((req, subject, target, clientId) => app.setStartingStage(target, subject, req.body, clientId)));
   router.post(base + '/poc', handle((req, subject, target, clientId) => app.publishPoc(target, subject, req.body, clientId)));
   router.post(base + '/development/start', handle((req, subject, target, clientId) => app.startDevelopment(target, subject, req.body, clientId)));
+  router.get(base + '/sla/defaults', handle((_req, subject, target, clientId) => app.slaDefaults(target, subject, clientId)));
+  router.post(base + '/sla', handle((req, subject, target, clientId) => app.amendSla(target, subject, req.body, clientId)));
   router.post(base + '/rounds', handle((req, subject, target, clientId) => app.shareBuild(target, subject, req.body, clientId)));
   router.post(base + '/rounds/:roundId/classify', handle((req, subject, target, clientId) =>
     app.classifyRound(target, subject, req.params.roundId, req.body, clientId)));

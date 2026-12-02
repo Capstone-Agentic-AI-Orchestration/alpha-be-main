@@ -93,6 +93,7 @@ beforeEach(async () => {
   vi.doMock('./githubService.js', () => ({ githubService: {} }));
   vi.doMock('./verificationService.js', () => ({
     runVerification: verify,
+    runQueuedVerification: verify,
     shouldRunRepositoryVerification: (kind?: string, checks: readonly string[] = []) =>
       checks.length > 0 || !['requirements', 'architecture', 'audit', 'review', 'delivery'].includes(kind ?? '')
   }));

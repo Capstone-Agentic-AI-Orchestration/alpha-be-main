@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { workspaceRegistry } from './workspaceRegistry.js';
-import { availabilityPercent, availabilityPercentFromCounts, incidentTransition, isDeploymentInImportWindow } from './operationsLogic.js';
+import { availabilityPercent, availabilityPercentFromCounts, incidentTransition, isDeploymentInImportWindow, monitoredProjects } from './operationsLogic.js';
 
 describe('Operations Center access and probe calculations', () => {
   it('grants operations read and write only to workspace admins', () => {
@@ -34,5 +34,18 @@ describe('Operations Center access and probe calculations', () => {
     expect(isDeploymentInImportWindow(now - 30 * 24 * 60 * 60_000, now)).toBe(true);
     expect(isDeploymentInImportWindow(now - 31 * 24 * 60 * 60_000, now)).toBe(false);
     expect(isDeploymentInImportWindow(now + 60_000, now)).toBe(false);
+  });
+});
+
+describe('monitored projects', () => {
+  it('watches every project with a repository, whatever its old status says', () => {
+    const projects = [
+      { id: 'planned-hosted', status: 'planned', resources: [{ type: 'github_repo' }] },
+      { id: 'in-progress', status: 'in_progress', resources: [{ type: 'github_repo' }, { type: 'doc' }] },
+      { id: 'completed', status: 'completed', resources: [{ type: 'github_repo' }] },
+      { id: 'no-repo', status: 'in_progress', resources: [{ type: 'doc' }] },
+      { id: 'no-resources', status: 'planned', resources: null },
+    ];
+    expect(monitoredProjects(projects).map(project => project.id)).toEqual(['planned-hosted', 'in-progress', 'completed']);
   });
 });

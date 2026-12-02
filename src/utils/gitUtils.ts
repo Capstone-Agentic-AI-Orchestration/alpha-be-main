@@ -80,13 +80,15 @@ export async function keepRepositoryLineEndings(repositoryDir: string, worktreeD
   }
 }
 
-export async function addDetachedWorktree(repositoryDir: string, worktreeDir: string): Promise<void> {
+/** A detached worktree at HEAD, or at one commit (a read-only view of a repository's accepted state). */
+export async function addDetachedWorktree(repositoryDir: string, worktreeDir: string, commit = 'HEAD'): Promise<void> {
+  if (commit !== 'HEAD' && !/^[a-f0-9]{40,64}$/i.test(commit)) throw new Error('A detached worktree needs a full commit ID.');
   const destination = path.resolve(worktreeDir);
   if (fs.existsSync(destination)) {
     throw new Error(`The isolated build folder already exists: ${destination}`);
   }
   await fs.promises.mkdir(path.dirname(destination), { recursive: true });
-  await execFileAsync('git', [...REPOSITORY_LINE_ENDINGS, 'worktree', 'add', '--detach', destination, 'HEAD'], {
+  await execFileAsync('git', [...REPOSITORY_LINE_ENDINGS, 'worktree', 'add', '--detach', destination, commit], {
     cwd: repositoryDir,
     timeout: 120_000
   });
