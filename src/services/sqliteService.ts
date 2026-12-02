@@ -81,8 +81,11 @@ import {
   type OrchestrationEventRecord,
   type OrchestrationOutboxDeliveryRecord,
   type OrchestrationArtifactRecord,
-  type OrchestrationFindingRecord
+  type OrchestrationFindingRecord,
+  activeTaskIds,
+  isActiveTask
 } from './orchestrationStateMachine.js';
+import { dispatchableTasks } from './orchestrationParallelism.js';
 
 export type ChatSyncOperation = 'share_thread' | 'share_message' | 'delete_thread' | 'clear_messages';
 
@@ -170,6 +173,7 @@ function orchestrationRunFromRow(row: any, plan: OrchestrationPlan): Orchestrati
     status: row.status,
     revision: row.revision,
     currentTaskId: row.current_task_id ?? undefined,
+    parallelTaskIds: row.current_task_id ? parseJson<string[]>(row.parallel_task_ids_json, []) : [],
     pauseRequestedAt: row.pause_requested_at ?? undefined,
     pauseRequestedBy: row.pause_requested_by ?? undefined,
     stoppedReason: row.stopped_reason ?? undefined,
@@ -1221,8 +1225,12 @@ export class SQLiteService {
         FOREIGN KEY (workspace_id, run_id, task_id)
           REFERENCES orchestration_tasks(workspace_id, run_id, task_id) ON DELETE CASCADE
       );
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_orchestration_one_active_attempt
-        ON orchestration_attempts(workspace_id, run_id)
+      -- One live attempt per task. Builds may run tasks side by side (ALPHA_MAX_CONCURRENT_TASKS),
+      -- so the older one-per-build index is replaced; a serial build is still held to one task
+      -- by current_task_id in startOrchestrationAttempt.
+      DROP INDEX IF EXISTS idx_orchestration_one_active_attempt;
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_orchestration_one_active_attempt_per_task
+        ON orchestration_attempts(workspace_id, run_id, task_id)
         WHERE status IN ('starting', 'running', 'submitted', 'recovery_required');
 
       CREATE TABLE IF NOT EXISTS orchestration_artifacts (
@@ -1529,6 +1537,7 @@ export class SQLiteService {
       ['orchestration_runs', 'pause_requested_at TEXT'],
       ['orchestration_runs', 'pause_requested_by TEXT'],
       ['orchestration_runs', "repository_workspaces_json TEXT NOT NULL DEFAULT '[]'"],
+      ['orchestration_runs', "parallel_task_ids_json TEXT NOT NULL DEFAULT '[]'"],
       ['orchestration_tasks', "scope_json TEXT NOT NULL DEFAULT '{}'"],
       /**
        * Which squad run this run is a member's turn in, and where in the order.
@@ -3770,7 +3779,7 @@ export class SQLiteService {
         if (audit) this.db.prepare('UPDATE orchestration_findings SET correction_task_id = ? WHERE workspace_id = ? AND run_id = ? AND id = ?')
           .run(audit.id, workspaceId, input.runId, finding.id);
       }
-      this.db.prepare("UPDATE orchestration_runs SET plan_version = ?, workflow_version = ?, status = 'awaiting_plan_approval', revision = revision + 1, stopped_reason = NULL, current_task_id = NULL, pause_requested_at = NULL, pause_requested_by = NULL, updated_at = ? WHERE workspace_id = ? AND id = ?")
+      this.db.prepare("UPDATE orchestration_runs SET plan_version = ?, workflow_version = ?, status = 'awaiting_plan_approval', revision = revision + 1, stopped_reason = NULL, current_task_id = NULL, parallel_task_ids_json = '[]', pause_requested_at = NULL, pause_requested_by = NULL, updated_at = ? WHERE workspace_id = ? AND id = ?")
         .run(version, plan.schemaVersion, now, workspaceId, input.runId);
       this.ensureOrchestrationPlanDocuments(input.runId);
       this.appendOrchestrationEvent(input.runId, 'plan_amended', { planVersion: version, reason: 'Security audit evidence and capability', requiresApproval: true, addedTaskIds: additions.map(task => task.id) }, input.actorId, now);
@@ -3872,7 +3881,7 @@ export class SQLiteService {
       for (const definition of added) insert.run(workspaceId, input.runId, version, definition.id, definition.title, definition.description, definition.kind, definition.ownerAgentId,
         JSON.stringify(definition.dependsOn), JSON.stringify(definition.requirementIds), JSON.stringify(definition.acceptanceCriteria), JSON.stringify(definition.requiredChecks),
         JSON.stringify(definition.scope), definition.required ? 1 : 0, definition.dependsOn.every(id => accepted.has(id)) ? 'ready' : 'pending', 0, 0, now);
-      const resumed = this.db.prepare("UPDATE orchestration_runs SET plan_version = ?, status = 'executing', current_task_id = NULL, stopped_reason = NULL, revision = revision + 1, updated_at = ? WHERE workspace_id = ? AND id = ? AND status = 'blocked' AND revision = ? AND plan_version = ? AND current_task_id IS NULL")
+      const resumed = this.db.prepare("UPDATE orchestration_runs SET plan_version = ?, status = 'executing', current_task_id = NULL, parallel_task_ids_json = '[]', stopped_reason = NULL, revision = revision + 1, updated_at = ? WHERE workspace_id = ? AND id = ? AND status = 'blocked' AND revision = ? AND plan_version = ? AND current_task_id IS NULL")
         .run(version, now, workspaceId, input.runId, input.expectedRunRevision, input.expectedPlanVersion);
       if (resumed.changes !== 1) throw stale();
       this.appendOrchestrationEvent(input.runId, 'plan_amended', {
@@ -5033,9 +5042,9 @@ export class SQLiteService {
       const nextStoppedReason = input.clearStoppedReason
         ? null
         : input.reason === undefined ? (snapshot.run.stoppedReason ?? null) : input.reason;
-      const result = this.db.prepare('UPDATE orchestration_runs SET status = ?, revision = ?, stopped_reason = ?, current_task_id = CASE WHEN ? = 1 THEN NULL ELSE current_task_id END, pause_requested_at = CASE WHEN ? = 1 THEN NULL ELSE pause_requested_at END, pause_requested_by = CASE WHEN ? = 1 THEN NULL ELSE pause_requested_by END, updated_at = ? WHERE workspace_id = ? AND id = ? AND revision = ?')
+      const result = this.db.prepare('UPDATE orchestration_runs SET status = ?, revision = ?, stopped_reason = ?, current_task_id = CASE WHEN ? = 1 THEN NULL ELSE current_task_id END, parallel_task_ids_json = CASE WHEN ? = 1 THEN \'[]\' ELSE parallel_task_ids_json END, pause_requested_at = CASE WHEN ? = 1 THEN NULL ELSE pause_requested_at END, pause_requested_by = CASE WHEN ? = 1 THEN NULL ELSE pause_requested_by END, updated_at = ? WHERE workspace_id = ? AND id = ? AND revision = ?')
         .run(updated.status, updated.revision, nextStoppedReason,
-          input.clearCurrentTaskId ? 1 : 0, input.clearPauseRequest ? 1 : 0, input.clearPauseRequest ? 1 : 0, now,
+          input.clearCurrentTaskId ? 1 : 0, input.clearCurrentTaskId ? 1 : 0, input.clearPauseRequest ? 1 : 0, input.clearPauseRequest ? 1 : 0, now,
           workspaceId, input.runId, input.expectedRevision);
       if (result.changes !== 1) throw new Error('Build changed while its transition was being committed.');
       this.appendOrchestrationEvent(input.runId, `run_${updated.status}`, {
@@ -5107,10 +5116,13 @@ export class SQLiteService {
         throw new Error('An approved build cannot be cancelled while its pull request is being reconciled.');
       }
       if (['failed', 'cancelled'].includes(snapshot.run.status)) return;
-      const currentTask = snapshot.run.currentTaskId
-        ? snapshot.tasks.find(task => task.id === snapshot!.run.currentTaskId)
-        : undefined;
-      if (currentTask && !['accepted', 'failed', 'cancelled', 'superseded'].includes(currentTask.status)) {
+      // Every task holding a slot: one in a serial build, more when tasks run side by side.
+      const activeTasks = activeTaskIds(snapshot.run)
+        .map(id => snapshot!.tasks.find(task => task.id === id))
+        .filter((task): task is NonNullable<typeof task> => Boolean(task));
+      for (const activeTask of activeTasks) {
+        const currentTask = snapshot.tasks.find(task => task.id === activeTask.id)!;
+        if (['accepted', 'failed', 'cancelled', 'superseded'].includes(currentTask.status)) continue;
         const activeAttempt = [...snapshot.attempts].reverse().find(attempt =>
           attempt.taskId === currentTask.id && ['starting', 'running', 'submitted'].includes(attempt.status));
         if (activeAttempt) {
@@ -5125,7 +5137,7 @@ export class SQLiteService {
         });
       }
       for (const task of snapshot.tasks) {
-        if (task.id === currentTask?.id || !['pending', 'ready', 'blocked'].includes(task.status)) continue;
+        if (activeTasks.some(active => active.id === task.id) || !['pending', 'ready', 'blocked'].includes(task.status)) continue;
         snapshot = this.transitionOrchestrationTask({
           runId: input.runId, taskId: task.id, expectedRevision: task.revision,
           nextStatus: 'cancelled', actorId: input.actorId, reason, now
@@ -5153,10 +5165,11 @@ export class SQLiteService {
       let snapshot = this.getOrchestrationSnapshot(input.runId);
       if (!snapshot) throw new Error('Orchestration run not found.');
       if (['failed', 'cancelled', 'awaiting_approval', 'recovery_required'].includes(snapshot.run.status)) return;
-      const task = snapshot.run.currentTaskId
-        ? snapshot.tasks.find(item => item.id === snapshot!.run.currentTaskId)
-        : undefined;
-      if (task && ['running', 'submitted'].includes(task.status)) {
+      // Every task holding a slot is interrupted together: one in a serial build.
+      const interrupted = activeTaskIds(snapshot.run);
+      for (const taskId of interrupted) {
+        const task = snapshot.tasks.find(item => item.id === taskId);
+        if (!task || !['running', 'submitted'].includes(task.status)) continue;
         const activeAttempt = [...snapshot.attempts].reverse().find(attempt =>
           attempt.taskId === task.id && ['starting', 'running', 'submitted'].includes(attempt.status));
         if (activeAttempt) {
@@ -5173,7 +5186,7 @@ export class SQLiteService {
       this.transitionOrchestrationRun({
         runId: input.runId, expectedRevision: latest.run.revision,
         nextStatus, actorId: input.actorId ?? 'orchestrator', reason: input.reason,
-        clearCurrentTaskId: Boolean(task), now
+        clearCurrentTaskId: interrupted.length > 0, now
       });
     });
     recover();
@@ -5310,9 +5323,12 @@ export class SQLiteService {
         }
       }
 
-      if (['accepted', 'failed', 'blocked', 'cancelled'].includes(updated.status)) {
-        this.db.prepare('UPDATE orchestration_runs SET current_task_id = NULL, revision = revision + 1, updated_at = ? WHERE workspace_id = ? AND id = ? AND current_task_id = ?')
-          .run(now, workspaceId, input.runId, input.taskId);
+      if (['accepted', 'failed', 'blocked', 'cancelled'].includes(updated.status) && isActiveTask(snapshot.run, input.taskId)) {
+        // Free the task's slot. A task running beside it becomes currentTaskId, so currentTaskId
+        // stays set while anything runs; in a serial build this clears it as before.
+        const [nextCurrent, ...rest] = activeTaskIds(snapshot.run).filter(id => id !== input.taskId);
+        this.db.prepare('UPDATE orchestration_runs SET current_task_id = ?, parallel_task_ids_json = ?, revision = revision + 1, updated_at = ? WHERE workspace_id = ? AND id = ? AND current_task_id = ?')
+          .run(nextCurrent ?? null, JSON.stringify(rest), now, workspaceId, input.runId, snapshot.run.currentTaskId);
       }
     });
     transition();
@@ -5331,17 +5347,24 @@ export class SQLiteService {
     contextManifest: Record<string, unknown>;
     actorId?: string;
     now?: string;
+    /** Above 1, the task may start beside others that dispatchableTasks allows (ALPHA_MAX_CONCURRENT_TASKS). */
+    maxConcurrentTasks?: number;
   }): OrchestrationSnapshot {
     const workspaceId = this.workspaceId();
     const now = input.now ?? new Date().toISOString();
     const start = this.db.transaction(() => {
       const snapshot = this.getOrchestrationSnapshot(input.runId);
       if (!snapshot) throw new Error('Orchestration run not found.');
-      if (snapshot.run.status !== 'executing' || snapshot.run.currentTaskId) {
+      const parallel = (input.maxConcurrentTasks ?? 1) > 1;
+      if (snapshot.run.status !== 'executing' || (!parallel && snapshot.run.currentTaskId)) {
         throw new Error('The build is not ready to start another specialist task.');
       }
-      const selected = selectNextReadyTask(snapshot.run.plan, snapshot.tasks);
-      if (!selected || selected.id !== input.taskId) throw new Error('Only the next ready task can be dispatched.');
+      const selected = parallel
+        ? dispatchableTasks(snapshot, input.maxConcurrentTasks!).find(task => task.id === input.taskId)
+        : selectNextReadyTask(snapshot.run.plan, snapshot.tasks);
+      if (!selected || selected.id !== input.taskId) {
+        throw new Error(parallel ? 'This task cannot start beside the tasks already running.' : 'Only the next ready task can be dispatched.');
+      }
       const running = transitionTask(selected, 'running', input.expectedTaskRevision,
         new Set(snapshot.tasks.filter(task => task.status === 'accepted').map(task => task.id)), now);
       const update = this.db.prepare('UPDATE orchestration_tasks SET status = ?, revision = ?, attempt_count = ?, updated_at = ? WHERE workspace_id = ? AND run_id = ? AND task_id = ? AND status = ? AND revision = ?')
@@ -5352,8 +5375,11 @@ export class SQLiteService {
         .run(input.attemptId, workspaceId, input.runId, input.taskId, running.attemptCount,
           selected.ownerAgentId, input.startingCommit ?? null, input.personaHash ?? null,
           input.modelProvider ?? null, input.modelName ?? null, JSON.stringify(input.contextManifest), 'starting', now, now);
-      const runUpdate = this.db.prepare("UPDATE orchestration_runs SET current_task_id = ?, revision = revision + 1, updated_at = ? WHERE workspace_id = ? AND id = ? AND revision = ? AND current_task_id IS NULL AND status = 'executing'")
-        .run(input.taskId, now, workspaceId, input.runId, snapshot.run.revision);
+      const runUpdate = snapshot.run.currentTaskId
+        ? this.db.prepare("UPDATE orchestration_runs SET parallel_task_ids_json = ?, revision = revision + 1, updated_at = ? WHERE workspace_id = ? AND id = ? AND revision = ? AND current_task_id = ? AND status = 'executing'")
+          .run(JSON.stringify([...(snapshot.run.parallelTaskIds ?? []), input.taskId]), now, workspaceId, input.runId, snapshot.run.revision, snapshot.run.currentTaskId)
+        : this.db.prepare("UPDATE orchestration_runs SET current_task_id = ?, revision = revision + 1, updated_at = ? WHERE workspace_id = ? AND id = ? AND revision = ? AND current_task_id IS NULL AND status = 'executing'")
+          .run(input.taskId, now, workspaceId, input.runId, snapshot.run.revision);
       if (runUpdate.changes !== 1) throw new Error('Build changed before its specialist attempt could start.');
       this.appendOrchestrationEvent(input.runId, 'attempt_starting', {
         taskId: input.taskId,
@@ -5405,7 +5431,7 @@ export class SQLiteService {
     const now = input.now ?? new Date().toISOString();
     const fail = this.db.transaction(() => {
       const snapshot = this.getOrchestrationSnapshot(input.runId);
-      if (!snapshot || snapshot.run.status !== 'executing' || snapshot.run.currentTaskId !== input.taskId) {
+      if (!snapshot || snapshot.run.status !== 'executing' || !isActiveTask(snapshot.run, input.taskId)) {
         throw new Error('This task attempt is no longer eligible to change orchestration state.');
       }
       const attempt = this.db.prepare("SELECT status FROM orchestration_attempts WHERE workspace_id = ? AND run_id = ? AND task_id = ? AND id = ?")
@@ -5448,7 +5474,7 @@ export class SQLiteService {
     const now = input.now ?? new Date().toISOString();
     const cancel = this.db.transaction(() => {
       const snapshot = this.getOrchestrationSnapshot(input.runId);
-      if (!snapshot || snapshot.run.status !== 'executing' || snapshot.run.currentTaskId !== input.taskId) {
+      if (!snapshot || snapshot.run.status !== 'executing' || !isActiveTask(snapshot.run, input.taskId)) {
         throw new Error('This task attempt is no longer eligible to change orchestration state.');
       }
       const attempt = this.db.prepare("SELECT status FROM orchestration_attempts WHERE workspace_id = ? AND run_id = ? AND task_id = ? AND id = ?")
@@ -5502,7 +5528,7 @@ export class SQLiteService {
     const now = input.now ?? new Date().toISOString();
     const submit = this.db.transaction(() => {
       const snapshot = this.getOrchestrationSnapshot(input.runId);
-      if (!snapshot || snapshot.run.status !== 'executing' || snapshot.run.currentTaskId !== input.taskId) {
+      if (!snapshot || snapshot.run.status !== 'executing' || !isActiveTask(snapshot.run, input.taskId)) {
         throw new Error('This task attempt is no longer eligible to submit work.');
       }
       const attempt = this.db.prepare('SELECT status, attempt_number FROM orchestration_attempts WHERE workspace_id = ? AND run_id = ? AND task_id = ? AND id = ?')
@@ -5553,7 +5579,7 @@ export class SQLiteService {
     const now = input.now ?? new Date().toISOString();
     const accept = this.db.transaction(() => {
       const snapshot = this.getOrchestrationSnapshot(input.runId);
-      if (!snapshot || snapshot.run.status !== 'executing' || snapshot.run.currentTaskId !== input.taskId) {
+      if (!snapshot || snapshot.run.status !== 'executing' || !isActiveTask(snapshot.run, input.taskId)) {
         throw new Error('This task attempt is no longer eligible for acceptance.');
       }
       const attempt = this.db.prepare('SELECT status, result_json FROM orchestration_attempts WHERE workspace_id = ? AND run_id = ? AND task_id = ? AND id = ?')
@@ -5624,7 +5650,7 @@ export class SQLiteService {
       if (!snapshot) throw new Error('Orchestration run not found.');
       const existingAttempt = snapshot.attempts.find(attempt => attempt.id === input.attemptId);
       if (existingAttempt?.status === 'accepted') return;
-      if (snapshot.run.status !== 'executing' || snapshot.run.currentTaskId !== input.taskId ||
+      if (snapshot.run.status !== 'executing' || !isActiveTask(snapshot.run, input.taskId) ||
           snapshot.run.planVersion !== input.expectedPlanVersion) {
         throw new Error('This review is no longer eligible to accept or amend the plan.');
       }
@@ -5800,7 +5826,7 @@ export class SQLiteService {
           taskId: task.id, taskRevision: task.revision + 1, causeTaskId: input.taskId
         }, input.acceptedBy, now);
       }
-      const runChanged = this.db.prepare('UPDATE orchestration_runs SET plan_version = ?, current_task_id = NULL, revision = revision + 1, updated_at = ? WHERE workspace_id = ? AND id = ? AND status = \'executing\' AND current_task_id = ? AND plan_version = ? AND revision = ?')
+      const runChanged = this.db.prepare('UPDATE orchestration_runs SET plan_version = ?, current_task_id = NULL, parallel_task_ids_json = \'[]\', revision = revision + 1, updated_at = ? WHERE workspace_id = ? AND id = ? AND status = \'executing\' AND current_task_id = ? AND plan_version = ? AND revision = ?')
         .run(nextPlanVersion, now, workspaceId, input.runId, input.taskId, input.expectedPlanVersion, snapshot.run.revision);
       if (runChanged.changes !== 1) throw new Error('The build changed before the review result could be committed.');
       this.appendOrchestrationEvent(input.runId, 'task_accepted', {
@@ -5952,7 +5978,7 @@ export class SQLiteService {
         findingRows.run(randomUUID(), workspaceId, input.runId, finding.taskId, finding.sourceTaskId, finding.severity,
           finding.requirementId ?? null, finding.path ?? null, JSON.stringify(finding.evidence), 'open', finding.correctionTaskId, now);
       }
-      const runUpdate = this.db.prepare("UPDATE orchestration_runs SET plan_version = ?, status = 'executing', current_task_id = NULL, stopped_reason = NULL, revision = revision + 1, updated_at = ? WHERE workspace_id = ? AND id = ? AND status = ? AND revision = ? AND plan_version = ? AND current_task_id IS NULL")
+      const runUpdate = this.db.prepare("UPDATE orchestration_runs SET plan_version = ?, status = 'executing', current_task_id = NULL, parallel_task_ids_json = '[]', stopped_reason = NULL, revision = revision + 1, updated_at = ? WHERE workspace_id = ? AND id = ? AND status = ? AND revision = ? AND plan_version = ? AND current_task_id IS NULL")
         .run(nextPlanVersion, now, workspaceId, input.runId, fromStatus, input.expectedRunRevision, input.expectedPlanVersion);
       if (runUpdate.changes !== 1) throw new Error('The build changed before its final-validation correction plan could be saved.');
       this.appendOrchestrationEvent(input.runId, 'plan_amended', {
@@ -6015,7 +6041,7 @@ export class SQLiteService {
     if (!input.findings.length) throw new Error('A rejected submission must include at least one actionable finding.');
     const reject = this.db.transaction(() => {
       const snapshot = this.getOrchestrationSnapshot(input.runId);
-      if (!snapshot || snapshot.run.status !== 'executing' || snapshot.run.currentTaskId !== input.taskId) {
+      if (!snapshot || snapshot.run.status !== 'executing' || !isActiveTask(snapshot.run, input.taskId)) {
         throw new Error('This task attempt is no longer eligible for rejection.');
       }
       const attempt = this.db.prepare("SELECT status, result_json FROM orchestration_attempts WHERE workspace_id = ? AND run_id = ? AND task_id = ? AND id = ?")
@@ -6046,7 +6072,9 @@ export class SQLiteService {
           finding.requirementId ?? null, finding.path ?? null, JSON.stringify(finding.evidence), 'open', input.taskId, now);
       }
       const afterTask = this.getOrchestrationSnapshot(input.runId)!;
-      const blocked = this.transitionOrchestrationRun({
+      // With tasks still running beside it, keep the build executing so their results count; the
+      // build stops on this rejection once they settle, unless a repair starts first.
+      const blocked = afterTask.run.currentTaskId ? afterTask : this.transitionOrchestrationRun({
         runId: input.runId,
         expectedRevision: afterTask.run.revision,
         nextStatus: 'blocked',

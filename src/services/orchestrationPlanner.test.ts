@@ -117,6 +117,21 @@ describe('read-only orchestration planner', () => {
         'Generate and commit package-lock.json with project_generate_lockfile (no folder: the repository root); final Security verification fails without it.');
     } finally { fs.rmSync(directory, { recursive: true, force: true }); }
   });
+  it('keeps the frontend-first order for a shared API by default', async () => {
+    const turn = vi.fn(async (_options: CliTurnOptions) => response(plannedJson(plan)));
+    await new OrchestrationPlanner(turn).createPlan({ ...input });
+    expect(turn.mock.calls[0][0].prompt).toContain('By default the frontend task goes first');
+    expect(turn.mock.calls[0][0].prompt).not.toContain('neither task depends on the other');
+  });
+  it('plans a shared-contract feature as one plan with side-by-side tasks when contract-first planning is on', async () => {
+    const turn = vi.fn(async (_options: CliTurnOptions) => response(plannedJson(plan)));
+    await new OrchestrationPlanner(turn).createPlan({ ...input, buildSteps: [], contractFirstPlanning: true }).catch(() => undefined);
+    const prompt = turn.mock.calls[0][0].prompt;
+    expect(prompt).toContain('neither task depends on the other');
+    expect(prompt).toContain('Make the review in each of their repositories depend on both tasks');
+    expect(prompt).toContain('only when later work cannot be specified yet');
+    expect(prompt).not.toContain('By default the frontend task goes first');
+  });
   it('uses a dedicated planner contract even when a fallback specialist has conflicting instructions', async () => {
     const turn = vi.fn(async (_options: CliTurnOptions) => response(plannedJson(plan)));
     const result = await new OrchestrationPlanner(turn).createPlan({ ...input,

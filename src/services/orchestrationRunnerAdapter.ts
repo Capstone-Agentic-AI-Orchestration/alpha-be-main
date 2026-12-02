@@ -214,9 +214,13 @@ export class OrchestrationRunnerAdapter implements OrchestrationExecutor {
           throw new Error(`The existing orchestration worktree is on ${currentBranch}; expected ${branchName}. Preserve it for recovery.`);
         }
         if (!(await isGitWorkingTreeClean(workingDir))) {
-          // Dispatch happens only while no specialist is active, so these changes are the
-          // leftovers of a stopped attempt: save them aside and start from the checkpoint.
-          if (snapshot!.run.currentTaskId || snapshot!.attempts.some(attempt => ['starting', 'running', 'submitted'].includes(attempt.status))) {
+          // Dispatch happens only while no specialist is active in this repository (tasks side by
+          // side always use different ones), so these changes are the leftovers of a stopped
+          // attempt: save them aside and start from the checkpoint.
+          const sameRepository = (taskId: string) => normalizeRepository(snapshot!.tasks.find(task => task.id === taskId)?.repository ?? snapshot!.run.repository) === normalizeRepository(request.repository);
+          const besideRunningTasks = Boolean(snapshot!.run.currentTaskId);
+          if (snapshot!.attempts.some(attempt => ['starting', 'running', 'submitted'].includes(attempt.status) &&
+              (!besideRunningTasks || sameRepository(attempt.taskId)))) {
             throw new Error('The previous task left uncheckpointed changes. Preserve the worktree and reconcile those changes before dispatching another task.');
           }
           const previous = [...snapshot!.attempts].reverse().find(attempt => attempt.taskId === request.taskId);

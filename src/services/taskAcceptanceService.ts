@@ -14,7 +14,7 @@ import { runWithWorkspace } from './workspaceContext.js';
 import { SQLiteService } from './sqliteService.js';
 import { OrchestrationService } from './orchestrationService.js';
 import { buildFinalValidationAmendment, buildOrchestrationReviewAmendment, OrchestrationReviewPlanError } from './orchestrationReviewWorkflow.js';
-import type { OrchestrationAttemptRecord, OrchestrationSnapshot, OrchestrationTaskRecord } from './orchestrationStateMachine.js';
+import { isActiveTask, type OrchestrationAttemptRecord, type OrchestrationSnapshot, type OrchestrationTaskRecord } from './orchestrationStateMachine.js';
 import { repositoryWorkspaceForRun, repositoryWorkspaceForTask } from './orchestrationWorkspace.js';
 import { codeTaskAllowsPath } from '../utils/pathScope.js';
 import { buildTaskRequiredChecks, repositoryChecks } from './repositoryChecks.js';
@@ -224,7 +224,7 @@ export class TaskAcceptanceService {
         const attempt = latest?.attempts.find(item => item.id === input.attemptId);
         if (!latest || !task || !attempt) throw error;
         if (attempt.status === 'accepted') return { decision: 'accepted', snapshot: latest };
-        if (latest.run.status !== 'executing' || latest.run.currentTaskId !== task.id ||
+        if (latest.run.status !== 'executing' || !isActiveTask(latest.run, task.id) ||
             attempt.taskId !== task.id || attempt.status !== 'submitted') {
           return {
             decision: 'blocked', snapshot: latest,
@@ -251,7 +251,7 @@ export class TaskAcceptanceService {
       const attempt = snapshot?.attempts.find(item => item.id === input.attemptId);
       if (!snapshot || !task || !attempt) throw new Error('The submitted task or attempt is unavailable.');
       if (attempt.status === 'accepted') return { decision: 'accepted', snapshot };
-      if (snapshot.run.status !== 'executing' || snapshot.run.currentTaskId !== task.id || attempt.taskId !== task.id || attempt.status !== 'submitted') {
+      if (snapshot.run.status !== 'executing' || !isActiveTask(snapshot.run, task.id) || attempt.taskId !== task.id || attempt.status !== 'submitted') {
         return { decision: 'blocked', snapshot, reason: 'This submission is stale or no longer owns the active task.' };
       }
 
@@ -295,7 +295,7 @@ export class TaskAcceptanceService {
                   startingCommit: taskBaseline(rejected, task.id, attempt)
                 }
               });
-              if (correction.run.status === 'executing' && correction.run.currentTaskId === task.id) {
+              if (correction.run.status === 'executing' && isActiveTask(correction.run, task.id)) {
                 return {
                   decision: 'retrying',
                   snapshot: correction,
@@ -337,7 +337,7 @@ export class TaskAcceptanceService {
                 actorId: input.acceptedBy,
                 now: input.now
               });
-              if (correction.run.status === 'executing' && correction.run.currentTaskId === task.id) {
+              if (correction.run.status === 'executing' && isActiveTask(correction.run, task.id)) {
                 return {
                   decision: 'retrying',
                   snapshot: correction,
