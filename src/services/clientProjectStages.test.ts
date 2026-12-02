@@ -409,3 +409,75 @@ describe('project stages: change requests', () => {
     await expect(stages.requestChange(target, client, cmd({ title: 'Too early' }))).rejects.toMatchObject({ code: 'stage_mismatch' });
   });
 });
+
+describe('project stages: service levels in the contract', () => {
+  const sla = {
+    availabilityTarget: 99.5,
+    supportHours: { days: [5, 1, 2, 3, 4], start: '09:00', end: '18:00', timezone: 'Asia/Manila' },
+    maintenanceWindow: { day: 7, start: '02:00', durationMinutes: 120 },
+    ticketTargets: {
+      urgent: { responseMinutes: 30, resolutionMinutes: 240 }, high: { responseMinutes: 120, resolutionMinutes: 1440 },
+      medium: { responseMinutes: 480, resolutionMinutes: 2880 }, low: { responseMinutes: 1440, resolutionMinutes: 7200 },
+    },
+    acceptanceWindowDays: 7,
+    contractReference: 'DEV-2026-014',
+  };
+
+  it('offers the workspace standard as the starting point', async () => {
+    await db.query(`insert into alpha_private.ops_ticket_sla_policies(workspace_id,priority,response_minutes,resolution_minutes,updated_by)
+      values ('workspace-a','urgent',20,180,'admin')`);
+    const defaults = await stages.slaDefaults(target, pm, 'client-a');
+    expect(defaults).toMatchObject({ availabilityTarget: 99.9, acceptanceWindowDays: 7, ticketTargets: { urgent: { responseMinutes: 20, resolutionMinutes: 180 } } });
+    await expect(stages.slaDefaults(target, client)).rejects.toMatchObject({ code: 'stage_action_not_allowed' });
+  });
+
+  it('records the agreed service levels as version 1 when development starts, and shows them to both sides', async () => {
+    await approvedPoc();
+    const start = cmd({ sla });
+    const started = await stages.startDevelopment(target, pm, start, 'client-a');
+    expect(started.stage.sla).toMatchObject({ version: 1, availabilityTarget: 99.5, contractReference: 'DEV-2026-014',
+      supportHours: { days: [1, 2, 3, 4, 5] }, maintenanceWindow: { day: 7 } });
+    // Replaying the same operation records nothing new.
+    expect((await stages.startDevelopment(target, pm, start, 'client-a')).receipt).toEqual(started.receipt);
+    expect((await stages.summary(target, client)).sla).toMatchObject({ version: 1, ticketTargets: { urgent: { responseMinutes: 30 } } });
+  });
+
+  it('rejects service levels that do not make sense', async () => {
+    await approvedPoc();
+    const bad = [
+      { ...sla, availabilityTarget: 80 },
+      { ...sla, supportHours: { ...sla.supportHours, start: '18:00', end: '09:00' } },
+      { ...sla, supportHours: { ...sla.supportHours, timezone: 'Mars/Olympus' } },
+      { ...sla, ticketTargets: { ...sla.ticketTargets, high: { responseMinutes: 600, resolutionMinutes: 60 } } },
+    ];
+    for (const value of bad) {
+      await expect(stages.startDevelopment(target, pm, cmd({ sla: value }), 'client-a')).rejects.toMatchObject({ code: 'invalid_stage_input' });
+    }
+  });
+
+  it('adds a version for each amendment, and gives older projects their first one', async () => {
+    await toDevelopmentStage();
+    expect((await stages.summary(target, client)).sla).toBeNull();
+    const first = await stages.amendSla(target, pm, cmd({ sla }), 'client-a');
+    expect(first.stage.sla).toMatchObject({ version: 1 });
+    const second = await stages.amendSla(target, pm, cmd({ sla: { ...sla, availabilityTarget: 99.9 } }), 'client-a');
+    expect(second.stage.sla).toMatchObject({ version: 2, availabilityTarget: 99.9 });
+    const { rows } = await db.query<{ n: number }>(`select count(*)::int as n from alpha_private.client_project_slas`);
+    expect(rows[0]!.n).toBe(2);
+    await expect(stages.amendSla(target, client, cmd({ sla }))).rejects.toMatchObject({ code: 'stage_action_not_allowed' });
+  });
+
+  it('refuses an amendment before development', async () => {
+    await expect(stages.amendSla(target, pm, cmd({ sla }), 'client-a')).rejects.toMatchObject({ code: 'stage_mismatch' });
+  });
+
+  it('keeps the client’s optional rating with the accepted delivery', async () => {
+    await toDevelopmentStage();
+    await stages.markFinalDelivery(target, pm, cmd({ note: 'Done' }), 'client-a');
+    await expect(stages.acceptFinal(target, client, cmd({ fullName: 'Juan Dela Cruz', consent: true, buildHash: await finalHash(), rating: 6 })))
+      .rejects.toMatchObject({ code: 'invalid_stage_input' });
+    const accepted = await stages.acceptFinal(target, client,
+      cmd({ fullName: 'Juan Dela Cruz', consent: true, buildHash: await finalHash(), rating: 4, ratingComment: 'Quick and clear' }));
+    expect(accepted.stage.final).toMatchObject({ rating: 4, ratingComment: 'Quick and clear' });
+  });
+});

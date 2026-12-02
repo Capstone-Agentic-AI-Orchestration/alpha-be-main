@@ -11,6 +11,7 @@ import {
 } from './projectStageRules.js';
 import type { PostgresClientProjectPortal, ProjectTarget } from './clientProjectPortal.js';
 import type { ProjectUatBuilds } from './projectUatBuilds.js';
+import { insertSlaVersion, loadSlaDefaults, slaTermsSchema, type SlaTerms } from './projectSla.js';
 
 /**
  * A project's stages in the PM–client conversation: POC → Development →
@@ -48,7 +49,9 @@ const startingStageSchema = command.extend({
   revisionsUsed: z.number().int().min(0).max(20).default(0),
   revisionLimit: ignoredLimit,
 }).strict();
-const startDevelopmentSchema = command.extend({ revisionLimit: ignoredLimit }).strict();
+/** `sla`: the service levels in the contract signed in person. Older frontends leave it out. */
+const startDevelopmentSchema = command.extend({ revisionLimit: ignoredLimit, sla: slaTermsSchema.optional() }).strict();
+const amendSlaSchema = command.extend({ sla: slaTermsSchema }).strict();
 const shareBuildSchema = command.extend({ note: text(4000).default('') }).strict();
 const pocChangesSchema = command.extend({ note: z.string().trim().min(1).max(4000) }).strict();
 const approvePocSchema = command.extend({ buildHash: hash, fullName, consent: z.literal(true) }).strict();
@@ -57,7 +60,11 @@ const submitRoundSchema = command.extend({ acknowledgeExtra: z.boolean().default
 const classifySchema = command.extend({
   items: z.array(z.object({ id, classification: z.enum(['revision', 'fix', 'out_of_scope']), pmNote: text(2000).default('') }).strict()).min(1).max(50),
 }).strict();
-const acceptFinalSchema = command.extend({ fullName, consent: z.literal(true), buildHash: hash.optional() }).strict();
+/** `rating`: the client's optional 1–5 satisfaction rating, with an optional comment. */
+const acceptFinalSchema = command.extend({
+  fullName, consent: z.literal(true), buildHash: hash.optional(),
+  rating: z.number().int().min(1).max(5).optional(), ratingComment: text(2000).optional(),
+}).strict();
 const changeRequestSchema = command.extend({ title: z.string().trim().min(1).max(300), description: text(8000).default('') }).strict();
 const answerRequestSchema = command.extend({ decision: z.enum(['will_do', 'wont_do']), reply: text(4000).default('') }).strict();
 const shortTitle = (body: string) => { const line = body.split(/\s+/).join(' '); return line.length > 120 ? line.slice(0, 119) + '…' : line; };
@@ -77,7 +84,7 @@ export type StageAction =
   | 'stage_set' | 'poc_published' | 'poc_changes_requested' | 'poc_approved' | 'development_started'
   | 'build_shared' | 'round_submitted' | 'round_classified' | 'round_closed'
   | 'request_made' | 'request_answered' | 'request_completed'
-  | 'final_delivered' | 'final_accepted';
+  | 'final_delivered' | 'final_accepted' | 'sla_amended';
 
 /** "1 included revision round is" / "3 included revision rounds are". */
 export function includedRounds(limit: number): string {
@@ -187,12 +194,13 @@ export class ClientProjectStages {
 
   /**
    * PM: the client approved a POC mockup and the contract was signed in person;
-   * development starts, with the three included revision rounds.
+   * development starts, with the three included revision rounds. The service
+   * levels in that contract (`sla`) are recorded as its SLA version 1.
    */
   async startDevelopment(target: ProjectTarget, subject: TicketSubject, input: unknown, clientId?: unknown) {
     const value = parseStageInput(startDevelopmentSchema, input);
-    return this.mutate(target, subject, clientId, 'pm', value.operationId, 'development_started', {},
-      async ({ sql, thread, stage }) => {
+    return this.mutate(target, subject, clientId, 'pm', value.operationId, 'development_started', value.sla ? { sla: value.sla } : {},
+      async ({ sql, thread, stage, subject: pm }) => {
         if (!BEFORE_DEVELOPMENT.includes(stage)) stageMismatch('Development has already started for this project.');
         if (stage === 'poc') {
           const { rows } = await sql.query(`select 1 from alpha_private.client_project_poc_mockups
@@ -201,7 +209,35 @@ export class ClientProjectStages {
         }
         await sql.query(`update alpha_private.client_project_stages set revision_limit=$4
           where workspace_id=$1 and project_id=$2 and client_user_id=$3`, [...threadParams(thread), INCLUDED_REVISION_ROUNDS]);
-        return { refId: null, metadata: { revisionLimit: INCLUDED_REVISION_ROUNDS }, moveTo: 'development' };
+        const slaVersion = value.sla ? await insertSlaVersion(sql, thread, value.sla, pm.userId) : null;
+        return {
+          refId: null, metadata: slaVersion ? { revisionLimit: INCLUDED_REVISION_ROUNDS, slaVersion } : { revisionLimit: INCLUDED_REVISION_ROUNDS },
+          moveTo: 'development',
+        };
+      });
+  }
+
+  /** PM: the service levels a project starts from — the workspace standard, or sensible values where none is set. */
+  async slaDefaults(target: ProjectTarget, subject: TicketSubject, clientId?: unknown): Promise<SlaTerms> {
+    requireActor(subject, 'pm');
+    return this.db.transaction(async sql => {
+      await this.portal.authorizeThread(sql, target, subject, clientId, false);
+      return loadSlaDefaults(sql, target.workspaceId);
+    });
+  }
+
+  /**
+   * PM: the client and PM amended the service levels (or a project that started
+   * development before SLAs were recorded gets its first one). Adds a version in
+   * force from now; earlier versions stay, so past tickets keep their targets.
+   */
+  async amendSla(target: ProjectTarget, subject: TicketSubject, input: unknown, clientId?: unknown) {
+    const value = parseStageInput(amendSlaSchema, input);
+    return this.mutate(target, subject, clientId, 'pm', value.operationId, 'sla_amended', { sla: value.sla },
+      async ({ sql, thread, stage, subject: pm }) => {
+        if (stage !== 'development' && stage !== 'completed') stageMismatch('Service levels are recorded once development starts.');
+        const version = await insertSlaVersion(sql, thread, value.sla, pm.userId);
+        return { refId: null, metadata: { number: version } };
       });
   }
 
@@ -352,7 +388,8 @@ export class ClientProjectStages {
    */
   async acceptFinal(target: ProjectTarget, subject: TicketSubject, input: unknown) {
     const value = parseStageInput(acceptFinalSchema, input);
-    return this.mutate(target, subject, undefined, 'client', value.operationId, 'final_accepted', { fullName: value.fullName, buildHash: value.buildHash ?? null },
+    const rated = value.rating === undefined ? {} : { rating: value.rating, ratingComment: value.ratingComment ?? '' };
+    return this.mutate(target, subject, undefined, 'client', value.operationId, 'final_accepted', { fullName: value.fullName, buildHash: value.buildHash ?? null, ...rated },
       async ({ sql, thread, stage }) => {
         if (stage !== 'development') stageMismatch('There is no final delivery waiting for you.');
         const row = await lockStageRow(sql, thread, true);
@@ -361,9 +398,11 @@ export class ClientProjectStages {
         if (expected && value.buildHash !== expected) {
           throw new TicketWorkflowError(409, 'final_changed', 'The final delivery changed while you were reviewing it. Refresh to see it.');
         }
-        await sql.query(`update alpha_private.client_project_stages set final_accepted_at=now(),final_accepted_name=$4,final_accepted_hash=$5
-          where workspace_id=$1 and project_id=$2 and client_user_id=$3`, [...threadParams(thread), value.fullName, expected]);
-        return { refId: null, metadata: { name: value.fullName }, moveTo: 'completed' };
+        await sql.query(`update alpha_private.client_project_stages set final_accepted_at=now(),final_accepted_name=$4,final_accepted_hash=$5,
+            final_rating=$6,final_rating_comment=$7
+          where workspace_id=$1 and project_id=$2 and client_user_id=$3`,
+        [...threadParams(thread), value.fullName, expected, value.rating ?? null, value.rating ? (value.ratingComment || null) : null]);
+        return { refId: null, metadata: value.rating ? { name: value.fullName, rating: value.rating } : { name: value.fullName }, moveTo: 'completed' };
       });
   }
 

@@ -1,0 +1,295 @@
+import { elapsedTicketMinutes, ticketSlaMetric, type TicketSlaMetric, type TicketSlaStateEvent } from './operationsSla.js';
+import { slaInForce, type ProjectSlaVersion, type SlaPriority } from './projectSla.js';
+
+/**
+ * The measurable service-level metrics of the Operations Center, as pure
+ * functions over timestamped rows (ITIL 4 Service Level Management and
+ * Continual Improvement). Every metric has a formula, a unit, a period and a
+ * target; see plans/admin-service-performance-dashboard-implementation.md.
+ *
+ * Nothing here reads the database or the clock: callers pass `now`, so a week
+ * in the past is measured exactly as it was.
+ */
+
+export type KpiId =
+  | 'availability' | 'response_compliance' | 'resolution_compliance' | 'sla_breaches' | 'at_risk_tickets'
+  | 'first_response_minutes' | 'milestone_on_time' | 'sla_attainment' | 'csat'
+  | 'mtrs_minutes' | 'change_success' | 'uat_first_pass' | 'revision_rounds' | 'backlog_age_days';
+export type KpiUnit = '%' | 'count' | 'minutes' | 'score' | 'rounds' | 'days';
+export interface KpiDefinition {
+  id: KpiId; code: string; label: string; unit: KpiUnit; direction: 'higher' | 'lower';
+  group: 'slm' | 'supporting'; practice: string; defaultTarget: number | null; formula: string;
+}
+
+export const KPIS: readonly KpiDefinition[] = [
+  { id: 'availability', code: 'M1', label: 'Availability', unit: '%', direction: 'higher', group: 'slm', practice: 'Service level management',
+    defaultTarget: null, formula: 'Successful health checks ÷ all health checks × 100 (production)' },
+  { id: 'response_compliance', code: 'M2', label: 'Response SLA compliance', unit: '%', direction: 'higher', group: 'slm', practice: 'Service level management',
+    defaultTarget: 95, formula: 'Tickets answered within target ÷ tickets answered × 100' },
+  { id: 'resolution_compliance', code: 'M3', label: 'Resolution SLA compliance', unit: '%', direction: 'higher', group: 'slm', practice: 'Service level management',
+    defaultTarget: 90, formula: 'Tickets resolved within target ÷ tickets resolved × 100' },
+  { id: 'sla_breaches', code: 'M4', label: 'SLA breaches', unit: 'count', direction: 'lower', group: 'slm', practice: 'Service level management',
+    defaultTarget: 0, formula: 'Tickets whose response or resolution exceeded its target' },
+  { id: 'at_risk_tickets', code: 'M5', label: 'At-risk tickets', unit: 'count', direction: 'lower', group: 'slm', practice: 'Service level management',
+    defaultTarget: 0, formula: 'Open tickets that have used ≥ 80% of a target (now)' },
+  { id: 'first_response_minutes', code: 'M6', label: 'Mean first-response time', unit: 'minutes', direction: 'lower', group: 'slm', practice: 'Service level management',
+    defaultTarget: null, formula: 'Σ response minutes (excluding time waiting on the client) ÷ tickets answered' },
+  { id: 'milestone_on_time', code: 'M7', label: 'On-time milestone delivery', unit: '%', direction: 'higher', group: 'slm', practice: 'Service level management',
+    defaultTarget: 90, formula: 'Milestones completed by their target date ÷ milestones completed × 100' },
+  { id: 'sla_attainment', code: 'M8', label: 'SLA attainment by project', unit: '%', direction: 'higher', group: 'slm', practice: 'Service level management',
+    defaultTarget: 100, formula: 'Projects meeting all agreed targets ÷ projects with a contract SLA × 100' },
+  { id: 'csat', code: 'M9', label: 'Customer satisfaction', unit: 'score', direction: 'higher', group: 'slm', practice: 'Service level management',
+    defaultTarget: 4, formula: 'Σ final ratings ÷ number of ratings (1–5)' },
+  { id: 'mtrs_minutes', code: 'S1', label: 'Mean time to restore service', unit: 'minutes', direction: 'lower', group: 'supporting', practice: 'Incident management',
+    defaultTarget: null, formula: 'Σ (restored − started) ÷ restored incidents' },
+  { id: 'change_success', code: 'S2', label: 'Change success rate', unit: '%', direction: 'higher', group: 'supporting', practice: 'Change enablement',
+    defaultTarget: 90, formula: 'Successful deployments ÷ finished deployments × 100' },
+  { id: 'uat_first_pass', code: 'S3', label: 'UAT first-pass rate', unit: '%', direction: 'higher', group: 'supporting', practice: 'Service validation and testing',
+    defaultTarget: null, formula: 'First UAT rounds that passed ÷ first UAT rounds reviewed × 100' },
+  { id: 'revision_rounds', code: 'S4', label: 'Revision rounds per project', unit: 'rounds', direction: 'lower', group: 'supporting', practice: 'Release management',
+    defaultTarget: 3, formula: 'Σ counted revision rounds ÷ projects in development or completed' },
+  { id: 'backlog_age_days', code: 'S5', label: 'Ticket backlog age', unit: 'days', direction: 'lower', group: 'supporting', practice: 'Service desk',
+    defaultTarget: null, formula: 'Median days open, across open tickets (now)' },
+];
+export const KPI_BY_ID = new Map(KPIS.map(kpi => [kpi.id, kpi]));
+export const isKpiId = (value: unknown): value is KpiId => typeof value === 'string' && KPI_BY_ID.has(value as KpiId);
+/** Metrics that describe "now" rather than a period: they have no weekly history. */
+export const POINT_IN_TIME: ReadonlySet<KpiId> = new Set(['at_risk_tickets', 'backlog_age_days', 'revision_rounds']);
+
+export interface Period { from: number; to: number }
+const DAY = 86_400_000;
+const inPeriod = (value: string | null | undefined, period: Period) => {
+  if (!value) return false;
+  const time = Date.parse(value);
+  return Number.isFinite(time) && time >= period.from && time < period.to;
+};
+const round1 = (value: number) => Math.round(value * 10) / 10;
+const round3 = (value: number) => Math.round(value * 1000) / 1000;
+const percent = (part: number, whole: number) => (whole ? round1(part * 100 / whole) : null);
+const mean = (values: number[]) => (values.length ? round1(values.reduce((sum, value) => sum + value, 0) / values.length) : null);
+
+/** The last `days` days up to `now`. */
+export function rollingPeriod(now: number, days = 30): Period { return { from: now - days * DAY, to: now }; }
+/** `weeks` rolling seven-day buckets ending at `now`, oldest first. */
+export function weeklyPeriods(now: number, weeks = 8): Period[] {
+  return Array.from({ length: weeks }, (_, index) => {
+    const to = now - (weeks - 1 - index) * 7 * DAY;
+    return { from: to - 7 * DAY, to };
+  });
+}
+
+// ---- tickets ----------------------------------------------------------------
+
+export interface TicketInput {
+  id: string; reference: string; title: string; status: string; priority: string;
+  projectId: string | null; clientUserId: string | null;
+  startedAt: string; firstResponseAt: string | null; closedAt: string | null;
+  events: TicketSlaStateEvent[];
+}
+export interface PolicyInput { priority: string; responseMinutes: number; resolutionMinutes: number }
+export type SlaSource = 'contract' | 'standard' | 'none';
+export interface MeasuredTicket extends TicketInput {
+  slaSource: SlaSource; slaVersion: number | null;
+  response: TicketSlaMetric; resolution: TicketSlaMetric;
+  /** Minutes to the first reply, excluding time waiting on the client; null until answered. */
+  responseMinutes: number | null;
+}
+
+/**
+ * Each ticket's clocks, measured against the SLA in force when it started: the
+ * project's contract SLA when one was recorded by then, otherwise the
+ * workspace standard. A priority the contract does not cover uses the standard.
+ */
+export function measureTickets(tickets: readonly TicketInput[], policies: readonly PolicyInput[],
+  slas: readonly ProjectSlaVersion[], now: number): MeasuredTicket[] {
+  const standard = new Map(policies.map(policy => [policy.priority, policy]));
+  return tickets.map(ticket => {
+    const contract = slaInForce(slas, ticket.projectId, ticket.clientUserId, ticket.startedAt);
+    const agreed = contract?.ticketTargets[ticket.priority as SlaPriority];
+    const policy = agreed ?? standard.get(ticket.priority);
+    const slaSource: SlaSource = agreed ? 'contract' : policy ? 'standard' : 'none';
+    const at = new Date(now).toISOString();
+    return {
+      ...ticket, slaSource, slaVersion: agreed ? contract!.version : null,
+      // A ticket closed without a client-visible reply is answered by its closing.
+      response: ticketSlaMetric({ startAt: ticket.startedAt, now: at, stoppedAt: ticket.firstResponseAt ?? ticket.closedAt, targetMinutes: policy?.responseMinutes, events: ticket.events }),
+      resolution: ticketSlaMetric({ startAt: ticket.startedAt, now: at, stoppedAt: ticket.closedAt, targetMinutes: policy?.resolutionMinutes, events: ticket.events }),
+      responseMinutes: ticket.firstResponseAt ? elapsedTicketMinutes(ticket.startedAt, ticket.firstResponseAt, ticket.events) : null,
+    };
+  });
+}
+
+/** M2 / M3: clocks that stopped in the period within target ÷ clocks that stopped in the period with a target. */
+export function complianceRate(tickets: readonly MeasuredTicket[], clock: 'response' | 'resolution', period: Period): number | null {
+  const judged = tickets.map(ticket => ticket[clock])
+    .filter(metric => (metric.state === 'met' || metric.state === 'breached') && inPeriod(metric.stoppedAt, period));
+  return percent(judged.filter(metric => metric.state === 'met').length, judged.length);
+}
+
+/**
+ * M4: tickets with a breached clock in the period — a clock that stopped late
+ * in the period, or (for a period that ends now) a running clock already late.
+ */
+export function breachedTickets(tickets: readonly MeasuredTicket[], period: Period, now: number): MeasuredTicket[] {
+  const includesNow = period.to >= now;
+  const late = (metric: TicketSlaMetric) => metric.state === 'breached'
+    && (metric.stoppedAt ? inPeriod(metric.stoppedAt, period) : includesNow);
+  return tickets.filter(ticket => late(ticket.response) || late(ticket.resolution));
+}
+
+/** M5: open clocks that have used at least 80% of their target. */
+export function atRiskTickets(tickets: readonly MeasuredTicket[]): MeasuredTicket[] {
+  return tickets.filter(ticket => ticket.response.state === 'at_risk' || ticket.resolution.state === 'at_risk');
+}
+
+/** M6: mean minutes to the first reply for tickets answered in the period. */
+export function meanFirstResponseMinutes(tickets: readonly MeasuredTicket[], period: Period): number | null {
+  return mean(tickets.filter(ticket => ticket.responseMinutes !== null && inPeriod(ticket.firstResponseAt, period))
+    .map(ticket => ticket.responseMinutes!));
+}
+
+/** S5: median whole days open across tickets that are still open at `now`. */
+export function backlogAgeDays(tickets: readonly MeasuredTicket[], now: number): number | null {
+  const ages = tickets.filter(ticket => !ticket.closedAt && !['closed', 'declined', 'cancelled'].includes(ticket.status))
+    .map(ticket => (now - Date.parse(ticket.startedAt)) / DAY).filter(Number.isFinite).sort((a, b) => a - b);
+  if (!ages.length) return null;
+  const middle = Math.floor(ages.length / 2);
+  return round1(ages.length % 2 ? ages[middle]! : (ages[middle - 1]! + ages[middle]!) / 2);
+}
+
+// ---- availability, incidents, changes --------------------------------------------
+
+/** Health checks per production target, bucketed by hour. */
+export interface ProbeBucket { projectId: string; hour: string; total: number; ok: number }
+/** M1: successful checks ÷ all checks × 100, pooled over the buckets in the period. */
+export function availabilityRate(buckets: readonly ProbeBucket[], period: Period, projectId?: string): number | null {
+  let total = 0; let ok = 0;
+  for (const bucket of buckets) {
+    if (projectId && bucket.projectId !== projectId) continue;
+    if (!inPeriod(bucket.hour, period)) continue;
+    total += bucket.total; ok += bucket.ok;
+  }
+  return total ? round3(ok * 100 / total) : null;
+}
+
+export interface IncidentInput { projectId: string; startedAt: string; resolvedAt: string | null }
+/** S1: mean minutes from an incident starting to the service being restored, for incidents restored in the period. */
+export function meanTimeToRestoreMinutes(incidents: readonly IncidentInput[], period: Period): number | null {
+  return mean(incidents.filter(incident => inPeriod(incident.resolvedAt, period))
+    .map(incident => (Date.parse(incident.resolvedAt!) - Date.parse(incident.startedAt)) / 60_000)
+    .filter(minutes => Number.isFinite(minutes) && minutes >= 0));
+}
+
+const DEPLOY_SUCCESS = new Set(['live', 'ready', 'success', 'succeeded', 'deployed', 'completed']);
+const DEPLOY_FAILURE = new Set(['failed', 'failure', 'error', 'build_failed', 'update_failed', 'pre_deploy_failed']);
+export interface DeploymentInput { status: string; startedAt: string; finishedAt: string | null }
+/** S2: successful ÷ finished (successful + failed) deployments in the period. Cancelled and running ones are left out. */
+export function changeSuccessRate(deployments: readonly DeploymentInput[], period: Period): number | null {
+  const finished = deployments.filter(deployment => inPeriod(deployment.finishedAt ?? deployment.startedAt, period))
+    .map(deployment => deployment.status.toLowerCase())
+    .filter(status => DEPLOY_SUCCESS.has(status) || DEPLOY_FAILURE.has(status));
+  return percent(finished.filter(status => DEPLOY_SUCCESS.has(status)).length, finished.length);
+}
+
+// ---- delivery ---------------------------------------------------------------
+
+export interface MilestoneInput { projectId: string; targetDate: string | null; completedAt: string | null }
+/** M7: milestones completed in the period on or before their target date ÷ milestones completed in the period that had one. */
+export function milestoneOnTimeRate(milestones: readonly MilestoneInput[], period: Period): number | null {
+  const done = milestones.filter(milestone => milestone.targetDate && inPeriod(milestone.completedAt, period));
+  // A target date is a calendar day: completing any time that day is on time.
+  const onTime = done.filter(milestone => Date.parse(milestone.completedAt!) < Date.parse(milestone.targetDate!.slice(0, 10)) + DAY);
+  return percent(onTime.length, done.length);
+}
+
+export interface RatingInput { projectId: string; rating: number; ratedAt: string }
+/** M9: mean 1–5 rating given in the period, and how many ratings that is. */
+export function satisfaction(ratings: readonly RatingInput[], period: Period): { value: number | null; count: number } {
+  const given = ratings.filter(rating => inPeriod(rating.ratedAt, period)).map(rating => rating.rating);
+  return { value: given.length ? Math.round(given.reduce((sum, value) => sum + value, 0) * 100 / given.length) / 100 : null, count: given.length };
+}
+
+export interface UatRoundInput { projectId: string; number: number; outcome: string | null; reviewedAt: string | null }
+/** S3: projects' first UAT rounds reviewed in the period that passed ÷ those reviewed. */
+export function uatFirstPassRate(rounds: readonly UatRoundInput[], period: Period): number | null {
+  const first = rounds.filter(round => round.number === 1 && round.outcome && inPeriod(round.reviewedAt, period));
+  return percent(first.filter(round => round.outcome === 'passed').length, first.length);
+}
+
+/** S4: counted revision rounds ÷ projects in development or completed (now). */
+export function revisionRoundsPerProject(countedRounds: number, projectsInDelivery: number): number | null {
+  return projectsInDelivery ? round1(countedRounds / projectsInDelivery) : null;
+}
+
+// ---- per project --------------------------------------------------------------
+
+export interface ProjectLevels {
+  availability: number | null; availabilityTarget: number | null;
+  responseCompliance: number | null; resolutionCompliance: number | null;
+}
+/**
+ * Whether a project met its agreed service levels in a period: availability at
+ * or above its agreed target, and response and resolution compliance at or
+ * above the workspace's compliance targets. Null when nothing was measurable.
+ */
+export function projectAttained(levels: ProjectLevels, responseTarget: number | null, resolutionTarget: number | null): boolean | null {
+  const checks: boolean[] = [];
+  if (levels.availability !== null && levels.availabilityTarget !== null) checks.push(levels.availability >= levels.availabilityTarget);
+  if (levels.responseCompliance !== null && responseTarget !== null) checks.push(levels.responseCompliance >= responseTarget);
+  if (levels.resolutionCompliance !== null && resolutionTarget !== null) checks.push(levels.resolutionCompliance >= resolutionTarget);
+  return checks.length ? checks.every(Boolean) : null;
+}
+/** M8: projects that attained their SLA ÷ projects with a contract SLA and something measurable. */
+export function slaAttainmentRate(attained: ReadonlyArray<boolean | null>): number | null {
+  const judged = attained.filter((value): value is boolean => value !== null);
+  return percent(judged.filter(Boolean).length, judged.length);
+}
+
+// ---- continual improvement --------------------------------------------------------
+
+/** M10: the latest week's value minus the week before (null unless both were measured). */
+export function periodChange(series: ReadonlyArray<number | null>): number | null {
+  if (series.length < 2) return null;
+  const current = series[series.length - 1]; const previous = series[series.length - 2];
+  return current === null || current === undefined || previous === null || previous === undefined ? null : round3(current - previous);
+}
+
+/** M11: how far a value is from its target, in the KPI's unit. ≤ 0 means the target is reached. */
+export function gapToTarget(kpi: KpiId, value: number | null, target: number | null): number | null {
+  if (value === null || target === null) return null;
+  const direction = KPI_BY_ID.get(kpi)!.direction;
+  return round3(direction === 'higher' ? target - value : value - target);
+}
+
+/** Whether `value` reaches `target` for this KPI's direction. */
+export function reachesTarget(kpi: KpiId, value: number | null, target: number): boolean | null {
+  const gap = gapToTarget(kpi, value, target);
+  return gap === null ? null : gap <= 0;
+}
+
+export type ImprovementStatus = 'proposed' | 'in_progress' | 'completed' | 'abandoned';
+export interface ImprovementInput {
+  kpi: KpiId; status: ImprovementStatus; baselineValue: number | null; targetValue: number; outcomeValue: number | null;
+}
+export interface ImprovementStats {
+  /** M12 */ byStatus: Record<ImprovementStatus, number>;
+  /** M13 */ successRate: number | null;
+  /** M14: mean (outcome − baseline) per KPI, signed so that positive is better. */ impactByKpi: Partial<Record<KpiId, number>>;
+}
+export function improvementStats(improvements: readonly ImprovementInput[]): ImprovementStats {
+  const byStatus: Record<ImprovementStatus, number> = { proposed: 0, in_progress: 0, completed: 0, abandoned: 0 };
+  for (const improvement of improvements) byStatus[improvement.status] += 1;
+  const completed = improvements.filter(improvement => improvement.status === 'completed');
+  const judged = completed.map(improvement => reachesTarget(improvement.kpi, improvement.outcomeValue, improvement.targetValue))
+    .filter((value): value is boolean => value !== null);
+  const deltas = new Map<KpiId, number[]>();
+  for (const improvement of completed) {
+    if (improvement.outcomeValue === null || improvement.baselineValue === null) continue;
+    const raw = improvement.outcomeValue - improvement.baselineValue;
+    const better = KPI_BY_ID.get(improvement.kpi)!.direction === 'higher' ? raw : -raw;
+    deltas.set(improvement.kpi, [...(deltas.get(improvement.kpi) ?? []), better]);
+  }
+  const impactByKpi: Partial<Record<KpiId, number>> = {};
+  for (const [kpi, values] of deltas) impactByKpi[kpi] = round3(values.reduce((sum, value) => sum + value, 0) / values.length);
+  return { byStatus, successRate: percent(judged.filter(Boolean).length, judged.length), impactByKpi };
+}
