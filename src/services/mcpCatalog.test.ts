@@ -158,11 +158,52 @@ describe('one catalog for every agent on this computer', () => {
 
   it('removes a server\'s switches and stored values with it', () => {
     svc.saveCatalogServer('db', { command: 'node', env: { TOKEN: 'abc' } });
-    svc.setCatalogServerSettings('db', { enabled: false, unattendedWrites: true });
+    svc.setCatalogServerSettings('db', { enabled: false, unattendedWrites: true, buildAccess: true });
     expect(svc.removeCatalogServer('db')).toBe(true);
     expect(readRaw().disabled).toEqual([]);
     expect(readRaw().unattendedWrites).toEqual([]);
+    expect(readRaw().buildAccess).toEqual([]);
     expect(fs.readFileSync(path.join(tmp, 'mcp-secrets.json'), 'utf8')).not.toContain('db');
+  });
+});
+
+describe('this computer\'s servers in builds', () => {
+  beforeEach(() => {
+    svc.upsertCatalogServer('docs', { command: 'node' });
+    svc.upsertCatalogServer('browser', { command: 'node' });
+  });
+
+  it('keeps every build task exactly as before until a server is switched to builds', () => {
+    for (const kind of ['database', 'backend', 'frontend', 'mobile', 'review', 'validation', 'audit', 'delivery']) {
+      expect(svc.taskMcpServers(kind)).not.toContain('docs');
+    }
+    expect(svc.taskMcpServers('review')).toEqual(['alpha-task-files', 'alpha-github']);
+    expect(svc.buildMcpServers()).toEqual([]);
+  });
+
+  it('gives a build server to implementation tasks only, never to review, validation, audit or delivery', () => {
+    svc.setCatalogServerSettings('docs', { buildAccess: true });
+    expect(svc.buildMcpServers()).toEqual(['docs']);
+    for (const kind of ['database', 'backend', 'frontend', 'mobile']) {
+      expect(svc.taskMcpServers(kind)).toEqual(['alpha-task-files', 'docs']);
+    }
+    for (const kind of ['review', 'validation', 'audit', 'delivery']) {
+      expect(svc.taskMcpServers(kind)).not.toContain('docs');
+    }
+    // Switched off, it leaves builds too.
+    svc.setCatalogServerSettings('docs', { enabled: false });
+    expect(svc.buildMcpServers()).toEqual([]);
+  });
+
+  it('puts a catalog server in an Antigravity build home only when its action tools are allowed', () => {
+    svc.setCatalogServerSettings('docs', { unattendedWrites: true });
+    const scope = { taskId: 't', repository: 'o/r', kind: 'backend', includePaths: ['src/**'], excludePaths: [] } as any;
+    const r = svc.writeRunMcpConfig('run-agy-build', ['docs', 'browser'], {}, undefined, 'read', undefined, undefined, undefined, scope);
+    const home = JSON.parse(fs.readFileSync(path.join(r.antigravityHome!, '.gemini', 'config', 'mcp_config.json'), 'utf8')).mcpServers;
+    expect(Object.keys(home)).toEqual(['docs']);
+    // Claude and Codex still read the run's mcp.json, which has both.
+    expect(r.serverNames).toEqual(['docs', 'browser']);
+    svc.cleanupRunMcpConfig('run-agy-build');
   });
 });
 

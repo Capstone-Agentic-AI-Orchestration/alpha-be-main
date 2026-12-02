@@ -14,9 +14,10 @@ describe('mcpNameError', () => {
     expect(mcpNameError('alphabet')).toBeNull();
   });
 
-  it('accepts only the two boolean switches as settings', () => {
+  it('accepts only the three boolean switches as settings', () => {
     expect(mcpSettingsError({ enabled: false })).toBeNull();
     expect(mcpSettingsError({ unattendedWrites: true, enabled: true })).toBeNull();
+    expect(mcpSettingsError({ buildAccess: true })).toBeNull();
     expect(mcpSettingsError({})).not.toBeNull();
     expect(mcpSettingsError({ enabled: 'no' })).not.toBeNull();
     expect(mcpSettingsError({ grantedTo: [] })).not.toBeNull();
