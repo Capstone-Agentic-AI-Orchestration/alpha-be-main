@@ -72,6 +72,30 @@ describe('independent review correction planning', () => {
     expect(amended.addedTasks.every(task => task.milestoneId === 'second')).toBe(true);
     expect(amended.plan.milestones).toEqual(current.run.plan.milestones);
   });
+  it('holds a paired build\'s validation in the other repository until the correction is reviewed', () => {
+    const paired = parseOrchestrationPlan({ schemaVersion: 1, goal: 'Book rooms.', exclusions: [], roleContractVersion: 2,
+      requirements: [{ id: 'REQ-1', description: 'Guests can book rooms.' }],
+      tasks: [
+        { id: 'api', title: 'Booking API', description: 'Serve bookings.', kind: 'backend', repository: 'acme/api', ownerAgentId: 'backend', requirementIds: ['REQ-1'], acceptanceCriteria: ['Bookings persist.'], requiredChecks: ['test'], scope: { includePaths: ['src/**'], excludePaths: [] } },
+        { id: 'web', title: 'Booking page', description: 'Book a room.', kind: 'frontend', repository: 'acme/web', ownerAgentId: 'frontend', requirementIds: ['REQ-1'], acceptanceCriteria: ['A guest can book.'], requiredChecks: ['test'], scope: { includePaths: ['src/**'], excludePaths: [] } },
+        { id: 'review-api', title: 'Review API', description: 'Review the API.', kind: 'review', repository: 'acme/api', ownerAgentId: 'reviewer', dependsOn: ['api', 'web'], requirementIds: ['REQ-1'], acceptanceCriteria: ['Reviewed.'] },
+        { id: 'review-web', title: 'Review page', description: 'Review the page.', kind: 'review', repository: 'acme/web', ownerAgentId: 'reviewer', dependsOn: ['api', 'web'], requirementIds: ['REQ-1'], acceptanceCriteria: ['Reviewed.'] },
+        { id: 'check-booking', title: 'Check live booking', description: 'Book through the page.', kind: 'validation', repository: 'acme/web', ownerAgentId: 'qa', dependsOn: ['review-api', 'review-web'], requirementIds: ['REQ-1'], acceptanceCriteria: ['A booking succeeds.'], requiredChecks: ['test'] }
+      ] });
+    const current = snapshot();
+    current.run = { ...current.run, plan: paired, repository: 'acme/api', currentTaskId: 'review-api',
+      repositoryWorkspaces: ['acme/api', 'acme/web'].map(repository => ({ repository, branchName: 'b', baseRef: 'main', baseCommit: 'a'.repeat(40), worktreePath: repository })) };
+    current.tasks = initialTaskRecords(paired).map(task => ({ ...task, revision: 2, attemptCount: 1,
+      status: ['api', 'web', 'review-web'].includes(task.id) ? 'accepted' as const : task.id === 'review-api' ? 'submitted' as const : 'pending' as const }));
+    const result = buildOrchestrationReviewAmendment(current, current.tasks.find(task => task.id === 'review-api')!, [{
+      targetTaskId: 'api', severity: 'blocking', title: 'Blank guest names crash the API', requirementId: 'REQ-1', path: 'src/bookings.ts',
+      evidence: 'A name of only a null character returns 500.', instruction: 'Reject it with a 400 and add a test.'
+    }], [...eligibleAgents, { id: 'frontend', role: 'Frontend Agent' }]);
+
+    expect(result.plan.tasks.find(task => task.id === 'check-booking')?.required).toBe(false);
+    const followUpReview = result.addedTasks.find(task => task.kind === 'review')!;
+    expect(result.addedTasks.find(task => task.kind === 'validation')).toMatchObject({ repository: 'acme/web', dependsOn: ['review-web', followUpReview.id] });
+  });
   it('creates a separate owner correction and a fresh independent review and validation chain', () => {
     const current = snapshot();
     const reviewTask = current.tasks.find(task => task.id === 'review-1')!;

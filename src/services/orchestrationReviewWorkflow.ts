@@ -190,8 +190,10 @@ export function buildOrchestrationReviewAmendment(
   }
 
   const existingTasks = snapshot.run.plan.tasks.map(task => ({ ...task }));
+  // The validation gates this review guards: those in its repository, and any elsewhere that wait on it
+  // (a paired build validates the frontend against the backend after both repositories' reviews).
   const validationTemplates = existingTasks.filter(task => task.kind === 'validation' &&
-    sameRepository((task.repository ?? snapshot.run.repository), (reviewTask.repository ?? snapshot.run.repository)) &&
+    (sameRepository((task.repository ?? snapshot.run.repository), (reviewTask.repository ?? snapshot.run.repository)) || task.dependsOn.includes(reviewTask.id)) &&
     (!reviewTask.milestoneId || task.milestoneId === reviewTask.milestoneId));
   const requiredValidators = validationTemplates.filter(task => task.required);
   if (requiredValidators.length > 1) {
@@ -223,7 +225,8 @@ export function buildOrchestrationReviewAmendment(
       id: nextValidationId,
       title: `Revalidate corrected implementation (plan ${nextPlanVersion})`,
       description: `Repeat the configured integration validation after independent review of the correction tasks.`,
-      dependsOn: [nextReviewId],
+      // Still after everything else it waited for (another repository's review), now also after the correction's review.
+      dependsOn: [...validationTemplate.dependsOn.filter(id => id !== reviewTask.id && !priorValidationIds.has(id)), nextReviewId],
       required: true
     };
     correctionDefinitions.push(validationDefinition);
