@@ -310,6 +310,18 @@ const PREAPPROVED_SERVERS = new Set(['alpha-task-files', 'alpha-board']);
 const ANTIGRAVITY_TRUSTED_SERVERS = new Set(['alpha-github', 'alpha-project-files', 'alpha-task-files', 'alpha-board']);
 export const antigravityTrustsServer = (name: string): boolean => ANTIGRAVITY_TRUSTED_SERVERS.has(name);
 
+/**
+ * Whether Codex may run a server's unmarked (write) tools without asking. Alpha's preapproved
+ * servers check every call themselves; a catalog server only when the person allowed it in Settings.
+ */
+function codexApprovalMode(name: string, mcp: RunMcpConfig): 'approve' | 'writes' {
+  if (PREAPPROVED_SERVERS.has(name) || mcp.unattendedWrites?.includes(name)) return 'approve';
+  if (!isReservedMcpName(name)) {
+    logInfo(`MCP server "${name}": Codex declines its action tools in this unattended turn; allow them in Settings to change that.`);
+  }
+  return 'writes';
+}
+
 export function codexMcpOverrides(mcp: RunMcpConfig): string[] {
   if (!mcp.configPath) return [];
   let servers: Record<string, McpServerSpec>;
@@ -333,11 +345,7 @@ export function codexMcpOverrides(mcp: RunMcpConfig): string[] {
     // Alpha MCP servers mark read tools explicitly. Let those reads run in
     // unattended Codex turns while leaving every unmarked/write tool gated,
     // unless the person allowed this server's action tools in Settings.
-    const approved = PREAPPROVED_SERVERS.has(name) || Boolean(mcp.unattendedWrites?.includes(name));
-    if (!approved && !isReservedMcpName(name)) {
-      logInfo(`MCP server "${name}": Codex declines its action tools in this unattended turn; allow them in Settings to change that.`);
-    }
-    args.push('-c', `mcp_servers.${name}.default_tools_approval_mode=${toml(approved ? 'approve' : 'writes')}`);
+    args.push('-c', `mcp_servers.${name}.default_tools_approval_mode=${toml(codexApprovalMode(name, mcp))}`);
     // Only the reserved task server receives internal, already-approved path authority.
     // Native tools and arbitrary MCP servers keep their existing approval boundary.
     if (name === 'alpha-task-files') args.push('-c', `mcp_servers.${name}.required=true`, '-c', `mcp_servers.${name}.tool_timeout_sec=180`);
