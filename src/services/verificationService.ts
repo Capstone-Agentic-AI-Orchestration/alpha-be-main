@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { processManager } from './processManager.js';
+import { ALPHA_MAX_CONCURRENT_TASKS } from '../config/env.js';
 import { agentCredentialEnv } from './gitCredentialIsolation.js';
 import { discoverVerificationCommands, readManifest, packageManagerFor, packageManagerBinary, hasScript, verificationScriptProblem, VERIFICATION_TIMEOUT_MS, type PackageManifest, type VerificationCommand } from './repositoryExecution.js';
 import { packageFolderOf, packageFolders } from './packageFolders.js';
@@ -356,6 +357,27 @@ export async function prepareDependencies(runId: string, cwd: string, shouldCont
   }
   recordInstall(cwd, manager, before);
   return { preparation };
+}
+
+/** One machine-wide line for Alpha's heavy checks while specialists run side by side. */
+let checkQueue: Promise<void> = Promise.resolve();
+
+/**
+ * Run a repository's checks. With tasks side by side (ALPHA_MAX_CONCURRENT_TASKS above 1), Alpha's
+ * own check runs (after a task, at acceptance, at final validation) wait their turn, so two builds
+ * and test suites do not compete for the same CPU; the specialists themselves still work at once.
+ */
+export async function runQueuedVerification(options: Parameters<typeof runVerification>[0]): Promise<VerificationResult> {
+  if (ALPHA_MAX_CONCURRENT_TASKS <= 1) return runVerification(options);
+  const previous = checkQueue;
+  let release!: () => void;
+  checkQueue = new Promise<void>(resolve => { release = resolve; });
+  await previous;
+  try {
+    return await runVerification(options);
+  } finally {
+    release();
+  }
 }
 
 export async function runVerification(options: {

@@ -15,7 +15,7 @@ import type { WorkspaceContext } from './workspaceRegistry.js';
 function devSyncRunner(api?: GitHubApi): DevSyncRunner {
   return {
     async sync(_record, snapshot, target) {
-      const [{ orchestrationRunnerAdapter }, { runVerification }, { githubService }, { repositoryChecks }] = await Promise.all([
+      const [{ orchestrationRunnerAdapter }, { runQueuedVerification }, { githubService }, { repositoryChecks }] = await Promise.all([
         import('./orchestrationRuntime.js'), import('./verificationService.js'), import('./githubService.js'), import('./repositoryChecks.js')
       ]);
       return syncBranchWithDev({
@@ -23,7 +23,7 @@ function devSyncRunner(api?: GitHubApi): DevSyncRunner {
         requiredScripts: repositoryChecks(snapshot.tasks.filter(task => task.required), target.repository, snapshot.run.repository)
       }, {
         ensureWorkspaces: current => orchestrationRunnerAdapter.ensureWorkspaces(current),
-        verify: input => runVerification(input),
+        verify: input => runQueuedVerification(input),
         pushBranch: (cwd, branch, repository) => githubService.pushBranch(cwd, branch, repository)
       });
     },
