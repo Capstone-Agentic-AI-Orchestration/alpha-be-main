@@ -19,6 +19,7 @@ import { readSubmittedReport } from './taskReportFile.js';
 export { parseAgentReport } from './orchestrationAgentReport.js';
 import { initialTaskRecords, selectNextReadyTask, allRequiredTasksAccepted, activeTaskIds, isActiveTask, type OrchestrationPublicationRecord, type OrchestrationSnapshot } from './orchestrationStateMachine.js';
 import { dispatchableTasks, stoppedRequiredTask } from './orchestrationParallelism.js';
+import { contractFileForTask } from './orchestrationApiContract.js';
 import { SQLiteService } from './sqliteService.js';
 import { agentProductPicture, storeProductPictureSource } from './productPictureSource.js';
 import { runWithWorkspace } from './workspaceContext.js';
@@ -186,6 +187,11 @@ export interface OrchestrationTaskPackage {
   reportSchemaVersion: number;
   goal: string;
   projectContext: string;
+  /**
+   * The generated API contract file in this task's repository (orchestrationApiContract.ts). An
+   * implementation task builds to it and must leave it unchanged; a review checks both sides use it.
+   */
+  sharedApiContract?: { path: string; role: 'build' | 'review' };
   /**
    * The team product picture (brief, board, chat requests, builds, recorded decisions, open
    * questions), read fresh when the task is dispatched, so a decision made during the build reaches
@@ -1991,6 +1997,7 @@ export class OrchestrationService {
       reportSchemaVersion: ORCHESTRATION_AGENT_REPORT_SCHEMA_VERSION,
       goal: snapshot.run.plan.goal,
       projectContext: snapshot.run.plan.projectContext ?? '',
+      ...sharedApiContractFor(snapshot, task),
       ...(productPicture ? { productPicture } : {}),
       ...(memory.text ? { repositoryMemory: memory.text, repositoryMemorySources: memory.sources } : {}),
       ...(snapshot.run.plan.chatSkillIds?.length ? { chatSkillIds: snapshot.run.plan.chatSkillIds } : {}),
@@ -2266,6 +2273,17 @@ export class OrchestrationService {
 }
 
 /** Preserve direct one-repository service integrations while product builds use saved per-repository workspaces. */
+/** Where this task's repository keeps the generated API contract, and what the task does with it. */
+function sharedApiContractFor(snapshot: OrchestrationSnapshot, task: OrchestrationSnapshot['tasks'][number]): Pick<OrchestrationTaskPackage, 'sharedApiContract'> {
+  const contract = snapshot.run.plan.apiContract;
+  if (!contract) return {};
+  const buildPath = contractFileForTask(contract, task, snapshot.run.repository);
+  if (buildPath) return { sharedApiContract: { path: buildPath, role: 'build' } };
+  if (task.kind !== 'review') return {};
+  const file = contract.files.find(item => sameRepository(item.repository, task.repository ?? snapshot.run.repository));
+  return file ? { sharedApiContract: { path: file.path, role: 'review' } } : {};
+}
+
 function legacySingleRepositoryWorkspace(
   run: OrchestrationSnapshot['run'],
   repository: string
