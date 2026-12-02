@@ -122,6 +122,7 @@ describe('read-only orchestration planner', () => {
     await new OrchestrationPlanner(turn).createPlan({ ...input });
     expect(turn.mock.calls[0][0].prompt).toContain('By default the frontend task goes first');
     expect(turn.mock.calls[0][0].prompt).not.toContain('neither task depends on the other');
+    expect(turn.mock.calls[0][0].prompt).not.toContain('"apiContract"');
   });
   it('plans a shared-contract feature as one plan with side-by-side tasks when contract-first planning is on', async () => {
     const turn = vi.fn(async (_options: CliTurnOptions) => response(plannedJson(plan)));
@@ -131,6 +132,8 @@ describe('read-only orchestration planner', () => {
     expect(prompt).toContain('Make the review in each of their repositories depend on both tasks');
     expect(prompt).toContain('only when later work cannot be specified yet');
     expect(prompt).not.toContain('By default the frontend task goes first');
+    expect(prompt).toContain('also return apiContract');
+    expect(prompt).toContain('"apiContract"');
   });
   it('uses a dedicated planner contract even when a fallback specialist has conflicting instructions', async () => {
     const turn = vi.fn(async (_options: CliTurnOptions) => response(plannedJson(plan)));

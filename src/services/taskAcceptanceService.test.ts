@@ -8,6 +8,7 @@ import { SQLiteService } from './sqliteService.js';
 import { TaskAcceptanceService, finalValidationBlockReason, pathMatchesScope } from './taskAcceptanceService.js';
 import { runWithWorkspace } from './workspaceContext.js';
 import { getHeadCommit } from '../utils/gitUtils.js';
+import { renderApiContract } from './orchestrationApiContract.js';
 
 const workspaceId = 'workspace-acceptance-test';
 const projectId = 'project-acceptance-test';
@@ -1802,3 +1803,66 @@ describe('task acceptance and targeted correction', () => {
     expect(snapshot.run.status).toBe('executing');
   });
 });
+
+/** A frontend and a backend in separate repositories build to one generated contract file. */
+describe('the shared API contract at acceptance', () => {
+  let directory = '';
+  let store: SQLiteService | undefined;
+  afterEach(() => {
+    store?.close();
+    store = undefined;
+    if (directory) fs.rmSync(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    directory = '';
+  });
+
+  it('sends back a task that edited the contract, then accepts it once the file is as generated', async () => {
+    const tempRoot = path.resolve(process.cwd(), '..', '.tmp-tests');
+    fs.mkdirSync(tempRoot, { recursive: true });
+    directory = fs.mkdtempSync(path.join(tempRoot, 'alpha-api-contract-'));
+    const repository = path.join(directory, 'repository');
+    fs.mkdirSync(path.join(repository, 'src'), { recursive: true });
+    git(directory, ['init', '-b', 'main', repository]);
+    fs.writeFileSync(path.join(repository, 'src', 'App.tsx'), 'export const App = () => null;\n');
+    commit(repository, 'Initial fixture');
+    store = new SQLiteService({ dbPath: path.join(directory, 'alpha.db'), seedDefaults: false });
+    runWithWorkspace(workspaceId, () => store!.addAllowedPath(directory, 'contract fixture'));
+    const launches: OrchestrationLaunchRequest[] = [];
+    let branchName = '';
+    const orchestration = new OrchestrationService(store, {
+      async prepare(request) {
+        branchName ||= `alpha/orchestration/${request.runId.replace(/[^a-zA-Z0-9]/g, '').slice(-20).toLowerCase()}`;
+        if (git(repository, ['branch', '--show-current']) !== branchName) git(repository, ['checkout', '-b', branchName]);
+        return { startingCommit: await getHeadCommit(repository), branchName, baseRef: 'HEAD', workingDir: repository };
+      },
+      async launch(request) { launches.push(request); return { prototypeRunId: `prototype-${request.attemptId}` }; }
+    });
+    const apiContract = { models: [], files: [{ repository: 'acme/site', path: 'src/api/contract.ts' }],
+      endpoints: [{ name: 'listRooms', method: 'GET' as const, path: '/api/rooms', request: [], response: [{ name: 'count', type: 'number', optional: false }] }] };
+    const plan = parseOrchestrationPlan({ schemaVersion: 1, goal: 'Show room availability.', exclusions: [], apiContract,
+      requirements: [{ id: 'REQ-ROOMS', description: 'Show available rooms.' }],
+      tasks: [{ id: 'rooms-ui', title: 'Build the rooms screen', description: 'Call listRooms and show the count.', kind: 'frontend', ownerAgentId: 'frontend-agent',
+        dependsOn: [], requirementIds: ['REQ-ROOMS'], acceptanceCriteria: ['The count renders.'], requiredChecks: ['test'], scope: { includePaths: ['src/**'], excludePaths: [] } }] });
+    const snapshot = await startAndApprove(orchestration, { workspaceId, projectId, issueId, repository: 'acme/site', requestKey: 'request-api-contract',
+      requestFingerprint: 'fingerprint-api-contract', createdBy: 'user-test', executorId: 'desktop-test',
+      eligibleAgents: [{ id: 'frontend-agent', role: 'Frontend Agent' }] as const, plan });
+    const acceptance = new TaskAcceptanceService(store, orchestration, { worktreePathFor: () => repository,
+      runVerification: async () => ({ status: 'passed', missingScripts: [], summary: 'Verification passed: npm test.',
+        commands: [{ command: { script: 'test', bin: 'npm', args: ['test'], display: 'npm test' }, exitCode: 0, signal: null, output: '' }] }) });
+    expect(launches[0].taskPackage.sharedApiContract).toEqual({ path: 'src/api/contract.ts', role: 'build' });
+
+    const generated = renderApiContract(plan.apiContract!);
+    fs.mkdirSync(path.join(repository, 'src', 'api'), { recursive: true });
+    fs.writeFileSync(path.join(repository, 'src', 'api', 'contract.ts'), generated.replace('count: number', 'count: string'));
+    fs.writeFileSync(path.join(repository, 'src', 'App.tsx'), 'export const App = () => "Rooms";\n');
+    await orchestration.handleRunnerCompleted(completedRun(launches[0], commit(repository, 'Rooms screen'), ['src/App.tsx', 'src/api/contract.ts']));
+    const sentBack = await acceptance.evaluateAndAccept({ workspaceId, runId: snapshot.run.id, taskId: 'rooms-ui', attemptId: launches[0].attemptId, acceptedBy: 'orchestrator' });
+    expect(sentBack.decision).toBe('retrying');
+    expect(launches[1].taskPackage.corrections.join(' ')).toContain('The shared API contract src/api/contract.ts was changed or removed.');
+
+    fs.writeFileSync(path.join(repository, 'src', 'api', 'contract.ts'), generated);
+    await orchestration.handleRunnerCompleted(completedRun(launches[1], commit(repository, 'Restore the contract'), ['src/api/contract.ts']));
+    const accepted = await acceptance.evaluateAndAccept({ workspaceId, runId: snapshot.run.id, taskId: 'rooms-ui', attemptId: launches[1].attemptId, acceptedBy: 'orchestrator' });
+    expect(accepted.decision).toBe('awaiting_approval');
+  });
+});
+
