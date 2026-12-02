@@ -3,7 +3,6 @@ import path from 'node:path';
 import { activeTaskIds, type OrchestrationRunRecord, type OrchestrationSnapshot, type OrchestrationRepositoryWorkspace } from './orchestrationStateMachine.js';
 import type { ProjectRoot } from './projectFiles.js';
 import { addDetachedWorktree, removeDetachedWorktree } from '../utils/gitUtils.js';
-import { logError } from '../utils/logger.js';
 
 import { canonicalRepository } from '../utils/repositoryName.js';
 
@@ -85,13 +84,14 @@ export interface SiblingReadCopy { repositoryDir: string; dir: string }
  * repository's last accepted commit instead; the shared contract and the task text say what is
  * coming. Falls back to the live copy if the read-only copy cannot be made.
  */
-export async function siblingReadRootsForTask(snapshot: OrchestrationSnapshot, taskRepository: string, label: string): Promise<{ roots: ProjectRoot[]; copies: SiblingReadCopy[] }> {
+export async function siblingReadRootsForTask(snapshot: OrchestrationSnapshot, taskRepository: string, label: string): Promise<{ roots: ProjectRoot[]; copies: SiblingReadCopy[]; failures: string[] }> {
   const busy = new Set(activeTaskIds(snapshot.run).flatMap(id => {
     const task = snapshot.tasks.find(item => item.id === id);
     return task ? [canonicalRepository(task.repository ?? snapshot.run.repository)] : [];
   }));
   const roots: ProjectRoot[] = [];
   const copies: SiblingReadCopy[] = [];
+  const failures: string[] = [];
   for (const root of siblingReadRoots(snapshot.run, taskRepository)) {
     const workspace = busy.has(canonicalRepository(root.repo)) ? repositoryWorkspaceForRun(snapshot.run, root.repo) : undefined;
     const commit = workspace && lastAcceptedCommit(snapshot, root.repo ?? '', workspace.baseCommit);
@@ -106,16 +106,18 @@ export async function siblingReadRootsForTask(snapshot: OrchestrationSnapshot, t
       copies.push({ repositoryDir: workspace.worktreePath, dir });
       roots.push({ ...root, dir: fs.realpathSync.native(dir) });
     } catch (error) {
-      logError(`Could not make a read-only copy of ${root.repo}; the task reads its working copy:`, error instanceof Error ? error.message : String(error));
+      failures.push(`Could not make a read-only copy of ${root.repo}; the task reads its working copy: ${error instanceof Error ? error.message : String(error)}`);
       roots.push(root);
     }
   }
-  return { roots, copies };
+  return { roots, copies, failures };
 }
 
-export async function removeSiblingReadCopies(copies: readonly SiblingReadCopy[]): Promise<void> {
-  await Promise.all(copies.map(copy => removeDetachedWorktree(copy.repositoryDir, copy.dir).catch(error =>
-    logError(`Could not remove the read-only copy ${copy.dir}:`, error instanceof Error ? error.message : String(error)))));
+/** Remove a run's read-only copies; returns what could not be removed. */
+export async function removeSiblingReadCopies(copies: readonly SiblingReadCopy[]): Promise<string[]> {
+  const results = await Promise.all(copies.map(copy => removeDetachedWorktree(copy.repositoryDir, copy.dir).then(() => '', error =>
+    `Could not remove the read-only copy ${copy.dir}: ${error instanceof Error ? error.message : String(error)}`)));
+  return results.filter(Boolean);
 }
 
 /** The repository's latest accepted commit in this build, or its base when nothing was accepted there yet. */

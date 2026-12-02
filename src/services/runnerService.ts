@@ -394,7 +394,8 @@ async function buildSiblingRoots(orchestrationRunId: string, taskRepository: str
   try {
     const snapshot = sqliteService.getOrchestrationSnapshot(orchestrationRunId);
     if (!snapshot) return [];
-    const { roots, copies } = await siblingReadRootsForTask(snapshot, taskRepository, runId);
+    const { roots, copies, failures } = await siblingReadRootsForTask(snapshot, taskRepository, runId);
+    for (const failure of failures) logError(failure);
     if (copies.length) siblingReadCopies.set(runId, copies);
     return roots;
   } catch {
@@ -408,7 +409,7 @@ function cleanupRunScratch(runId: string): void {
   const copies = siblingReadCopies.get(runId);
   if (!copies) return;
   siblingReadCopies.delete(runId);
-  void removeSiblingReadCopies(copies);
+  void removeSiblingReadCopies(copies).then(failures => failures.forEach(failure => logError(failure)));
 }
 
 /**
