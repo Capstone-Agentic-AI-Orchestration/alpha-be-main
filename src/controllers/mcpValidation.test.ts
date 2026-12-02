@@ -1,11 +1,25 @@
 import { describe, it, expect } from 'vitest';
-import { mcpNameError, mcpServerError, toServerSpec, MCP_SPEC_MAX_BYTES } from './mcpValidation.js';
+import { mcpNameError, mcpServerError, mcpSettingsError, toServerSpec, MCP_SPEC_MAX_BYTES } from './mcpValidation.js';
 
 describe('mcpNameError', () => {
   it('accepts a plain name', () => {
     expect(mcpNameError('my-postgres')).toBeNull();
     expect(mcpNameError('internal_docs')).toBeNull();
     expect(mcpNameError('s3')).toBeNull();
+  });
+
+  it('reserves alpha- names for Alpha\'s built-in servers', () => {
+    expect(mcpNameError('alpha-github')).toMatch(/reserved/);
+    expect(mcpNameError('alpha-anything')).toMatch(/reserved/);
+    expect(mcpNameError('alphabet')).toBeNull();
+  });
+
+  it('accepts only the two boolean switches as settings', () => {
+    expect(mcpSettingsError({ enabled: false })).toBeNull();
+    expect(mcpSettingsError({ unattendedWrites: true, enabled: true })).toBeNull();
+    expect(mcpSettingsError({})).not.toBeNull();
+    expect(mcpSettingsError({ enabled: 'no' })).not.toBeNull();
+    expect(mcpSettingsError({ grantedTo: [] })).not.toBeNull();
   });
 
   it('requires a name', () => {

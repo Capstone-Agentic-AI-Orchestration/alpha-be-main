@@ -103,7 +103,7 @@ beforeEach(async () => {
     invocations.push(options);
     return { bin: 'test-only-not-spawned', args: [], family: 'claude', env: {} };
   } }));
-  vi.doMock('./mcpConfigService.js', () => ({ writeRunMcpConfig: () => ({ serverNames: [] }), cleanupRunMcpConfig: vi.fn(), hostingScopeFor: () => undefined }));
+  vi.doMock('./mcpConfigService.js', () => ({ writeRunMcpConfig: () => ({ serverNames: [] }), cleanupRunMcpConfig: vi.fn(), hostingScopeFor: () => undefined, effectiveMcpServers: (grants?: string[]) => grants ?? [] }));
   vi.doMock('./orchestrationWorktreeRecovery.js', () => ({ worktreeChangesHash: async () => 'verified-snapshot' }));
   vi.doMock('./customCliArgs.js', () => ({ buildEnv: () => ({ env: {} }), reportIgnoredProjectEnv: vi.fn() }));
   vi.doMock('./gitCredentialIsolation.js', () => ({ agentCredentialEnv: () => ({}) }));

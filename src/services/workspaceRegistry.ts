@@ -110,6 +110,8 @@ const CAPABILITIES: Record<WorkspaceRole, readonly WorkspaceCapability[]> = {
     // Developers can maintain the local personas they are responsible for.
     'agent.manage',
     'mcp.read',
+    // Their own desktop's MCP catalog: the servers this computer runs for their agents.
+    'mcp.manage',
     'mcp.execute',
     'agent.run',
     'squad.read',
@@ -156,15 +158,16 @@ const CAPABILITIES: Record<WorkspaceRole, readonly WorkspaceCapability[]> = {
      * configure agents and squads. None of it runs in the cloud: every route
      * that starts agent work is `desktopOnly`, and the hosted web app hides
      * these screens from a PM. The cloud still needs the grants, because the
-     * desktop app calls it for chat sync and for an agent's MCP runtime config.
+     * desktop app calls it for chat sync.
      *
-     * No `mcp.manage`, as for developers: a workspace MCP server is a command
-     * every member's desktop launches, so adding one stays an admin's call.
+     * `mcp.manage` covers only the PM's own desktop catalog: MCP servers are
+     * set up per computer, and the cloud refuses the MCP routes.
      */
     'agent.read',
     'agent.run',
     'agent.manage',
     'mcp.read',
+    'mcp.manage',
     'mcp.execute',
     'squad.read',
     'squad.run',

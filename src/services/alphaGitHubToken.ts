@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 
 import { ALPHA_CLOUD_API, ALPHA_DIR, GITHUB_CLIENT_ID, GITHUB_SCOPE, IS_PACKAGED_DESKTOP } from '../config/env.js';
 import { logError, logInfo } from '../utils/logger.js';
+import { secretSealer } from './secretSealer.js';
 
 /**
  * Alpha's own GitHub credential, so the desktop stops borrowing the machine's.
@@ -99,28 +100,8 @@ export interface ProfileSummary {
   remembered: boolean;
 }
 
-/**
- * Encryption for secrets at rest, supplied by the desktop shell.
- *
- * The packaged app sets this from Electron's `safeStorage` (Windows DPAPI:
- * readable only by this Windows user) before it loads the daemon. A daemon run
- * from source has no Electron, so it falls back to a file readable only by
- * this user -- the protection the single credential file always had.
- */
-interface SecretSealer {
-  available(): boolean;
-  seal(plain: string): string;
-  open(sealed: string): string;
-}
-
-function sealer(): SecretSealer | null {
-  const candidate = (globalThis as { __alphaSecretSealer?: SecretSealer }).__alphaSecretSealer;
-  try {
-    return candidate?.available() ? candidate : null;
-  } catch {
-    return null;
-  }
-}
+/** See secretSealer: Electron's safeStorage when packaged, a 0600 file from source. */
+const sealer = secretSealer;
 
 interface VaultEntry {
   sealing: 'os' | 'none';

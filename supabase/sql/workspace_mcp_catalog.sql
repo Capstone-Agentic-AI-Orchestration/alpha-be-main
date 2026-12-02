@@ -1,3 +1,6 @@
+-- SUPERSEDED by migrations/20261202120000_retire_workspace_mcp_catalog.sql.
+-- MCP servers are configured per desktop; do not apply this file again.
+--
 -- Workspace-shared MCP definitions.
 --
 -- Apply this complete file in the Supabase SQL Editor until the Supabase CLI

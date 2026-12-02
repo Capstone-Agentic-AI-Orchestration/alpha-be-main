@@ -15,7 +15,7 @@ import { resolveProjectWorkspace, allowAttachedWorkspace } from './workspaceServ
 import { agentReadiness } from './agentReadiness.js';
 import { buildEnv, reportIgnoredProjectEnv } from './customCliArgs.js';
 import { mergeUsage, hasUsage } from './runUsage.js';
-import { writeRunMcpConfig, cleanupRunMcpConfig, hostingScopeFor, type BoardRunScope } from './mcpConfigService.js';
+import { writeRunMcpConfig, cleanupRunMcpConfig, effectiveMcpServers, hostingScopeFor, type BoardRunScope } from './mcpConfigService.js';
 import { readSubmittedReport, submittedReportPath } from './taskReportFile.js';
 import { designStackLines } from './designStack.js';
 import { workspaceRegistry } from './workspaceRegistry.js';
@@ -838,16 +838,18 @@ export class RunnerService extends EventEmitter {
     const taskAccess = nativeEdits
       ? { approvalMode: 'approve' as const, projectRoots: taskRoots!.slice(0, 1) }
       : { approvalMode: 'ask' as const, projectRoots: taskRoots };
-    const taskMcpServers = task ? ['alpha-task-files', ...(['audit', 'review', 'delivery'].includes(task.kind) ? ['alpha-github'] : [])] : persona.mcpServers;
+    /*
+     * A build task gets Alpha's task tools only. Any other run gets the agent's
+     * built-in permissions plus every enabled server in this computer's catalog:
+     * MCP servers are set up once per desktop, not granted agent by agent.
+     */
+    const taskMcpServers = task ? ['alpha-task-files', ...(['audit', 'review', 'delivery'].includes(task.kind) ? ['alpha-github'] : [])] : effectiveMcpServers(persona.mcpServers);
     /*
      * A specialist in a build may read the board and comment on its own card,
      * as the developer who started the build. Nothing else on the board: card
      * changes are the Manager Agent's, for a developer who asks.
      */
     const boardScope = task ? await specialistBoardScope(ctx.orchestration!.orchestrationRunId, agent.id ?? null, persona.name) : undefined;
-    const workspaceMcpRuntime = !ctx.orchestration && agent.id
-      ? await supabaseService.workspaceMcpRuntime(agent.id, ctx.workspaceId ?? currentWorkspaceId())
-      : null;
     reportIgnoredProjectEnv(ctx.project);
     const { env } = buildEnv(agent.envVars);
     /*
@@ -857,7 +859,7 @@ export class RunnerService extends EventEmitter {
      */
     const mcp = writeRunMcpConfig(
       runId,
-      workspaceMcpRuntime?.mcpServers ?? (boardScope ? [...taskMcpServers, 'alpha-board'] : taskMcpServers),
+      boardScope ? [...taskMcpServers, 'alpha-board'] : taskMcpServers,
       env,
       cwd,
       access,
@@ -870,8 +872,6 @@ export class RunnerService extends EventEmitter {
         dependencyAudit: task.dependencyAudit, role: persona.role, auditDirectory: path.join(runDir, 'audits'),
         reportFile: submittedReportPath(runId), reportSchemaVersion: ctx.orchestration?.taskPackage.reportSchemaVersion,
         checkRecordKey: this.checkRecordKeyFor(runId) } : undefined,
-      workspaceMcpRuntime?.servers,
-      Boolean(!ctx.orchestration && agent.id && supabaseService.sharesBoard()),
       boardScope
     );
 
