@@ -95,6 +95,22 @@ describe('tasks side by side', () => {
     expect(launched(launch)).toEqual(['web-ui', 'api-routes']);
   });
 
+  it('finishes a rate-limited build one task at a time and runs the limited task again', async () => {
+    const { orchestration, launch, snapshot } = await running(2);
+    const limited = attemptFor(snapshot, 'web-ui');
+    const afterLimit = await orchestration.handleRunnerFailed({ id: limited.prototypeRunId!, workspaceId: 'ws-default', status: 'failed',
+      orchestrationRunId: snapshot.run.id, orchestrationTaskId: 'web-ui', orchestrationAttemptId: limited.id, stages: [],
+      activities: [{ kind: 'error', message: 'Run failed: the provider returned 429 Too Many Requests.' }] } as any);
+    expect(afterLimit!.run.status).toBe('executing');
+    expect(afterLimit!.tasks.find(item => item.id === 'web-ui')!.status).toBe('ready');
+    expect(launched(launch)).toEqual(['web-ui', 'api-routes']);
+
+    // Once the backend settles, the frontend runs again, alone: web-copy waits its turn.
+    const settled = await finish(orchestration, afterLimit!, 'api-routes');
+    expect(launched(launch)).toEqual(['web-ui', 'api-routes', 'web-ui']);
+    expect(activeTaskIds(settled.run)).toEqual(['web-ui']);
+  });
+
   it('stops every running specialist when the build is cancelled', async () => {
     const { orchestration, cancel, snapshot } = await running(2);
     const cancelled = await orchestration.cancelRun({ workspaceId: 'ws-default', runId: snapshot.run.id, actorId: 'user' });

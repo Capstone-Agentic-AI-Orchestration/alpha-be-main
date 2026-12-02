@@ -7,7 +7,7 @@ import type { PrototypeRun, RunVerificationEvidence } from '../models/index.js';
 import { normalizeAndValidateAgentReport } from './orchestrationAgentReport.js';
 import type { OrchestrationAgentReport } from './orchestrationContract.js';
 import { getCurrentBranch, getGitChangedPaths, getGitFileAtCommit, getHeadCommit, isGitWorkingTreeClean } from '../utils/gitUtils.js';
-import { runVerification, type VerificationResult } from './verificationService.js';
+import { runQueuedVerification, runVerification, type VerificationResult } from './verificationService.js';
 import { clearCheckpointByproducts } from './runByproducts.js';
 import { projectRunWorkspacePath } from './workspaceService.js';
 import { runWithWorkspace } from './workspaceContext.js';
@@ -200,7 +200,7 @@ export class TaskAcceptanceService {
       getGitChangedPaths,
       getGitFileAtCommit,
       worktreePathFor: projectRunWorkspacePath,
-      runVerification,
+      runVerification: runQueuedVerification,
       clearByproducts: clearCheckpointByproducts,
       ...dependencies
     };

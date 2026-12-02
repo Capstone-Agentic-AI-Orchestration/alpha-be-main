@@ -1,7 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { OrchestrationRunRecord, OrchestrationSnapshot, OrchestrationRepositoryWorkspace } from './orchestrationStateMachine.js';
+import { activeTaskIds, type OrchestrationRunRecord, type OrchestrationSnapshot, type OrchestrationRepositoryWorkspace } from './orchestrationStateMachine.js';
 import type { ProjectRoot } from './projectFiles.js';
+import { addDetachedWorktree, removeDetachedWorktree } from '../utils/gitUtils.js';
+import { logError } from '../utils/logger.js';
 
 import { canonicalRepository } from '../utils/repositoryName.js';
 
@@ -72,5 +74,57 @@ export function planRepositoryCoverage(run: OrchestrationRunRecord): { repositor
     ...(run.plan?.milestones ?? []).flatMap(milestone => milestone.repositories)
   ].filter((value): value is string => Boolean(value)).map(canonicalRepository));
   return { repositories, optionalRepositories: repositories.filter(repository => !used.has(canonicalRepository(repository))) };
+}
+
+/** A read-only copy made for one specialist run; removed when that run ends. */
+export interface SiblingReadCopy { repositoryDir: string; dir: string }
+
+/**
+ * The other repositories a task may read. While one of them has a task of its own running beside
+ * this one, its working copy is half-written, so this task reads a detached copy at that
+ * repository's last accepted commit instead; the shared contract and the task text say what is
+ * coming. Falls back to the live copy if the read-only copy cannot be made.
+ */
+export async function siblingReadRootsForTask(snapshot: OrchestrationSnapshot, taskRepository: string, label: string): Promise<{ roots: ProjectRoot[]; copies: SiblingReadCopy[] }> {
+  const busy = new Set(activeTaskIds(snapshot.run).flatMap(id => {
+    const task = snapshot.tasks.find(item => item.id === id);
+    return task ? [canonicalRepository(task.repository ?? snapshot.run.repository)] : [];
+  }));
+  const roots: ProjectRoot[] = [];
+  const copies: SiblingReadCopy[] = [];
+  for (const root of siblingReadRoots(snapshot.run, taskRepository)) {
+    const workspace = busy.has(canonicalRepository(root.repo)) ? repositoryWorkspaceForRun(snapshot.run, root.repo) : undefined;
+    const commit = workspace && lastAcceptedCommit(snapshot, root.repo ?? '', workspace.baseCommit);
+    if (!workspace || !commit) {
+      roots.push(root);
+      continue;
+    }
+    const dir = `${workspace.worktreePath}-read-${label.replace(/[^A-Za-z0-9-]/g, '').slice(-24)}`;
+    try {
+      await removeDetachedWorktree(workspace.worktreePath, dir);
+      await addDetachedWorktree(workspace.worktreePath, dir, commit);
+      copies.push({ repositoryDir: workspace.worktreePath, dir });
+      roots.push({ ...root, dir: fs.realpathSync.native(dir) });
+    } catch (error) {
+      logError(`Could not make a read-only copy of ${root.repo}; the task reads its working copy:`, error instanceof Error ? error.message : String(error));
+      roots.push(root);
+    }
+  }
+  return { roots, copies };
+}
+
+export async function removeSiblingReadCopies(copies: readonly SiblingReadCopy[]): Promise<void> {
+  await Promise.all(copies.map(copy => removeDetachedWorktree(copy.repositoryDir, copy.dir).catch(error =>
+    logError(`Could not remove the read-only copy ${copy.dir}:`, error instanceof Error ? error.message : String(error)))));
+}
+
+/** The repository's latest accepted commit in this build, or its base when nothing was accepted there yet. */
+function lastAcceptedCommit(snapshot: OrchestrationSnapshot, repository: string, baseCommit: string | undefined): string | undefined {
+  const accepted = [...snapshot.attempts].reverse().find(attempt => {
+    const task = snapshot.tasks.find(item => item.id === attempt.taskId);
+    return attempt.status === 'accepted' && attempt.resultCommit && task &&
+      canonicalRepository(task.repository ?? snapshot.run.repository) === canonicalRepository(repository);
+  });
+  return accepted?.resultCommit ?? baseCommit;
 }
 

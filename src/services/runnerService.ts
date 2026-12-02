@@ -32,10 +32,10 @@ import { updateIssueAndPush } from './boardWriteThrough.js';
 import { mcpAccessFor, McpAccess } from './autonomyPolicy.js';
 import { isFinalSquadMember } from './squadPosition.js';
 import { workspaceQueue } from './workspaceQueue.js';
-import { runVerification, shouldRunRepositoryVerification, verificationTargets, type VerificationResult } from './verificationService.js';
+import { runQueuedVerification, shouldRunRepositoryVerification, verificationTargets, type VerificationResult } from './verificationService.js';
 import { reusableTaskChecks, sourceFingerprint, TASK_CHECKS_FILE } from './taskCheckRecord.js';
 import { describeRepositoryExecution } from './repositoryExecution.js';
-import { repositoryWorkspaceForTask, siblingReadRoots } from './orchestrationWorkspace.js';
+import { removeSiblingReadCopies, repositoryWorkspaceForTask, siblingReadRootsForTask, type SiblingReadCopy } from './orchestrationWorkspace.js';
 import { discardUncommittedByproducts, generatedLockfiles, leaveOutRunByproducts, workChangedSince } from './runByproducts.js';
 import { taskChangeBaseline } from './orchestrationCheckpoints.js';
 import { codeTaskAllowsPath, pathMatchesScope } from '../utils/pathScope.js';
@@ -386,14 +386,29 @@ class SkipPullRequest extends Error {}
  * that person cannot be resolved or may no longer operate agents, and the
  * board pass is checked again on every call.
  */
+/** Read-only copies of other repositories made for a run (siblingReadRootsForTask), by run ID. */
+const siblingReadCopies = new Map<string, SiblingReadCopy[]>();
+
 /** The build's other repositories a task may read; none when the run cannot be loaded. */
-function buildSiblingRoots(orchestrationRunId: string, taskRepository: string) {
+async function buildSiblingRoots(orchestrationRunId: string, taskRepository: string, runId: string) {
   try {
-    const run = sqliteService.getOrchestrationSnapshot(orchestrationRunId)?.run;
-    return run ? siblingReadRoots(run, taskRepository) : [];
+    const snapshot = sqliteService.getOrchestrationSnapshot(orchestrationRunId);
+    if (!snapshot) return [];
+    const { roots, copies } = await siblingReadRootsForTask(snapshot, taskRepository, runId);
+    if (copies.length) siblingReadCopies.set(runId, copies);
+    return roots;
   } catch {
     return [];
   }
+}
+
+/** Everything a run made for its spawn: the MCP config, and read-only copies of other repositories. */
+function cleanupRunScratch(runId: string): void {
+  cleanupRunMcpConfig(runId);
+  const copies = siblingReadCopies.get(runId);
+  if (!copies) return;
+  siblingReadCopies.delete(runId);
+  void removeSiblingReadCopies(copies);
 }
 
 /**
@@ -840,7 +855,7 @@ export class RunnerService extends EventEmitter {
     const taskRepository = task?.repository ?? issue.githubRepo ?? 'task';
     // Named after the repository, not the hashed worktree folder, so paths the tools show read naturally.
     // The task's own repository first: reads default to it, and writes only ever go there.
-    const siblingRoots = task ? buildSiblingRoots(ctx.orchestration!.orchestrationRunId, taskRepository) : [];
+    const siblingRoots = task ? await buildSiblingRoots(ctx.orchestration!.orchestrationRunId, taskRepository, runId) : [];
     const taskRoots = task ? [{ name: taskRepository.split('/').pop() || path.basename(cwd), repo: taskRepository, dir: cwd }, ...siblingRoots] : undefined;
     const nativeEdits = Boolean(task && isImplementationTask(task.kind) && !ctx.orchestration?.taskPackage.reportCorrection &&
       nativeTaskEditsEnabled(persona.modelProvider));
@@ -965,7 +980,7 @@ export class RunnerService extends EventEmitter {
     // progress, after the queue's initial shouldStart check.
     const latestBeforeSpawn = sqliteService.getPrototypeRun(runId);
     if (!latestBeforeSpawn || latestBeforeSpawn.status !== 'running' || this.cancellationRequests.has(runId)) {
-      cleanupRunMcpConfig(runId);
+      cleanupRunScratch(runId);
       return;
     }
 
@@ -1344,7 +1359,7 @@ ${instructions}${remoteSection}${hostingSection}${computerServersSection(mcpServ
   ) {
     // The persona file and any MCP config exist only for the duration of the
     // spawn; leaving them would accumulate a directory per run.
-    cleanupRunMcpConfig(runId);
+    cleanupRunScratch(runId);
 
     const run = sqliteService.getPrototypeRun(runId);
     if (!run) return;
@@ -1980,7 +1995,7 @@ ${issue.description}
         logError(`Could not reuse the agent's checks for run ${runId}; running them:`, error);
       }
     }
-    return runVerification({
+    return runQueuedVerification({
       runId,
       cwd,
       requiredScripts: requiredChecks,
