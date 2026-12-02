@@ -4,16 +4,15 @@ import { canTransition, canonicalJson, contentHash, nextAction, revisionsUsed, r
 const base: StageState = { stage: 'poc', round: null, finalDelivered: false, requests: [] };
 
 describe('project stage rules', () => {
-  it('moves forward one stage at a time, and lets a legacy project pick where it starts', () => {
-    // The contract is signed in person: POC goes straight to development. A project left in the old Contract stage does too.
-    expect(canTransition('poc', 'development')).toBe(true);
-    expect(canTransition('poc', 'contract')).toBe(false);
-    expect(canTransition('contract', 'development')).toBe(true);
-    expect(canTransition('development', 'completed')).toBe(true);
-    expect(canTransition('development', 'poc')).toBe(false);
-    expect(canTransition('completed', 'development')).toBe(false);
-    expect(canTransition('unset', 'development')).toBe(true);
-    expect(canTransition('unset', 'contract')).toBe(false);
+  it('lets the PM put a project in any of the three stages, forward or back', () => {
+    for (const [from, to] of [['poc', 'development'], ['poc', 'completed'], ['development', 'poc'], ['completed', 'development'],
+      ['completed', 'poc'], ['contract', 'development'], ['unset', 'poc'], ['unset', 'completed']] as const) {
+      expect(canTransition(from, to)).toBe(true);
+    }
+    // Never to the stage it already shows (the old Contract stage reads as the POC), and never back to Contract or unset.
+    for (const [from, to] of [['poc', 'poc'], ['contract', 'poc'], ['development', 'development'], ['poc', 'contract'], ['poc', 'unset']] as const) {
+      expect(canTransition(from, to)).toBe(false);
+    }
   });
 
   it('counts a round only when it holds a revision, and marks rounds past the limit as extra', () => {
@@ -28,13 +27,9 @@ describe('project stage rules', () => {
 
   it('says whose turn it is', () => {
     expect(nextAction({ ...base, stage: 'unset' })).toMatchObject({ who: 'pm', kind: 'set_stage' });
-    // The POC: the PM shares a mockup, the client reviews it, and once it is approved
-    // (and the contract signed in person) the PM starts development.
-    expect(nextAction(base)).toMatchObject({ who: 'pm', kind: 'share_poc', label: 'Share the POC mockup' });
-    expect(nextAction({ ...base, poc: { status: 'published', number: 2 } })).toMatchObject({ who: 'client', kind: 'review_poc', label: 'Review POC mockup v2' });
-    expect(nextAction({ ...base, poc: { status: 'changes_requested', number: 2 } })).toMatchObject({ who: 'pm', kind: 'share_poc' });
-    expect(nextAction({ ...base, poc: { status: 'approved', number: 2 } })).toMatchObject({ who: 'pm', kind: 'start_development' });
-    expect(nextAction({ ...base, stage: 'contract' })).toMatchObject({ who: 'pm', kind: 'start_development' });
+    // The POC is talked through in the conversation: nobody's turn until the PM moves the project on.
+    expect(nextAction(base)).toBeNull();
+    expect(nextAction({ ...base, stage: 'contract' })).toBeNull();
     const dev = { ...base, stage: 'development' as const };
     expect(nextAction(dev)).toMatchObject({ who: 'pm', kind: 'share_build' });
     expect(nextAction({ ...dev, round: { status: 'open', number: 1 } })).toMatchObject({ who: 'client', kind: 'submit_round' });

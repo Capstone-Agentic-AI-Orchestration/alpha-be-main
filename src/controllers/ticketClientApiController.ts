@@ -21,6 +21,7 @@ import type { ClientProjectConversation } from '../services/clientProjectConvers
 import type { ClientProjectStages } from '../services/clientProjectStages.js';
 import type { ProjectUat } from '../services/projectUat.js';
 import { sendUatEvidence } from './projectUatController.js';
+import { pocMockupsRemoved } from './clientProjectStageController.js';
 import {
   readTicketClientCookie, ticketClientCookieNames, ticketClientOriginAllowed,
   ticketClientOriginPolicyValid, type TicketClientSessionCookiePolicy,
@@ -356,7 +357,7 @@ export function createTicketClientApiRouter(
       }));
     }
     if (application.projectStages) {
-      // The project's stages (POC → Contract → Development → Completed), shown in its conversation.
+      // The project's stages (Proof of concept → Development → Completed), shown in its conversation.
       const stages = application.projectStages;
       const stagePath = projectPath + '/stage';
       const target = (req: Request) => ({ workspaceId: req.params.workspaceId, projectId: req.params.projectId });
@@ -378,10 +379,7 @@ export function createTicketClientApiRouter(
         stages.submitRound(target(req), subject, req.params.roundId, req.body)));
       router.post(stagePath + '/final/accept', write((req, subject) => stages.acceptFinal(target(req), subject, req.body)));
       router.post(stagePath + '/requests', write((req, subject) => stages.requestChange(target(req), subject, req.body)));
-      router.post(stagePath + '/poc/:pocId/changes', write((req, subject) =>
-        stages.requestPocChanges(target(req), subject, req.params.pocId, req.body)));
-      router.post(stagePath + '/poc/:pocId/approve', write((req, subject) =>
-        stages.approvePoc(target(req), subject, req.params.pocId, req.body)));
+      router.post(stagePath + '/poc/:pocId/:step', write(async () => { throw pocMockupsRemoved(); }));
     }
   }
 
