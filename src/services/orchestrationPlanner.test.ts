@@ -86,6 +86,35 @@ describe('read-only orchestration planner', () => {
         eligibleAgents: [...input.eligibleAgents, { id: 'security', role: 'Security / Code Quality Agent' }] });
       expect(turn).toHaveBeenCalledTimes(1);
       expect(result.plan.tasks.find(task => task.id === 'lock')?.scope.includePaths).toEqual(['apps/api/**', 'apps/api/package-lock.json']);
+      expect(result.plan.tasks.find(task => task.id === 'lock')?.acceptanceCriteria).toContain(
+        'Generate and commit apps/api/package-lock.json with project_generate_lockfile (folder "apps/api"); final Security verification fails without it.');
+    } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+  });
+  it('tells the owner to create a monorepo root lockfile when the root only holds workspace tooling', async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'alpha-monorepo-root-lock-'));
+    try {
+      fs.writeFileSync(path.join(directory, 'package.json'), '{"name":"hotel","devDependencies":{"concurrently":"^9.2.1"}}');
+      for (const app of ['api', 'web']) {
+        fs.mkdirSync(path.join(directory, 'apps', app), { recursive: true });
+        fs.writeFileSync(path.join(directory, 'apps', app, 'package.json'), '{"dependencies":{"zod":"^3"}}');
+        fs.writeFileSync(path.join(directory, 'apps', app, 'package-lock.json'), '{}');
+      }
+      const requirements = [{ id: 'SEC', description: 'Verify reproducible dependency versions.' }];
+      const proposed = { schemaVersion: 1, goal: 'Verify reproducible dependency versions.', requirements, tasks: [
+        { id: 'lock', title: 'Prepare dependencies', description: 'Refresh the lockfiles.', kind: 'backend', ownerAgentId: 'backend-agent',
+          repository: 'acme/hotel', requirementIds: ['SEC'], acceptanceCriteria: ['The lockfiles are committed.'], requiredChecks: ['test'], scope: { includePaths: ['apps/api/**', 'package.json'] } },
+        { id: 'verify', title: 'Verify dependencies', description: 'Run the final Security scan.', kind: 'review', ownerAgentId: 'security', repository: 'acme/hotel',
+          dependsOn: ['lock'], requirementIds: ['SEC'], acceptanceCriteria: ['Current dependencies are verified.'], dependencyAudit: { scanner: 'npm', purpose: 'verification' } }] };
+      const turn = vi.fn(async (_options: CliTurnOptions) => response(plannedJson(proposed)));
+      const result = await new OrchestrationPlanner(turn).createPlan({ ...input, cwd: directory, goal: proposed.goal, buildSteps: [], approvedRequirements: requirements,
+        milestoneContext: { id: 'verify', title: 'Verify', objective: proposed.goal },
+        repositories: [{ repository: 'acme/hotel', repositoryContext: 'apps/api and apps/web.', availableScripts: ['test'] }],
+        repositoryRoots: [{ name: 'hotel', repo: 'acme/hotel', dir: directory }],
+        eligibleAgents: [...input.eligibleAgents, { id: 'security', role: 'Security / Code Quality Agent' }] });
+      const lock = result.plan.tasks.find(task => task.id === 'lock');
+      expect(lock?.scope.includePaths).toContain('package-lock.json');
+      expect(lock?.acceptanceCriteria).toContain(
+        'Generate and commit package-lock.json with project_generate_lockfile (no folder: the repository root); final Security verification fails without it.');
     } finally { fs.rmSync(directory, { recursive: true, force: true }); }
   });
   it('uses a dedicated planner contract even when a fallback specialist has conflicting instructions', async () => {

@@ -30,6 +30,8 @@ let releasePlanning: ReturnType<typeof vi.fn>;
 let removeWorktree: ReturnType<typeof vi.fn>;
 let recordPlanningRecovery: ReturnType<typeof vi.fn>;
 let previousOrchestrationFlag: string | undefined;
+/** Readiness for one agent; every agent is ready unless a test says otherwise. */
+let readinessOf: ((agent: any) => any) | undefined;
 
 async function load(
   runtimeOrchestrationAvailable = true,
@@ -193,7 +195,7 @@ async function load(
     orderedMembers: (squad: any) => squad.memberAgentIds,
     squadRunner: { startSquadRun }
   }));
-  vi.doMock('../services/agentReadiness.js', () => ({ agentReadiness: () => ({ status: 'ready', detail: 'Ready' }) }));
+  vi.doMock('../services/agentReadiness.js', () => ({ agentReadiness: (agent: any) => readinessOf?.(agent) ?? ({ status: 'ready', detail: 'Ready' }) }));
   vi.doMock('./personaService.js', () => ({
     resolveAgent: (agent: any) => ({
       id: agent.id, name: agent.name, role: agent.role, modelProvider: 'OpenAI', modelName: plannerModel ?? agent.modelName ?? '',
@@ -236,6 +238,7 @@ async function load(
 
 afterEach(() => {
   if (checkoutDir) fs.rmSync(checkoutDir, { recursive: true, force: true });
+  readinessOf = undefined;
   for (const mod of [
     '../store/stores.js', '../utils/gitUtils.js', './workspaceService.js', './projectBindings.js',
     '../services/workspaceContext.js', './workspaceRegistry.js', './squadRunner.js',
@@ -445,6 +448,27 @@ describe('project builds triggered from chat', () => {
       if (previousHome === undefined) delete process.env.ALPHA_HOME; else process.env.ALPHA_HOME = previousHome;
       fs.rmSync(home, { recursive: true, force: true });
     }
+  });
+
+  it('names the specialist left out as not ready when the plan then fails its owner checks', async () => {
+    readinessOf = (agent: any) => agent.id === 'agent-2'
+      ? { status: 'stale_model', detail: 'agy no longer offers `gemini-3.8-flash-high`, so this agent cannot answer. Edit the agent and pick a current model.', command: 'Available: gemini-4-neon-high, claude-sonnet' }
+      : undefined;
+    const service = await load();
+    const { OrchestrationPlanningError } = await import('./orchestrationPlanner.js');
+    plannerCreatePlan.mockRejectedValueOnce(new OrchestrationPlanningError('Manager Agent is not an approved owner role for frontend tasks.', 'invalid_plan'));
+
+    const result = await service.startProjectBuild({
+      context: { workspaceId: 'workspace-1', userId: 'user-1', role: 'pm' } as any,
+      projectId: project.id, threadId: 'thread-1', messageId: `message-${crypto.randomUUID()}`,
+      content: 'Add an FAQ page.', requestedRepository: selectedRepo
+    });
+
+    expect(plannerCreatePlan.mock.calls[0][0].eligibleAgents.map((agent: any) => agent.id)).not.toContain('agent-2');
+    expect(result).toMatchObject({ status: 'blocked' });
+    expect(result.reason).toContain('Manager Agent is not an approved owner role');
+    expect(result.reason).toContain('Frontend Builder (Frontend Agent): agy no longer offers `gemini-3.8-flash-high`');
+    expect(result.reason).toContain('Available: gemini-4-neon-high, claude-sonnet.');
   });
 
   it('does not fall back to the legacy squad runner if the desktop orchestrator is unavailable', async () => {

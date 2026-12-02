@@ -132,6 +132,25 @@ function activeBuildReason(status: string, repository: string): string {
   return `Waiting for the existing ${status.replace(/_/g, ' ')} build using ${repository}. Open its task's Build tab to inspect it, or explicitly queue planning from this task. Waiting does not cancel either build.`;
 }
 
+/**
+ * Which project agents were left out of planning, and the fix for each: "Frontend Agent: agy no
+ * longer offers gemini-3.8-flash-high ... Available: ...". Empty when every member is ready.
+ */
+export function unavailableMembersNote(assessed: ReadonlyArray<{ agent: Pick<Agent, 'name' | 'role'>; readiness: ReturnType<typeof agentReadiness> }>): string {
+  const missing = assessed.filter(item => item.readiness.status !== 'ready');
+  if (!missing.length) return '';
+  const shown = missing.slice(0, 3).map(({ agent, readiness }) => {
+    const command = readiness.command && readiness.command.length > 240 ? readiness.command.slice(0, 237) + '...' : readiness.command;
+    // A retired model's fix is the list of current models; the others are a command to run.
+    let fix = '';
+    if (command) fix = readiness.status === 'stale_model' ? ` ${command}.` : ` Run \`${command}\`.`;
+    const label = agent.name === agent.role ? agent.name : `${agent.name} (${agent.role})`;
+    return `${label}: ${readiness.detail}${fix}`;
+  });
+  const more = missing.length > shown.length ? ` ${missing.length - shown.length} more agent(s) are also not ready.` : '';
+  return `These project agents were not ready, so the plan could not use them: ${shown.join(' ')}${more}`;
+}
+
 /** Resolve an intentionally unpinned role to the first model in its live runtime catalog. */
 export function plannerModelName(provider: string, configuredModel: string, runtimes: RuntimeEngine[]): string {
   const pinned = configuredModel.trim();
@@ -528,11 +547,12 @@ async function startOrchestratedProjectBuild(input: {
 
   const orderedSteps = [...buildSteps].filter(step => step.enabled).sort((a, b) => a.position - b.position);
   const runtimes = sqliteService.getRuntimes();
-  const eligible = members.map(agent => {
-    const readiness = agentReadiness(agent, runtimes);
+  const assessed = members.map(agent => ({ agent, readiness: agentReadiness(agent, runtimes) }));
+  const eligible = assessed.map(({ agent, readiness }) => {
     if (readiness.status !== 'ready') return { agent, readiness, persona: undefined };
     return { agent, readiness, persona: resolveAgent(agent, { projectKey: project.key, includeMemory: false, includeToolPolicy: false }) };
   }).filter((item): item is { agent: Agent; readiness: ReturnType<typeof agentReadiness>; persona: ReturnType<typeof resolveAgent> } => Boolean(item.persona));
+  const unavailableNote = unavailableMembersNote(assessed);
 
   const canPlan = (item: typeof eligible[number]) => roleCanPlan(item.persona.role);
   const hasPlannerModel = (item: typeof eligible[number]) => Boolean(
@@ -730,7 +750,10 @@ async function startOrchestratedProjectBuild(input: {
       : cleanup.includes('workspace_preserved')
         ? ' The private planning workspace did not match its clean checkpoint, so Alpha preserved it and kept the repository paused for recovery.'
         : ' The planning reservation changed during cleanup; refresh the project before retrying.';
-    return blocked(`Task planning stopped before any specialist was launched. ${detail}${recoveryNote}`, project, repository);
+    // A plan that failed its owner checks often failed because the right specialist was left out
+    // as not ready (a retired model pin, a signed-out CLI); the role error alone points elsewhere.
+    const memberNote = error instanceof OrchestrationPlanningError && unavailableNote ? ` ${unavailableNote}` : '';
+    return blocked(`Task planning stopped before any specialist was launched. ${detail}${memberNote}${recoveryNote}`, project, repository);
   }
 
   try {

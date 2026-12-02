@@ -98,3 +98,16 @@ describe('what a run sends to Supabase Realtime', () => {
     expect(sent).toEqual(['run_activity', 'run_activity', 'run_activity']);
   });
 });
+
+describe('output that arrives after shutdown', () => {
+  it('drops a late line once the database has closed instead of throwing from the stream', async () => {
+    const { runner } = await load(false);
+    plantRunningRun();
+    const local: string[] = [];
+    runner.on('log_chunk', (event: { message: string }) => local.push(event.message));
+    sqlite.close();
+
+    expect(() => runner['appendLog']('run-log', 'tests', 'late output')).not.toThrow();
+    expect(local).toEqual([]);
+  });
+});

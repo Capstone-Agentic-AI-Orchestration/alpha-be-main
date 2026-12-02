@@ -416,6 +416,11 @@ export class SQLiteService {
     this.db.close();
   }
 
+  /** False once close() ran: late stream output from a stopping CLI must not touch a closed handle. */
+  isOpen(): boolean {
+    return this.db.open;
+  }
+
   getOrchestrationDelivery(runId: string): DeliveryRecord | undefined {
     const row = this.db.prepare('SELECT record FROM orchestration_deliveries WHERE workspace_id = ? AND run_id = ?')
       .get(this.workspaceId(), runId) as { record: string } | undefined;
@@ -3429,6 +3434,19 @@ export class SQLiteService {
   // --- Prototype Runs ---
   getPrototypeRuns(): PrototypeRun[] {
     const rows = this.db.prepare('SELECT * FROM prototype_runs WHERE workspace_id = ? ORDER BY created_at DESC').all(this.workspaceId()) as any[];
+    return this.prototypeRunsFromRows(rows);
+  }
+
+  /**
+   * One run by id. A running task writes its log line by line, so reading every run in the
+   * workspace (and parsing all their stages and activities) for each line grew with history.
+   */
+  getPrototypeRun(id: string): PrototypeRun | undefined {
+    const row = this.db.prepare('SELECT * FROM prototype_runs WHERE workspace_id = ? AND id = ?').get(this.workspaceId(), id) as any;
+    return row ? this.prototypeRunsFromRows([row])[0] : undefined;
+  }
+
+  private prototypeRunsFromRows(rows: any[]): PrototypeRun[] {
     return rows.map(r => ({
       id: r.id,
       workspaceId: r.workspace_id,
