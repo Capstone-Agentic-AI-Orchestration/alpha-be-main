@@ -426,8 +426,9 @@ async function startOrchestratedProjectBuild(input: {
   const requestKey = chatBuildRequestKey(workspaceId, input.threadId, input.messageId);
   const cleanGoal = input.content.trim().replace(/^\/build\s*/i, '').trim();
   if (!cleanGoal || cleanGoal.length > 4_000) return blocked('Keep a task-based build request between 1 and 4,000 characters so its accepted scope remains explicit.', project, repository);
-  if ((project.description?.length ?? 0) > MAX_PROJECT_CONTEXT_CHARS) {
-    return blocked(`Project context is over ${MAX_PROJECT_CONTEXT_CHARS.toLocaleString()} characters. Shorten the saved ground rules in Project settings before starting a build.`, project, repository);
+  const rulesLength = project.description?.length ?? 0;
+  if (rulesLength > MAX_PROJECT_CONTEXT_CHARS) {
+    return blocked(`Project context is over ${MAX_PROJECT_CONTEXT_CHARS.toLocaleString()} characters (${rulesLength.toLocaleString()}). Every specialist receives the ground rules in full, so Alpha does not cut them: shorten them by ${(rulesLength - MAX_PROJECT_CONTEXT_CHARS).toLocaleString()} characters in Project settings, then start the build again.`, project, repository);
   }
   const linkedIssueId = input.issueId?.trim() || undefined;
   const expectedIssueId = linkedIssueId ?? `chat-build-${requestKey}`;
