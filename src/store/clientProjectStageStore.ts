@@ -5,6 +5,7 @@ import {
   type ContractStatus, type NextAction, type PocStatus, type ProjectStage, type RequestStatus,
   type RevisionClassification, type RoundStatus, type StageState,
 } from '../services/projectStageRules.js';
+import { loadCurrentSla, type ProjectSlaView } from '../services/projectSla.js';
 
 /**
  * Reads for a project's stage track (one per client and project). Writes live
@@ -74,12 +75,16 @@ export interface StageSummary {
   stage: ProjectStage; stageLabel: string; revisionLimit: number; revisionsUsed: number; version: number; stageChangedAt: string;
   nextAction: NextAction | null;
   contract: ContractView | null; rounds: RoundView[]; requests: RequestView[];
+  /** The service levels agreed in the contract (latest version), or null when none was recorded. */
+  sla: ProjectSlaView | null;
   /** POC mockup versions, newest first. The approved one is the baseline for development. */
   pocMockups: PocMockupView[];
   final: {
     deliveredAt: string; note: string; acceptedAt: string | null; acceptedName: string | null;
     /** The build marked as the final delivery, and the hash its acceptance is checked against; null for older deliveries. */
     build: PinnedBuild | null; buildHash: string | null;
+    /** The client's optional 1–5 rating at acceptance. */
+    rating: number | null; ratingComment: string | null;
   } | null;
   clientId?: string;
 }
@@ -90,7 +95,7 @@ const iso = (value: Time | null) => (value === null ? null : ticketSqlIso(value)
 interface StageRow {
   stage: ProjectStage; revision_limit: number; revisions_offset: number; version: number; stage_changed_at: Time;
   final_delivered_at: Time | null; final_delivered_note: string | null; final_accepted_at: Time | null; final_accepted_name: string | null;
-  final_delivered_build: PinnedBuild | null;
+  final_delivered_build: PinnedBuild | null; final_rating: number | null; final_rating_comment: string | null;
 }
 interface ContractRow {
   id: string; poc_version_id: string | null; status: ContractStatus; terms: ContractTerms; content_hash: string | null;
@@ -119,7 +124,7 @@ export async function lockStageRow(sql: Sql, thread: StageThread, write: boolean
   await sql.query(`insert into alpha_private.client_project_stages(workspace_id,project_id,client_user_id,stage)
     values ($1,$2,$3,'poc') on conflict do nothing`, params(thread));
   const { rows } = await sql.query<StageRow>(`select stage,revision_limit,revisions_offset,version,stage_changed_at,
-      final_delivered_at,final_delivered_note,final_accepted_at,final_accepted_name,final_delivered_build
+      final_delivered_at,final_delivered_note,final_accepted_at,final_accepted_name,final_delivered_build,final_rating,final_rating_comment
     from alpha_private.client_project_stages where ${THREAD} for ${write ? 'update' : 'share'}`, params(thread));
   return rows[0]!;
 }
@@ -194,18 +199,20 @@ export async function loadStageSummary(sql: Sql, thread: StageThread, audience: 
   const rounds = await loadRounds(sql, thread);
   const requests = await loadRequests(sql, thread);
   const pocMockups = await loadPocMockups(sql, thread);
+  const sla = await loadCurrentSla(sql, thread);
   const forClient = audience === 'client';
   return {
     stage: row.stage, stageLabel: STAGE_LABEL[row.stage], revisionLimit: row.revision_limit,
     revisionsUsed: revisionsUsed(rounds, row.revisions_offset), version: row.version, stageChangedAt: ticketSqlIso(row.stage_changed_at),
     nextAction: nextAction(stageState(row, rounds, requests, pocMockups)),
     // Only a contract countersigned in Alpha, before contracts moved to signing in person; shown read-only.
-    contract, rounds, requests, pocMockups,
+    contract, rounds, requests, pocMockups, sla,
     final: row.final_delivered_at ? {
       deliveredAt: ticketSqlIso(row.final_delivered_at), note: row.final_delivered_note ?? '',
       acceptedAt: iso(row.final_accepted_at), acceptedName: row.final_accepted_name,
       build: row.final_delivered_build,
       buildHash: row.final_delivered_build ? finalBuildHash(row.final_delivered_build, row.final_delivered_at) : null,
+      rating: row.final_rating ?? null, ratingComment: row.final_rating_comment ?? null,
     } : null,
     ...(forClient ? {} : { clientId: thread.clientId }),
   };

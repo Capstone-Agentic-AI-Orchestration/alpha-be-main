@@ -6,8 +6,11 @@ import { projectStore, runStore } from '../store/stores.js';
 import { route } from './asyncRoute.js';
 import { requireProjectWorkspace, requireWorkspaceCapability } from './workspaceContext.js';
 import { relayToCloud } from './cloudRelay.js';
-import { ticketSlaMetric, type TicketSlaStateEvent } from '../services/operationsSla.js';
+import type { TicketSlaStateEvent } from '../services/operationsSla.js';
 import { availabilityPercentFromCounts } from '../services/operationsLogic.js';
+import { buildServiceLevelReport, currentKpiValue, loadReportData } from '../services/serviceLevelReport.js';
+import { isKpiId, KPI_BY_ID, measureTickets, type KpiId } from '../services/serviceLevelMetrics.js';
+import { loadWorkspaceSlas } from '../services/projectSla.js';
 
 export const operationsRouter = Router();
 const priorities = new Set(['urgent', 'high', 'medium', 'low', 'none']);
@@ -52,7 +55,7 @@ operationsRouter.get('/operations', route(async (req: Request, res: Response) =>
     sql.query<any>(`select project_id,amount_usd from alpha_private.ops_project_budgets where workspace_id=$1`, [workspaceId]),
     sql.query<any>(`select id,event_type,title,message,created_at,read_at,archived_at,incident_id from alpha_private.ops_notifications
       where workspace_id=$1 and user_id=$2 order by created_at desc limit 100`, [workspaceId, userId]),
-    sql.query<any>(`select t.id,t.reference,t.title,t.status,t.priority,t.created_at,t.closed_at,
+    sql.query<any>(`select t.id,t.reference,t.title,t.status,t.priority,t.created_at,t.closed_at,t.project_id,t.client_user_id,
         coalesce(r.submitted_at,t.created_at) as started_at,
         (select min(m.created_at) from alpha_private.ticket_messages m where m.workspace_id=t.workspace_id and m.ticket_id=t.id and m.author_kind='pm' and m.audience='client') as first_response_at
       from alpha_private.tickets t left join alpha_private.ticket_requests r on r.workspace_id=t.workspace_id and r.ticket_id=t.id
@@ -66,17 +69,18 @@ operationsRouter.get('/operations', route(async (req: Request, res: Response) =>
     events.push({ status: row.status, actionOwner: row.action_owner, occurredAt: row.occurred_at });
     ticketEventsById.set(row.ticket_id, events);
   }
-  const policyByPriority = new Map(policies.rows.map(row => [row.priority, row]));
-  const tickets = ticketRows.rows.map(row => {
-    const policy = policyByPriority.get(row.priority);
-    const events = ticketEventsById.get(row.id) ?? [];
-    return {
-      id: row.id, reference: row.reference, title: row.title, status: row.status, priority: row.priority,
-      startedAt: asIso(row.started_at), firstResponseAt: asIso(row.first_response_at), closedAt: asIso(row.closed_at),
-      response: ticketSlaMetric({ startAt: row.started_at, stoppedAt: row.first_response_at, targetMinutes: policy?.response_minutes, events }),
-      resolution: ticketSlaMetric({ startAt: row.started_at, stoppedAt: row.closed_at, targetMinutes: policy?.resolution_minutes, events })
-    };
-  });
+  // Each ticket is measured against the SLA in force when it started: its project's contract SLA, or the workspace standard.
+  const slaVersions = await loadWorkspaceSlas(sql, workspaceId);
+  const tickets = measureTickets(ticketRows.rows.map(row => ({
+    id: row.id, reference: row.reference, title: row.title, status: row.status, priority: row.priority,
+    projectId: row.project_id ?? null, clientUserId: row.client_user_id ?? null, startedAt: asIso(row.started_at)!,
+    firstResponseAt: asIso(row.first_response_at), closedAt: asIso(row.closed_at), events: ticketEventsById.get(row.id) ?? []
+  })), policies.rows.map(row => ({ priority: row.priority, responseMinutes: Number(row.response_minutes), resolutionMinutes: Number(row.resolution_minutes) })),
+  slaVersions, Date.now()).map(ticket => ({
+    id: ticket.id, reference: ticket.reference, title: ticket.title, status: ticket.status, priority: ticket.priority,
+    projectId: ticket.projectId, startedAt: ticket.startedAt, firstResponseAt: ticket.firstResponseAt, closedAt: ticket.closedAt,
+    slaSource: ticket.slaSource, slaVersion: ticket.slaVersion, response: ticket.response, resolution: ticket.resolution
+  }));
 
   const expenseRows = expenses.rows.map(row => ({
     id: row.id, projectId: row.project_id, projectName: row.project_name, description: row.description,
@@ -165,6 +169,129 @@ operationsRouter.get('/operations', route(async (req: Request, res: Response) =>
   };
   res.json(snapshot);
 }));
+
+/** The measurable service-level report: scorecard, weekly history, targets, per-project SLAs and improvements. */
+operationsRouter.get('/operations/service-levels', route(async (req: Request, res: Response) => {
+  if (!requireWorkspaceCapability(req, res, 'operations.read')) return;
+  if (!IS_CLOUD) { if (await relayToCloud(req, res)) return; return unavailable(res); }
+  const workspaceId = req.workspace!.workspaceId;
+  const projects = await projectStore().list(workspaceId);
+  const data = await loadReportData(database(), workspaceId, projects.map(project => ({
+    id: project.id, name: project.name, status: project.status, milestones: project.milestones ?? []
+  })));
+  res.setHeader('Cache-Control', 'no-store, private');
+  res.json(buildServiceLevelReport(data));
+}));
+
+/** Set or clear the workspace's target for each KPI. `value: null` clears a target. */
+operationsRouter.put('/operations/kpi-targets', route(async (req: Request, res: Response) => {
+  if (!requireWorkspaceCapability(req, res, 'operations.manage')) return;
+  if (!IS_CLOUD) { if (await relayToCloud(req, res)) return; return unavailable(res); }
+  const entries: unknown[] = Array.isArray(req.body?.targets) ? req.body.targets : [];
+  if (!entries.length || entries.length > 20) return res.status(400).json({ error: 'Send between 1 and 20 targets.' });
+  const parsed: Array<{ kpi: KpiId; value: number | null }> = [];
+  for (const entry of entries as Array<Record<string, unknown>>) {
+    const value = entry?.value === null || entry?.value === '' ? null : Number(entry?.value);
+    if (!isKpiId(entry?.kpi) || (value !== null && (!Number.isFinite(value) || value < 0 || value > 1_000_000))) {
+      return res.status(400).json({ error: 'Each target needs a known KPI and a value from 0 to 1,000,000.' });
+    }
+    if (value !== null && ['%'].includes(kpiUnit(entry.kpi)) && value > 100) return res.status(400).json({ error: 'Percentage targets cannot exceed 100.' });
+    if (value !== null && kpiUnit(entry.kpi) === 'score' && (value < 1 || value > 5)) return res.status(400).json({ error: 'Rating targets are from 1 to 5.' });
+    parsed.push({ kpi: entry.kpi, value });
+  }
+  const workspaceId = req.workspace!.workspaceId;
+  await database().transaction(async tx => {
+    for (const { kpi, value } of parsed) {
+      if (value === null) {
+        await tx.query('delete from alpha_private.ops_kpi_targets where workspace_id=$1 and kpi=$2', [workspaceId, kpi]);
+      } else {
+        await tx.query(`insert into alpha_private.ops_kpi_targets(workspace_id,kpi,target_value,updated_by) values($1,$2,$3,$4)
+          on conflict(workspace_id,kpi) do update set target_value=excluded.target_value,updated_by=excluded.updated_by,updated_at=now()`,
+        [workspaceId, kpi, value, req.workspace!.userId]);
+      }
+    }
+  });
+  res.json({ success: true });
+}));
+
+const improvementStatuses = new Set(['proposed', 'in_progress', 'completed', 'abandoned']);
+function improvementText(value: unknown, max: number, required: boolean): string | null | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string' || value.length > max || (required && !value.trim())) return null;
+  return value.trim();
+}
+const dateOnly = (value: unknown) => value === null || value === '' ? null
+  : typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) ? value : undefined;
+
+async function kpiValueNow(workspaceId: string, kpi: KpiId): Promise<number | null> {
+  const projects = await projectStore().list(workspaceId);
+  const data = await loadReportData(database(), workspaceId, projects.map(project => ({
+    id: project.id, name: project.name, status: project.status, milestones: project.milestones ?? []
+  })));
+  return currentKpiValue(data, kpi);
+}
+
+/** Log an improvement initiative. Its KPI's current 30-day value is recorded as the baseline. */
+operationsRouter.post('/operations/improvements', route(async (req: Request, res: Response) => {
+  if (!requireWorkspaceCapability(req, res, 'operations.manage')) return;
+  if (!IS_CLOUD) { if (await relayToCloud(req, res)) return; return unavailable(res); }
+  const title = improvementText(req.body?.title, 200, true);
+  const description = improvementText(req.body?.description ?? '', 4000, false);
+  const owner = improvementText(req.body?.owner, 200, true);
+  const targetValue = Number(req.body?.targetValue);
+  const reviewDate = dateOnly(req.body?.reviewDate ?? null);
+  if (!title || description === null || !owner || !isKpiId(req.body?.kpi) || !Number.isFinite(targetValue) || targetValue < 0
+    || targetValue > 1_000_000 || reviewDate === undefined) {
+    return res.status(400).json({ error: 'Enter a title, owner, KPI, numeric target and a valid review date.' });
+  }
+  const workspaceId = req.workspace!.workspaceId;
+  const baselineValue = await kpiValueNow(workspaceId, req.body.kpi);
+  const id = `improvement-${randomUUID()}`;
+  await database().query(`insert into alpha_private.ops_improvements
+    (id,workspace_id,title,description,kpi,baseline_value,target_value,owner,status,review_date,created_by)
+    values($1,$2,$3,$4,$5,$6,$7,$8,'proposed',$9,$10)`,
+  [id, workspaceId, title, description ?? '', req.body.kpi, baselineValue, targetValue, owner, reviewDate, req.workspace!.userId]);
+  res.status(201).json({ id, baselineValue });
+}));
+
+/**
+ * Update an initiative. Completing it records the KPI's current value as its
+ * outcome; completed and abandoned initiatives are final.
+ */
+operationsRouter.patch('/operations/improvements/:id', route(async (req: Request, res: Response) => {
+  if (!requireWorkspaceCapability(req, res, 'operations.manage')) return;
+  if (!IS_CLOUD) { if (await relayToCloud(req, res)) return; return unavailable(res); }
+  const workspaceId = req.workspace!.workspaceId;
+  const { rows } = await database().query<any>('select kpi,status from alpha_private.ops_improvements where workspace_id=$1 and id=$2',
+    [workspaceId, req.params.id]);
+  const current = rows[0];
+  if (!current) return res.status(404).json({ error: 'Improvement not found.' });
+  if (current.status === 'completed' || current.status === 'abandoned') return res.status(409).json({ error: 'This improvement is already closed.' });
+  const status = req.body?.status;
+  const title = improvementText(req.body?.title, 200, true);
+  const description = improvementText(req.body?.description, 4000, false);
+  const owner = improvementText(req.body?.owner, 200, true);
+  const targetValue = req.body?.targetValue === undefined ? undefined : Number(req.body.targetValue);
+  const reviewDate = req.body?.reviewDate === undefined ? null : dateOnly(req.body.reviewDate);
+  if ((status !== undefined && !improvementStatuses.has(status)) || title === null || description === null || owner === null
+    || (targetValue !== undefined && (!Number.isFinite(targetValue) || targetValue < 0 || targetValue > 1_000_000))
+    || reviewDate === undefined) {
+    return res.status(400).json({ error: 'Check the improvement details and try again.' });
+  }
+  const outcomeValue = status === 'completed' ? await kpiValueNow(workspaceId, current.kpi) : null;
+  await database().query(`update alpha_private.ops_improvements set
+      title=coalesce($3,title), description=coalesce($4,description), owner=coalesce($5,owner),
+      target_value=coalesce($6,target_value), status=coalesce($7,status),
+      review_date=case when $8::boolean then $9::date else review_date end,
+      completed_at=case when $7 in ('completed','abandoned') then now() else completed_at end,
+      outcome_value=case when $7='completed' then $10 else outcome_value end, updated_at=now()
+    where workspace_id=$1 and id=$2`,
+  [workspaceId, req.params.id, title ?? null, description ?? null, owner ?? null, targetValue ?? null, status ?? null,
+    req.body?.reviewDate !== undefined, reviewDate, outcomeValue]);
+  res.json({ success: true, outcomeValue });
+}));
+
+function kpiUnit(kpi: KpiId): string { return KPI_BY_ID.get(kpi)!.unit; }
 
 operationsRouter.get('/operations/notifications', route(async (req: Request, res: Response) => {
   if (!requireWorkspaceCapability(req, res, 'operations.read')) return;

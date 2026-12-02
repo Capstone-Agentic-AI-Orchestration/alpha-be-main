@@ -8,7 +8,7 @@ import { hostedName, hostedTargetsFor } from './monorepoApps.js';
 import { parseRepoRef } from './githubIssueMapping.js';
 import { logError, logInfo } from '../utils/logger.js';
 import { IS_CLOUD } from '../config/env.js';
-import { incidentTransition, isDeploymentInImportWindow } from './operationsLogic.js';
+import { incidentTransition, isDeploymentInImportWindow, monitoredProjects } from './operationsLogic.js';
 
 const INTERVAL_MS = 60_000;
 const DISCOVERY_MS = 10 * 60_000;
@@ -53,7 +53,7 @@ async function discoverWorkspace(workspaceId: string, projects: Project[]): Prom
   const targetPercent = Number(settingsResult.rows[0]?.production_availability_target ?? 99.9);
   const discovered = new Set<string>();
 
-  for (const project of projects.filter(item => item.status === 'in_progress')) {
+  for (const project of monitoredProjects(projects)) {
     for (const resource of project.resources ?? []) {
       if (resource.type !== 'github_repo') continue;
       const parsed = parseRepoRef(resource.pathOrUrl);
@@ -126,7 +126,7 @@ async function importDeployments(workspaceId: string, projects: Project[]): Prom
   const now = Date.now();
   let importComplete = true;
 
-  for (const project of projects.filter(item => item.status === 'in_progress')) {
+  for (const project of monitoredProjects(projects)) {
     for (const resource of project.resources ?? []) {
       if (resource.type !== 'github_repo') continue;
       const parsed = parseRepoRef(resource.pathOrUrl);
