@@ -6009,6 +6009,21 @@ export class SQLiteService {
    * accepted: the accepted report answered them. Builds saved before review acceptance
    * did this themselves can otherwise never pass final validation. Returns how many closed.
    */
+  /**
+   * Close a task's open plan-freshness findings. They record that Alpha re-planned under a running
+   * review, not a problem for the specialist, so a rerun on the new plan must not be handed them.
+   */
+  resolveStaleContextFindings(runId: string, taskId: string, now = new Date().toISOString()): number {
+    const workspaceId = this.workspaceId();
+    const rows = this.db.prepare(`SELECT id, evidence FROM orchestration_findings WHERE workspace_id = ? AND run_id = ? AND correction_task_id = ? AND status = 'open'`)
+      .all(workspaceId, runId, taskId) as Array<{ id: string; evidence: string }>;
+    const ids = rows.filter(row => parseJson<Record<string, unknown>>(row.evidence, {}).check === 'context_freshness').map(row => row.id);
+    if (!ids.length) return 0;
+    this.db.prepare(`UPDATE orchestration_findings SET status = 'resolved', resolved_at = ? WHERE workspace_id = ? AND run_id = ? AND id IN (${ids.map(() => '?').join(', ')})`)
+      .run(now, workspaceId, runId, ...ids);
+    return ids.length;
+  }
+
   resolveAnsweredReportFindings(runId: string, now = new Date().toISOString()): number {
     const workspaceId = this.workspaceId();
     const rows = this.db.prepare(`SELECT f.id, f.evidence FROM orchestration_findings f
