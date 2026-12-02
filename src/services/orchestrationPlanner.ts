@@ -5,6 +5,7 @@ import path from 'node:path';
 import { codeTaskAllowsPath } from '../utils/pathScope.js';
 import { auditablePackageDirs, inPackage, packageFolders, scopePackageFolders, type PackageFolder } from './packageFolders.js';
 import { agentRoleContract, roleCanOwnTask, roleCanPlan, isImplementationTask } from './agentRoleContracts.js';
+import { buildMcpServers } from './mcpConfigService.js';
 import type { CliTurnOptions, CliTurnResult } from './cliRunner.js';
 import { runCliTurn } from './cliRunner.js';
 import { correctPlanSafely } from './orchestrationPlanCorrections.js';
@@ -446,6 +447,16 @@ const FIT_CHECK_INSTRUCTIONS = `Before returning the plan, check it against the 
 /** A later milestone's plan is not approved by anyone, so a conflict there can only be asked. */
 const MILESTONE_FIT_CHECK = 'This is a later milestone: nobody approves its plan, so its decisions are not shown to the person. Plan without work that conflicts with the product where the requirements allow; otherwise ask one planning question (needsDecision) instead of returning a plan.';
 
+/**
+ * Name the servers this computer lets builds use, so the planner knows they
+ * exist and that they are for reference: the repository is still read only
+ * through alpha-project-files.
+ */
+function withBuildServers(prompt: string, servers: string[]): string {
+  if (!servers.length) return prompt;
+  return `${prompt}\n\nThis computer also gives you these MCP servers: ${servers.join(', ')}. Use them for outside reference, such as library documentation. They are not a way to read or change the repositories, and their results are not evidence about the code.`;
+}
+
 function plannerSystemPrompt(agent: PlannerAgentIdentity, repositoryMemory?: string): string {
   return [
     repositoryMemory?.trim(),
@@ -866,6 +877,7 @@ export class OrchestrationPlanner {
   async resolveBlocker(input: BlockerResolutionInput): Promise<BlockerResolution> {
     if (!roleCanPlan(input.planner.role)) throw new OrchestrationPlanningError(`${input.planner.role} is not an approved planning identity.`, 'invalid_plan');
     if (!input.planner.modelName.trim()) throw new OrchestrationPlanningError(`The planning agent ${input.planner.name} does not have an available model.`, 'planner_unavailable');
+    const buildServers = buildMcpServers();
     const common = {
       usageContext: { ...input.usageContext, orchestrationRunId: input.usageContext?.orchestrationRunId ?? input.runId, agentId: input.planner.id },
       runId: `orchestration-resolve-${input.runId}-${randomUUID()}`,
@@ -874,11 +886,12 @@ export class OrchestrationPlanner {
       provider: input.planner.provider,
       modelName: input.planner.modelName,
       reasoningEffort: input.planner.reasoningEffort,
-      systemPrompt: blockerResolutionSystemPrompt(input.planner, input.repositoryMemory),
+      systemPrompt: withBuildServers(blockerResolutionSystemPrompt(input.planner, input.repositoryMemory), buildServers),
       personaName: input.planner.name,
       priorSession: null,
       skills: [],
-      mcpServers: ['alpha-project-files'],
+      // Planning checkouts, plus this computer's servers switched to "Use in builds".
+      mcpServers: ['alpha-project-files', ...buildServers],
       projectRoots: input.repositoryRoots,
       autonomyLevel: 'Supervised' as const
     };
@@ -905,6 +918,7 @@ export class OrchestrationPlanner {
 
   /** The planner turn's fixed settings: identity, model, read-only planning checkouts. */
   private turnBase(input: OrchestrationPlanningInput, readLogPath?: string) {
+    const buildServers = buildMcpServers();
     return {
       usageContext: { ...input.usageContext, orchestrationRunId: input.usageContext?.orchestrationRunId ?? input.runId, agentId: input.planner.id },
       runId: `orchestration-plan-${input.runId ?? randomUUID()}`,
@@ -913,12 +927,13 @@ export class OrchestrationPlanner {
       provider: input.planner.provider,
       modelName: input.planner.modelName,
       reasoningEffort: input.planner.reasoningEffort,
-      systemPrompt: plannerSystemPrompt(input.planner, input.repositoryMemory),
+      systemPrompt: withBuildServers(plannerSystemPrompt(input.planner, input.repositoryMemory), buildServers),
       personaName: input.planner.name,
       priorSession: null,
       // Only the server-resolved planning checkouts are exposed through read-only tools.
       skills: [],
-      mcpServers: ['alpha-project-files'],
+      // Planning checkouts, plus this computer's servers switched to "Use in builds".
+      mcpServers: ['alpha-project-files', ...buildServers],
       projectRoots: planningRoots(input),
       readLogPath,
       autonomyLevel: 'Supervised' as const

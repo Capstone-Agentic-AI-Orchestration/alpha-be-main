@@ -15,6 +15,7 @@ import type { Project } from '../models/index.js';
 import type { ProjectRoot as ProjectFolderRoot } from './projectFiles.js';
 import type { TaskFileScope } from './taskFileAccess.js';
 import { mcpSecretsFor, setMcpSecrets } from './mcpSecretStore.js';
+import { isImplementationTask } from './agentRoleContracts.js';
 
 /**
  * One MCP server as the CLIs expect it.
@@ -64,6 +65,11 @@ export interface McpCatalog {
    * an untrusted server, so without this a server is read-only for those agents.
    */
   unattendedWrites?: string[];
+  /**
+   * Servers that also reach build orchestration: implementation tasks and the
+   * planner. Review, validation, audit and delivery tasks never receive them.
+   */
+  buildAccess?: string[];
 }
 
 /** This computer's MCP catalog: every server in it reaches every agent the person runs here. */
@@ -185,6 +191,7 @@ export function agentPermissionServers(names: readonly string[] | undefined): st
 export interface CatalogSettings {
   disabled: string[];
   unattendedWrites: string[];
+  buildAccess: string[];
 }
 
 function readCatalogFile(): Partial<McpCatalog> & Record<string, unknown> {
@@ -202,17 +209,22 @@ const stringList = (value: unknown): string[] =>
 /** Per-server switches, kept beside `mcpServers` so the specs stay exactly what the CLIs read. */
 export function readCatalogSettings(): CatalogSettings {
   const file = readCatalogFile();
-  return { disabled: stringList(file.disabled), unattendedWrites: stringList(file.unattendedWrites) };
+  return {
+    disabled: stringList(file.disabled),
+    unattendedWrites: stringList(file.unattendedWrites),
+    buildAccess: stringList(file.buildAccess)
+  };
 }
 
-/** Turn one catalog server on or off, or allow its action tools unattended. False when it is not in the catalog. */
-export function setCatalogServerSettings(name: string, changes: { enabled?: boolean; unattendedWrites?: boolean }): boolean {
+/** Turn one catalog server on or off, allow its action tools unattended, or let builds use it. False when it is not in the catalog. */
+export function setCatalogServerSettings(name: string, changes: { enabled?: boolean; unattendedWrites?: boolean; buildAccess?: boolean }): boolean {
   if (!(name in readCatalog())) return false;
   const settings = readCatalogSettings();
   const toggle = (list: string[], on: boolean) => on ? [...new Set([...list, name])] : list.filter(item => item !== name);
   updateCatalogFile({
     ...(changes.enabled !== undefined ? { disabled: toggle(settings.disabled, !changes.enabled) } : {}),
-    ...(changes.unattendedWrites !== undefined ? { unattendedWrites: toggle(settings.unattendedWrites, changes.unattendedWrites) } : {})
+    ...(changes.unattendedWrites !== undefined ? { unattendedWrites: toggle(settings.unattendedWrites, changes.unattendedWrites) } : {}),
+    ...(changes.buildAccess !== undefined ? { buildAccess: toggle(settings.buildAccess, changes.buildAccess) } : {})
   });
   return true;
 }
@@ -229,6 +241,37 @@ export function effectiveMcpServers(
 ): string[] {
   const disabled = new Set(settings.disabled);
   return [...new Set([...agentPermissionServers(agentGrants), ...Object.keys(catalog).filter(name => !disabled.has(name))])];
+}
+
+/**
+ * This computer's servers that build orchestration may use: enabled and
+ * switched to "Use in builds". Callers add them only to implementation tasks
+ * and planner turns, after Alpha's own task tools.
+ */
+export function buildMcpServers(
+  catalog: Record<string, McpServerSpec> = readCatalog(),
+  settings: CatalogSettings = readCatalogSettings()
+): string[] {
+  const disabled = new Set(settings.disabled);
+  return Object.keys(catalog).filter(name => settings.buildAccess.includes(name) && !disabled.has(name));
+}
+
+/**
+ * The servers one build task receives: Alpha's task tools, GitHub for the
+ * tasks that report on a branch, and — for implementation tasks only — this
+ * computer's servers switched to "Use in builds". Review, validation, audit and
+ * delivery stay independent of outside tools.
+ */
+export function taskMcpServers(
+  kind: string,
+  catalog: Record<string, McpServerSpec> = readCatalog(),
+  settings: CatalogSettings = readCatalogSettings()
+): string[] {
+  return [
+    'alpha-task-files',
+    ...(['audit', 'review', 'delivery'].includes(kind) ? ['alpha-github'] : []),
+    ...(isImplementationTask(kind) ? buildMcpServers(catalog, settings) : [])
+  ];
 }
 
 /** TOML for one value in a `-c key=value` override: strings and arrays, JSON-quoted (a TOML basic string). */
@@ -267,6 +310,18 @@ const PREAPPROVED_SERVERS = new Set(['alpha-task-files', 'alpha-board']);
 const ANTIGRAVITY_TRUSTED_SERVERS = new Set(['alpha-github', 'alpha-project-files', 'alpha-task-files', 'alpha-board']);
 export const antigravityTrustsServer = (name: string): boolean => ANTIGRAVITY_TRUSTED_SERVERS.has(name);
 
+/**
+ * Whether Codex may run a server's unmarked (write) tools without asking. Alpha's preapproved
+ * servers check every call themselves; a catalog server only when the person allowed it in Settings.
+ */
+function codexApprovalMode(name: string, mcp: RunMcpConfig): 'approve' | 'writes' {
+  if (PREAPPROVED_SERVERS.has(name) || mcp.unattendedWrites?.includes(name)) return 'approve';
+  if (!isReservedMcpName(name)) {
+    logInfo(`MCP server "${name}": Codex declines its action tools in this unattended turn; allow them in Settings to change that.`);
+  }
+  return 'writes';
+}
+
 export function codexMcpOverrides(mcp: RunMcpConfig): string[] {
   if (!mcp.configPath) return [];
   let servers: Record<string, McpServerSpec>;
@@ -290,8 +345,7 @@ export function codexMcpOverrides(mcp: RunMcpConfig): string[] {
     // Alpha MCP servers mark read tools explicitly. Let those reads run in
     // unattended Codex turns while leaving every unmarked/write tool gated,
     // unless the person allowed this server's action tools in Settings.
-    const approved = PREAPPROVED_SERVERS.has(name) || Boolean(mcp.unattendedWrites?.includes(name));
-    args.push('-c', `mcp_servers.${name}.default_tools_approval_mode=${toml(approved ? 'approve' : 'writes')}`);
+    args.push('-c', `mcp_servers.${name}.default_tools_approval_mode=${toml(codexApprovalMode(name, mcp))}`);
     // Only the reserved task server receives internal, already-approved path authority.
     // Native tools and arbitrary MCP servers keep their existing approval boundary.
     if (name === 'alpha-task-files') args.push('-c', `mcp_servers.${name}.required=true`, '-c', `mcp_servers.${name}.tool_timeout_sec=180`);
@@ -600,7 +654,7 @@ export function writeRunMcpConfig(
       { ...spec, ...(antigravityTrustsServer(name) || unattended.has(name) ? { trust: true } : {}) }
     ]));
     fs.writeFileSync(antigravitySettingsPath, JSON.stringify({ mcp: { allowed: Object.keys(mcpServers) }, mcpServers: agyServers }, null, 2), 'utf8');
-    if (antigravityHome) writeAntigravityHome(antigravityHome, mcpServers);
+    if (antigravityHome) writeAntigravityHome(antigravityHome, mcpServers, unattended);
   } catch (err: any) {
     logError(`Could not write MCP config for ${runId}: ${err?.message ?? err}`);
     return { configPath: null, serverNames: [] };
@@ -617,12 +671,20 @@ export function writeRunMcpConfig(
  * The home agy runs in for one build task. Measured against agy 1.5.20: it starts MCP servers only
  * from <home>/.gemini/config/mcp_config.json (its own `agy mcp add` format), and in headless mode it
  * auto-denies every MCP call unless allowed. Holding only this run's servers, the home is what makes
- * the `mcp(*)` allow rule the CLI is given cover exactly the tools this task may use.
+ * the `mcp(*)` allow rule the CLI is given cover exactly the tools this task may use. A server from
+ * this computer's catalog goes in only when its action tools are allowed unattended: `mcp(*)` would
+ * otherwise grant all of them, which outside a build Antigravity never gets.
  */
-function writeAntigravityHome(home: string, servers: Record<string, McpServerSpec>): void {
+function writeAntigravityHome(home: string, servers: Record<string, McpServerSpec>, unattended: Set<string>): void {
   const config = path.join(home, '.gemini', 'config');
   fs.mkdirSync(config, { recursive: true });
-  const entries = Object.fromEntries(Object.entries(servers).map(([name, spec]) => [name, isHttpSpec(spec)
+  for (const name of Object.keys(servers)) {
+    if (!isReservedMcpName(name) && !unattended.has(name)) {
+      logInfo(`MCP server "${name}" is left out of this Antigravity build task: allow its action tools in Settings to use it in builds.`);
+    }
+  }
+  const allowed = Object.entries(servers).filter(([name]) => isReservedMcpName(name) || unattended.has(name));
+  const entries = Object.fromEntries(allowed.map(([name, spec]) => [name, isHttpSpec(spec)
     ? { url: spec.url, ...(spec.headers ? { headers: spec.headers } : {}), disabled: false }
     : { command: spec.command, args: spec.args ?? [], ...(spec.env ? { env: spec.env } : {}), disabled: false }]));
   fs.writeFileSync(path.join(config, 'mcp_config.json'), JSON.stringify({ mcpServers: entries }, null, 2), 'utf8');
@@ -872,7 +934,8 @@ export function removeCatalogServer(name: string): boolean {
   const settings = readCatalogSettings();
   updateCatalogFile({
     disabled: settings.disabled.filter(item => item !== name),
-    unattendedWrites: settings.unattendedWrites.filter(item => item !== name)
+    unattendedWrites: settings.unattendedWrites.filter(item => item !== name),
+    buildAccess: settings.buildAccess.filter(item => item !== name)
   });
   setMcpSecrets(name, {});
   return true;

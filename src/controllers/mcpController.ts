@@ -43,6 +43,8 @@ interface McpServerView {
   enabled: boolean;
   /** Whether agents may call this server's action tools with nobody there to approve each one. */
   unattendedWrites: boolean;
+  /** Whether build implementation tasks and the planner also get this server. */
+  buildAccess: boolean;
 }
 
 function serverViews(): McpServerView[] {
@@ -51,6 +53,7 @@ function serverViews(): McpServerView[] {
   const builtins = new Set(builtinServerNames());
   const disabled = new Set(settings.disabled);
   const unattended = new Set(settings.unattendedWrites);
+  const builds = new Set(settings.buildAccess);
 
   return Object.entries({ ...BUILTIN_SERVERS, ...catalog }).map(([name, spec]) => {
     const builtin = builtins.has(name);
@@ -59,7 +62,8 @@ function serverViews(): McpServerView[] {
       builtin,
       permission: BUILTIN_PERMISSION_SERVERS.includes(name),
       enabled: builtin || !disabled.has(name),
-      unattendedWrites: !builtin && unattended.has(name)
+      unattendedWrites: !builtin && unattended.has(name),
+      buildAccess: !builtin && builds.has(name)
     };
 
     return isHttpSpec(spec)
@@ -104,7 +108,7 @@ mcpRouter.patch('/mcp/servers/:name/settings', desktopOnly, (req: Request, res: 
   if (settingsError) return res.status(400).json({ error: settingsError });
 
   try {
-    if (!setCatalogServerSettings(name, { enabled: req.body.enabled, unattendedWrites: req.body.unattendedWrites })) {
+    if (!setCatalogServerSettings(name, { enabled: req.body.enabled, unattendedWrites: req.body.unattendedWrites, buildAccess: req.body.buildAccess })) {
       return res.status(404).json({ error: `No MCP server named "${name}" on this computer.` });
     }
     logInfo(`MCP catalog: updated settings for "${name}"`);

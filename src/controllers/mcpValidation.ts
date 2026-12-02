@@ -91,9 +91,9 @@ export function mcpNameError(name: unknown): string | null {
 export function mcpSettingsError(body: any): string | null {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return 'a settings object is required';
   const keys = Object.keys(body);
-  if (!keys.length) return 'send enabled or unattendedWrites';
+  if (!keys.length) return 'send enabled, unattendedWrites or buildAccess';
   for (const key of keys) {
-    if (key !== 'enabled' && key !== 'unattendedWrites') return `unknown setting "${key}"`;
+    if (!['enabled', 'unattendedWrites', 'buildAccess'].includes(key)) return `unknown setting "${key}"`;
     if (typeof body[key] !== 'boolean') return `${key} must be true or false`;
   }
   return null;

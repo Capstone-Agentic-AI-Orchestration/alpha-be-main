@@ -15,7 +15,7 @@ import { resolveProjectWorkspace, allowAttachedWorkspace } from './workspaceServ
 import { agentReadiness } from './agentReadiness.js';
 import { buildEnv, reportIgnoredProjectEnv } from './customCliArgs.js';
 import { mergeUsage, hasUsage } from './runUsage.js';
-import { writeRunMcpConfig, cleanupRunMcpConfig, effectiveMcpServers, hostingScopeFor, type BoardRunScope } from './mcpConfigService.js';
+import { writeRunMcpConfig, cleanupRunMcpConfig, effectiveMcpServers, hostingScopeFor, isReservedMcpName, taskMcpServers as buildTaskMcpServers, type BoardRunScope } from './mcpConfigService.js';
 import { readSubmittedReport, submittedReportPath } from './taskReportFile.js';
 import { designStackLines } from './designStack.js';
 import { workspaceRegistry } from './workspaceRegistry.js';
@@ -470,6 +470,19 @@ export async function specialistBoardScope(orchestrationRunId: string, agentId: 
   }
 }
 
+/**
+ * The run's servers from this computer's catalog, named so the agent knows it
+ * has them. In a build they sit outside the task's file scope, so the section
+ * says they are for reference and never a way around Alpha's task tools.
+ */
+export function computerServersSection(mcpServers: string[], inBuild: boolean): string {
+  const servers = mcpServers.filter(name => !isReservedMcpName(name));
+  if (!servers.length) return '';
+  return inBuild
+    ? `\n\nMCP servers from this computer: ${servers.join(', ')}. Use them for outside reference, such as documentation or checking a running page. They are outside this task's scope: change repository files only as your task instructions allow, never through these servers, and report what they showed as observations, not checks.`
+    : `\n\nMCP servers from this computer: ${servers.join(', ')}.`;
+}
+
 export class RunnerService extends EventEmitter {
   private readonly ticketExecutions = new Map<string, TicketExecutionHandle>();
   private readonly admittedTicketRuns = new Set<string>();
@@ -839,11 +852,14 @@ export class RunnerService extends EventEmitter {
       ? { approvalMode: 'approve' as const, projectRoots: taskRoots!.slice(0, 1) }
       : { approvalMode: 'ask' as const, projectRoots: taskRoots };
     /*
-     * A build task gets Alpha's task tools only. Any other run gets the agent's
-     * built-in permissions plus every enabled server in this computer's catalog:
-     * MCP servers are set up once per desktop, not granted agent by agent.
+     * A build task gets Alpha's task tools; an implementation task also gets the
+     * servers switched to "Use in builds" on this computer. Review, validation,
+     * audit and delivery never do: they stay independent of outside tools.
+     * Any other run gets the agent's built-in permissions plus every enabled
+     * server in this computer's catalog: MCP servers are set up once per
+     * desktop, not granted agent by agent.
      */
-    const taskMcpServers = task ? ['alpha-task-files', ...(['audit', 'review', 'delivery'].includes(task.kind) ? ['alpha-github'] : [])] : effectiveMcpServers(persona.mcpServers);
+    const taskMcpServers = task ? buildTaskMcpServers(task.kind) : effectiveMcpServers(persona.mcpServers);
     /*
      * A specialist in a build may read the board and comment on its own card,
      * as the developer who started the build. Nothing else on the board: card
@@ -1265,7 +1281,7 @@ Hosting (Render for backends, Vercel for frontends):
 Description:
 ${issue.description}${planSection}${assignmentSection}${handoffSection}
 
-${instructions}${remoteSection}${hostingSection}`;
+${instructions}${remoteSection}${hostingSection}${computerServersSection(mcpServers, Boolean(orchestration))}`;
   }
 
   /**
