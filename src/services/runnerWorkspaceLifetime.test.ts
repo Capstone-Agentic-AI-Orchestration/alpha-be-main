@@ -50,6 +50,7 @@ beforeEach(async () => {
     saveChatUsage: vi.fn(),
     isPathAllowed: () => true, addAllowedPath: vi.fn(),
     getPrototypeRuns: () => [...rows.values()].map(value => structuredClone(value)),
+    getOrchestrationSnapshot: (id: string) => id === 'workflow-contract' ? contractSnapshot : undefined,
     getPrototypeRun: (id: string) => rows.has(id) ? structuredClone(rows.get(id)) : undefined,
     isOpen: () => true,
     savePrototypeRun: (value: any) => rows.set(value.id, structuredClone(value)),
@@ -87,7 +88,9 @@ beforeEach(async () => {
     updateIssueAndPush: (id: string, changes: any) => Object.assign(issues.find(issue => issue.id === id), changes) }));
   vi.doMock('./workspaceService.js', () => ({ resolveProjectWorkspace: (project: any) => ({ dir: project.cwd }), allowAttachedWorkspace: vi.fn() }));
   vi.doMock('../utils/gitUtils.js', () => ({ createBranch, createBranchFrom: createBranch, checkoutBranch: createBranch,
-    getCurrentBranch: async () => 'alpha/orchestration/fixture', isGitWorkingTreeClean: async () => !dirtyWorktree,
+    getCurrentBranch: async () => 'alpha/orchestration/fixture',
+    // Any file Alpha writes before the clean check (such as the API contract) would make the check fail.
+    isGitWorkingTreeClean: async (cwd: string) => !dirtyWorktree && !fs.existsSync(path.join(cwd, 'src', 'api', 'contract.ts')),
     getHeadCommit: async () => 'a'.repeat(40),
     remoteHasDevBranch: async () => false, getGitDiffStats: diff, isGitRepo: async () => true }));
   vi.doMock('./githubService.js', () => ({ githubService: {} }));
@@ -142,7 +145,28 @@ async function exit(index: number, code = 0, reason?: Parameters<NonNullable<Spa
   stopWaiters.delete(process.options.runId);
 }
 
+/** A paired build whose frontend task owns the generated API contract file. */
+const contractSnapshot = {
+  run: { repository: 'test/repo', plan: { apiContract: { models: [], files: [{ repository: 'test/repo', path: 'src/api/contract.ts' }],
+    endpoints: [{ name: 'listRooms', method: 'GET', path: '/api/rooms', request: [], response: [{ name: 'count', type: 'number', optional: false }] }] } } },
+  tasks: [{ id: 'web', kind: 'frontend', required: true, repository: 'test/repo', scope: { includePaths: ['src/**'], excludePaths: [] } }]
+};
+
 describe('RunnerService workspace ownership lifetime', () => {
+  it('writes the shared API contract after the clean-worktree check, so the task still starts', async () => {
+    const fixture = work('contract');
+    await runner.startRun({ issueId: 'contract', agentId: 'agent-fixture', plan: [], workingDir: fixture.cwd,
+      orchestration: { orchestrationRunId: 'workflow-contract', taskId: 'web', attemptId: 'attempt-contract',
+        branchName: 'alpha/orchestration/fixture', planVersion: 1, personaHash: 'fixture-hash', modelProvider: 'Anthropic', modelName: 'fixture-model',
+        taskPackage: { packageVersion: 6, reportSchemaVersion: 1, goal: 'Rooms', projectContext: '', exclusions: [],
+          task: { id: 'web', title: 'Rooms screen', kind: 'frontend', repository: 'test/repo', description: 'Show rooms.',
+            acceptanceCriteria: ['Rooms render'], requiredChecks: [], scope: { includePaths: ['src/**'], excludePaths: [] } },
+          requirements: [{ id: 'REQ-1', description: 'Show rooms' }], acceptedDependencies: [], reviewInputs: [], corrections: [], findingIds: [] } as any } });
+    await vi.waitFor(() => expect(processes).toHaveLength(1));
+    expect(fs.readFileSync(path.join(fixture.cwd, 'src', 'api', 'contract.ts'), 'utf8')).toContain("listRooms: { method: 'GET', path: '/api/rooms' }");
+    await exit(0, 1);
+  });
+
   it.each([
     ['clean', false, undefined, true],
     ['retained candidate', true, 'verified-snapshot', true],

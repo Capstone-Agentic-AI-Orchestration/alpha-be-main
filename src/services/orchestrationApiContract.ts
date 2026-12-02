@@ -1,7 +1,10 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { z } from 'zod';
 import { isImplementationTask } from './agentRoleContracts.js';
 import { scopeAllowsPath } from '../utils/pathScope.js';
 import { canonicalRepository } from '../utils/repositoryName.js';
+import type { OrchestrationSnapshot } from './orchestrationStateMachine.js';
 
 /**
  * The API a frontend and a backend in separate repositories build to at the same time.
@@ -122,3 +125,21 @@ export function sameContractText(left: string, right: string): boolean {
   return normalize(left) === normalize(right);
 }
 
+/**
+ * Put the generated API contract into the working copy after the runner has checked it is clean, just before a task that owns it starts, so the
+ * specialist builds to the same file the other repository has. Written only when it is missing or
+ * differs; once a task commits it, later tasks find it unchanged.
+ */
+export function writeSharedApiContract(snapshot: OrchestrationSnapshot, taskId: string, workingDir: string): void {
+  const contract = snapshot.run.plan?.apiContract;
+  if (!contract) return;
+  const task = snapshot.tasks?.find(item => item.id === taskId);
+  const relative = task && contractFileForTask(contract, task, snapshot.run.repository);
+  if (!relative) return;
+  const target = path.resolve(workingDir, relative);
+  if (!target.startsWith(path.resolve(workingDir) + path.sep)) throw new Error('The API contract path leaves the task working copy.');
+  const content = renderApiContract(contract);
+  if (fs.existsSync(target) && sameContractText(fs.readFileSync(target, 'utf8'), content)) return;
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.writeFileSync(target, content, 'utf8');
+}

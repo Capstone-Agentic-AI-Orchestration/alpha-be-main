@@ -3,8 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import ts from 'typescript';
 import { afterEach, describe, expect, it } from 'vitest';
-import { apiContractIssues, apiContractSchema, renderApiContract } from './orchestrationApiContract.js';
-import { writeSharedApiContract } from './orchestrationRunnerAdapter.js';
+import { apiContractIssues, apiContractSchema, renderApiContract, writeSharedApiContract } from './orchestrationApiContract.js';
 
 const contract = apiContractSchema.parse({
   models: [{ name: 'Room', fields: [{ name: 'id', type: 'string' }, { name: 'nightlyRate', type: 'number' }, { name: 'notes', type: 'string', optional: true }] }],

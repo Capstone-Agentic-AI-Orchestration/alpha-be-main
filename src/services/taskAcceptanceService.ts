@@ -334,6 +334,8 @@ export class TaskAcceptanceService {
             workAttemptCount(rejected, task.id) < AUTO_REPAIR_ATTEMPT_LIMIT &&
             !hasRepeatedRecoveryFailure(rejected, task.id, 'project_code', rejection.reason)) {
           const correctionTask = rejected.tasks.find(item => item.id === task.id);
+          // An overtaken review reruns on the new plan as a fresh review, without Alpha's own freshness note.
+          if (overtakenReview) this.store.resolveStaleContextFindings(input.runId, task.id, input.now);
           if (correctionTask) {
             try {
               const correction = await this.orchestration.retryTask({

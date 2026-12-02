@@ -20,26 +20,7 @@ import { githubCheckpointRemote } from './orchestrationCheckpointRemote.js';
 import type { OrchestrationSnapshot } from './orchestrationStateMachine.js';
 import { logError, logInfo } from '../utils/logger.js';
 import { preserveAndRestoreWorktree, worktreeChangesHash, type PreservedWorktreeChanges } from './orchestrationWorktreeRecovery.js';
-import { contractFileForTask, renderApiContract, sameContractText } from './orchestrationApiContract.js';
 
-/**
- * Put the generated API contract into the working copy before a task that owns it starts, so the
- * specialist builds to the same file the other repository has. Written only when it is missing or
- * differs; once a task commits it, later tasks find it unchanged.
- */
-export function writeSharedApiContract(snapshot: OrchestrationSnapshot, taskId: string, workingDir: string): void {
-  const contract = snapshot.run.plan?.apiContract;
-  if (!contract) return;
-  const task = snapshot.tasks?.find(item => item.id === taskId);
-  const relative = task && contractFileForTask(contract, task, snapshot.run.repository);
-  if (!relative) return;
-  const target = path.resolve(workingDir, relative);
-  if (!target.startsWith(path.resolve(workingDir) + path.sep)) throw new Error('The API contract path leaves the task working copy.');
-  const content = renderApiContract(contract);
-  if (fs.existsSync(target) && sameContractText(fs.readFileSync(target, 'utf8'), content)) return;
-  fs.mkdirSync(path.dirname(target), { recursive: true });
-  fs.writeFileSync(target, content, 'utf8');
-}
 
 export interface RunnerEvents {
   on(event: 'run_completed' | 'run_failed' | 'run_cancelled', listener: (run: PrototypeRun) => void): unknown;
@@ -288,7 +269,6 @@ export class OrchestrationRunnerAdapter implements OrchestrationExecutor {
         await addBranchWorktree(repository.dir, workingDir, branchName, baseRef);
       }
 
-      writeSharedApiContract(snapshot!, request.taskId, workingDir);
       const startingCommit = await getHeadCommit(workingDir);
       const taskPackageHash = crypto.createHash('sha256')
         .update(JSON.stringify(request.taskPackage))
