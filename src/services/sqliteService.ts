@@ -5826,8 +5826,10 @@ export class SQLiteService {
           taskId: task.id, taskRevision: task.revision + 1, causeTaskId: input.taskId
         }, input.acceptedBy, now);
       }
-      const runChanged = this.db.prepare('UPDATE orchestration_runs SET plan_version = ?, current_task_id = NULL, parallel_task_ids_json = \'[]\', revision = revision + 1, updated_at = ? WHERE workspace_id = ? AND id = ? AND status = \'executing\' AND current_task_id = ? AND plan_version = ? AND revision = ?')
-        .run(nextPlanVersion, now, workspaceId, input.runId, input.taskId, input.expectedPlanVersion, snapshot.run.revision);
+      // Free only this review's slot: a review in another repository may still be running beside it.
+      const [nextCurrent, ...stillRunning] = activeTaskIds(snapshot.run).filter(id => id !== input.taskId);
+      const runChanged = this.db.prepare('UPDATE orchestration_runs SET plan_version = ?, current_task_id = ?, parallel_task_ids_json = ?, revision = revision + 1, updated_at = ? WHERE workspace_id = ? AND id = ? AND status = \'executing\' AND current_task_id = ? AND plan_version = ? AND revision = ?')
+        .run(nextPlanVersion, nextCurrent ?? null, JSON.stringify(stillRunning), now, workspaceId, input.runId, snapshot.run.currentTaskId, input.expectedPlanVersion, snapshot.run.revision);
       if (runChanged.changes !== 1) throw new Error('The build changed before the review result could be committed.');
       this.appendOrchestrationEvent(input.runId, 'task_accepted', {
         taskId: input.taskId, attemptId: input.attemptId, acceptedBy: input.acceptedBy, evidence: input.evidence

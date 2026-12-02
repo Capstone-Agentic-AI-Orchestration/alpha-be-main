@@ -318,11 +318,15 @@ export class TaskAcceptanceService {
         }
         // A tool failure is retried for any task kind; code failures only for implementation tasks.
         const onlyToolFailures = rejection.findings.length > 0 && rejection.findings.every(finding => finding.evidence.check === 'tool_blocker');
-        const repairableCodeFailure = (isImplementationTask(task.kind) || onlyToolFailures) && rejection.findings.length > 0 &&
+        // A review overtaken by a plan change (another review running beside it amended the plan)
+        // is run again on the current plan rather than stopping the build.
+        const overtakenReview = task.kind === 'review' && rejection.findings.length > 0 &&
+          rejection.findings.every(finding => finding.evidence.check === 'context_freshness');
+        const repairableCodeFailure = overtakenReview || ((isImplementationTask(task.kind) || onlyToolFailures) && rejection.findings.length > 0 &&
           rejection.findings.every(finding => typeof finding.evidence.check === 'string' &&
             AUTOMATIC_CODE_REPAIR_CHECKS.has(finding.evidence.check) &&
             (finding.evidence.check !== 'required_check' ||
-              !Array.isArray(finding.evidence.missingScripts) || finding.evidence.missingScripts.length === 0));
+              !Array.isArray(finding.evidence.missingScripts) || finding.evidence.missingScripts.length === 0)));
         if (repairableCodeFailure && input.dispatchNext !== false &&
             workAttemptCount(rejected, task.id) < AUTO_REPAIR_ATTEMPT_LIMIT &&
             !hasRepeatedRecoveryFailure(rejected, task.id, 'project_code', rejection.reason)) {

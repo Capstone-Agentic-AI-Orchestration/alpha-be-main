@@ -131,6 +131,7 @@ describe('read-only orchestration planner', () => {
     expect(prompt).toContain('Make the review in each of their repositories depend on both tasks');
     expect(prompt).toContain('only when later work cannot be specified yet');
     expect(prompt).not.toContain('By default the frontend task goes first');
+    expect(prompt).toContain('do not make the whole frontend wait');
   });
   it('uses a dedicated planner contract even when a fallback specialist has conflicting instructions', async () => {
     const turn = vi.fn(async (_options: CliTurnOptions) => response(plannedJson(plan)));
