@@ -2,6 +2,7 @@ import { z } from 'zod';
 import type { Agent } from '../models/index.js';
 import { roleCanOwnTask, isImplementationTask } from './agentRoleContracts.js';
 import { dependencyAuditSpecSchema } from './dependencyAuditContract.js';
+import { apiContractIssues, apiContractSchema } from './orchestrationApiContract.js';
 
 /**
  * Versioned, provider-independent contract for a task-driven build plan.
@@ -98,6 +99,11 @@ export const orchestrationPlanSchema = z.object({
   chatSkillIds: z.array(z.string().trim().min(1).max(160)).max(5).optional(),
   chatSkillGuidance: z.string().max(20_000).optional(),
   exclusions: z.array(shortText).max(20).default([]),
+  /**
+   * The API a frontend and a backend in separate repositories share. Alpha writes one generated
+   * TypeScript file from it into each listed repository (orchestrationApiContract.ts).
+   */
+  apiContract: apiContractSchema.optional(),
   /**
    * Calls the Orchestrator made instead of stopping to ask: what it decided, what the
    * agents will do, and how the person can change it. Shown with the plan.
@@ -215,7 +221,8 @@ export interface PlanValidationIssue {
     | 'missing_independent_review' | 'review_not_independent' | 'review_dependency_missing' | 'validation_after_review_missing'
     | 'unknown_repository' | 'unassigned_repository' | 'invalid_milestone'
     | 'duplicate_requirements_brief' | 'requirements_dependency_missing'
-    | 'audit_authority' | 'audit_dependency_missing' | 'audit_verification_missing';
+    | 'audit_authority' | 'audit_dependency_missing' | 'audit_verification_missing'
+    | 'api_contract';
   taskId?: string;
   detail: string;
 }
@@ -270,6 +277,16 @@ export function validateOrchestrationPlan(
   }
   if (!plan.tasks.some(task => task.required)) {
     issues.push({ code: 'no_required_tasks', detail: 'A build plan must contain at least one required task.' });
+  }
+  if (plan.apiContract) {
+    const runRepository = options.repositories?.[0];
+    for (const detail of apiContractIssues(plan.apiContract, plan.tasks, runRepository)) issues.push({ code: 'api_contract', detail });
+    const selected = options.repositories?.map(repository => repository.trim().toLowerCase());
+    for (const file of plan.apiContract.files) {
+      if (selected && !selected.includes(file.repository.trim().toLowerCase())) {
+        issues.push({ code: 'api_contract', detail: `apiContract file ${file.path} names ${file.repository}, which is not a repository in this build.` });
+      }
+    }
   }
 
   const agents = new Map(eligibleAgents.map(agent => [agent.id, agent]));

@@ -24,3 +24,15 @@ export function isDeploymentInImportWindow(value: string | number | Date, now = 
   const timestamp = new Date(value).getTime();
   return Number.isFinite(timestamp) && timestamp <= now && timestamp >= now - windowMs;
 }
+
+/**
+ * The projects the Operations monitor discovers hosting for: every project with
+ * a GitHub repository. A project's own `status` is not a reliable signal — the
+ * client stage track (POC → Development → Completed) moved on without it, so
+ * hosted projects still read 'planned' — and a completed project's live service
+ * still has availability to measure. Repositories that are not hosted are
+ * skipped by the hosting status check itself.
+ */
+export function monitoredProjects<T extends { resources?: ReadonlyArray<{ type: string }> | null }>(projects: readonly T[]): T[] {
+  return projects.filter(project => (project.resources ?? []).some(resource => resource.type === 'github_repo'));
+}

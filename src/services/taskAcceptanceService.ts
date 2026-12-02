@@ -8,6 +8,7 @@ import { normalizeAndValidateAgentReport } from './orchestrationAgentReport.js';
 import type { OrchestrationAgentReport } from './orchestrationContract.js';
 import { getCurrentBranch, getGitChangedPaths, getGitFileAtCommit, getHeadCommit, isGitWorkingTreeClean } from '../utils/gitUtils.js';
 import { runQueuedVerification, runVerification, type VerificationResult } from './verificationService.js';
+import { contractFileForTask, renderApiContract, sameContractText } from './orchestrationApiContract.js';
 import { clearCheckpointByproducts } from './runByproducts.js';
 import { projectRunWorkspacePath } from './workspaceService.js';
 import { runWithWorkspace } from './workspaceContext.js';
@@ -66,7 +67,9 @@ const AUTOMATIC_CODE_REPAIR_CHECKS = new Set([
   // A conflict with dev that was not fully resolved goes back to the same owner.
   'conflict_markers',
   // The code does not back the report: nothing changed, or a claimed file did not.
-  'no_changes', 'deliverable_unchanged'
+  'no_changes', 'deliverable_unchanged',
+  // The shared API contract was edited or dropped: Alpha writes it back before the repair.
+  'api_contract'
 ]);
 
 const MAX_WEAKENING_CHECK_BYTES = 1024 * 1024;
@@ -711,6 +714,18 @@ export class TaskAcceptanceService {
         check: 'scope_violation', changedPath: outsideScope,
         includePaths: task.scope.includePaths, excludePaths: task.scope.excludePaths
       }, outsideScope);
+    }
+    // Both repositories build to the same generated contract; a task that changed or dropped its
+    // copy would let the frontend and backend drift apart again.
+    const contract = snapshot.run.plan.apiContract;
+    const contractPath = contractFileForTask(contract, task, snapshot.run.repository);
+    if (contract && contractPath) {
+      const committed = await this.readForWeakening(worktreePath, contractPath, attempt.resultCommit);
+      if (typeof committed !== 'string' || !sameContractText(committed, renderApiContract(contract))) {
+        return fail(`The shared API contract ${contractPath} was changed or removed. Keep it exactly as Alpha generated it and build to it; if the contract cannot work, report a blocker naming the endpoint and the change it needs.`, {
+          check: 'api_contract', changedPath: contractPath
+        }, contractPath);
+      }
     }
     const modifiedAcceptedPath = changedPaths.find(filePath =>
       acceptedPathOwners.has(filePath) && !restoredAcceptedPaths.has(filePath) &&
