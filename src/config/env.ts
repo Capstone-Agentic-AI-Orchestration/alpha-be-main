@@ -68,6 +68,17 @@ function boundedNumberSetting(name: string, fallback: number, minimum: number, m
 export const ALPHA_ORCHESTRATION_MAX_COST_USD = boundedNumberSetting('ALPHA_ORCHESTRATION_MAX_COST_USD', 0, 0, 100_000);
 /** Maximum total build age; 0 disables it. Saved builds remain resumable by default. */
 export const ALPHA_ORCHESTRATION_MAX_BUILD_AGE_MS = boundedIntegerSetting('ALPHA_ORCHESTRATION_MAX_BUILD_AGE_HOURS', 0, 0, 24 * 7) * 60 * 60_000;
+/**
+ * How many specialist tasks one build may run at once. 1 (the default) is the serial scheduler.
+ * Above 1, implementation tasks in different repositories run side by side (see orchestrationParallelism).
+ */
+export const ALPHA_MAX_CONCURRENT_TASKS = boundedIntegerSetting('ALPHA_MAX_CONCURRENT_TASKS', 1, 1, 4);
+/**
+ * Plan a full-stack feature as one plan whose frontend and backend tasks share a written API
+ * contract and do not depend on each other, so with ALPHA_MAX_CONCURRENT_TASKS above 1 they run
+ * side by side. Off by default: milestones then plan later work from accepted files.
+ */
+export const ALPHA_CONTRACT_FIRST_PLANNING = process.env.ALPHA_CONTRACT_FIRST_PLANNING === '1';
 // Phase 3: cloud-only email rollout. Unset/off leaves existing behavior intact.
 export const ALPHA_TICKETING_ACK_EMAIL_ENABLED = process.env.ALPHA_TICKETING_ACK_EMAIL_ENABLED === '1';
 export const GMAIL_OAUTH_CLIENT_ID = (process.env.GMAIL_OAUTH_CLIENT_ID || '').trim();

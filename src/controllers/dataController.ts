@@ -24,6 +24,7 @@ import { GitHubApiError } from '../services/githubApi.js';
 import { agentValidationError } from './agentValidation.js';
 import { agentPermissionServers } from '../services/mcpConfigService.js';
 import { checkWorkspace } from './workspaceValidation.js';
+import { MAX_PROJECT_CONTEXT_CHARS } from '../services/orchestrationContract.js';
 import {
   BindingError,
   bindProject,
@@ -714,6 +715,12 @@ dataRouter.put('/projects/:id', route(async (req: Request, res: Response) => {
     return res.status(410).json({ error: 'Squads were removed. The Orchestrator assigns agents to each build task by role.' });
   }
   delete changes.leadSquadId;
+  // Every specialist receives the ground rules in full, so a build refuses them over the limit
+  // rather than cutting them. Say so here, while the person is editing them, not at build time.
+  // Only an edit to the rules is checked, so older long rules never block other project edits.
+  if (typeof changes.description === 'string' && changes.description.length > MAX_PROJECT_CONTEXT_CHARS) {
+    return res.status(400).json({ error: `Ground rules can be up to ${MAX_PROJECT_CONTEXT_CHARS.toLocaleString()} characters so every specialist receives them in full. These are ${changes.description.length.toLocaleString()}; shorten them by ${(changes.description.length - MAX_PROJECT_CONTEXT_CHARS).toLocaleString()}.` });
+  }
   if (Object.prototype.hasOwnProperty.call(changes, 'leadAgentId')) {
     if (changes.leadAgentId != null && typeof changes.leadAgentId !== 'string') {
       return res.status(400).json({ error: 'Choose a valid project owner.' });

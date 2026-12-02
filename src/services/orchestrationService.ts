@@ -17,7 +17,8 @@ import {
 import { parseAgentReport } from './orchestrationAgentReport.js';
 import { readSubmittedReport } from './taskReportFile.js';
 export { parseAgentReport } from './orchestrationAgentReport.js';
-import { initialTaskRecords, selectNextReadyTask, allRequiredTasksAccepted, type OrchestrationPublicationRecord, type OrchestrationSnapshot } from './orchestrationStateMachine.js';
+import { initialTaskRecords, selectNextReadyTask, allRequiredTasksAccepted, activeTaskIds, isActiveTask, type OrchestrationPublicationRecord, type OrchestrationSnapshot } from './orchestrationStateMachine.js';
+import { dispatchableTasks, stoppedRequiredTask } from './orchestrationParallelism.js';
 import { SQLiteService } from './sqliteService.js';
 import { agentProductPicture, storeProductPictureSource } from './productPictureSource.js';
 import { runWithWorkspace } from './workspaceContext.js';
@@ -41,7 +42,8 @@ import { logError } from '../utils/logger.js';
 import {
   ALPHA_ORCHESTRATION_MAX_BUILD_AGE_MS,
   ALPHA_ORCHESTRATION_MAX_COST_USD,
-  ALPHA_ORCHESTRATION_MAX_TOKENS
+  ALPHA_ORCHESTRATION_MAX_TOKENS,
+  ALPHA_MAX_CONCURRENT_TASKS
 } from '../config/env.js';
 import { AUTO_REPAIR_ATTEMPT_LIMIT, MAX_REPAIR_ATTEMPTS_PER_EPISODE, MAX_RECOVERY_GUIDANCE_CHARS, MAX_REPORT_FORMAT_CORRECTIONS, hasRepeatedRecoveryFailure, reportFormatCorrectionCount, safeRecoveryGuidance, safeRecoverySummary, workAttemptCount, totalWorkAttemptCount } from './orchestrationRecoveryPolicy.js';
 import { readableFailureContext, verificationFailureEvidence } from './verificationEvidence.js';
@@ -368,7 +370,9 @@ export class OrchestrationService {
     private readonly store: SQLiteService,
     private readonly executor: OrchestrationExecutor,
     publication?: OrchestrationPublicationService,
-    private readonly planNextMilestone?: PlanNextMilestone
+    private readonly planNextMilestone?: PlanNextMilestone,
+    /** Tasks one build may run at once; 1 is the serial scheduler (ALPHA_MAX_CONCURRENT_TASKS). */
+    private readonly maxConcurrentTasks = ALPHA_MAX_CONCURRENT_TASKS
   ) {
     this.publication = publication ?? new OrchestrationPublicationService({ store });
   }
@@ -818,7 +822,7 @@ export class OrchestrationService {
           now: input.now
         });
       }
-      return this.dispatchNextUnlocked(snapshot, input.actorId, input.startingCommit, input.now, input.reportCorrection, developerGuidance);
+      return this.dispatchNextUnlocked(snapshot, input.actorId, input.startingCommit, input.now, input.reportCorrection, developerGuidance, task.id);
     }));
   }
 
@@ -1014,14 +1018,9 @@ export class OrchestrationService {
       if (snapshot.run.status === 'publishing') {
         throw new Error('This build has been approved and is reconciling its pull request. Wait for publication or retry it; cancellation cannot safely undo a remote change.');
       }
-      const currentTask = snapshot.run.currentTaskId
-        ? snapshot.tasks.find(task => task.id === snapshot!.run.currentTaskId)
-        : undefined;
-      const activeAttempt = currentTask
-        ? [...snapshot.attempts].reverse().find(attempt =>
-          attempt.taskId === currentTask.id && ['starting', 'running'].includes(attempt.status))
-        : undefined;
-      if (activeAttempt?.prototypeRunId) {
+      // One process in a serial build; every task running side by side in a parallel one.
+      const running = this.activeAttempts(snapshot).filter(attempt => attempt.prototypeRunId && ['starting', 'running'].includes(attempt.status));
+      if (running.length) {
         if (!this.executor.cancel) {
           throw new Error('The configured task runner cannot confirm that an active specialist has stopped. The build remains unchanged.');
         }
@@ -1035,7 +1034,7 @@ export class OrchestrationService {
             now: input.now
           });
         }
-        await this.executor.cancel(activeAttempt.prototypeRunId);
+        await Promise.all(running.map(attempt => this.executor.cancel!(attempt.prototypeRunId!)));
         snapshot = this.store.getOrchestrationSnapshot(input.runId)!;
         if (snapshot.run.status === 'cancelled') return snapshot;
       }
@@ -1175,7 +1174,7 @@ export class OrchestrationService {
       const task = snapshot?.tasks.find(item => item.id === run.orchestrationTaskId);
       const attempt = snapshot?.attempts.find(item => item.id === run.orchestrationAttemptId);
       if (!snapshot || !task || !attempt) return snapshot;
-      if (snapshot.run.status === 'cancelling' && snapshot.run.currentTaskId === task.id &&
+      if (snapshot.run.status === 'cancelling' && isActiveTask(snapshot.run, task.id) &&
           attempt.status === 'running' && attempt.prototypeRunId === run.id) {
         return this.store.cancelOrchestrationRun({
           runId: snapshot.run.id,
@@ -1183,7 +1182,7 @@ export class OrchestrationService {
           reason: snapshot.run.stoppedReason ?? 'The specialist finished settling after the stop request.'
         });
       }
-      if (snapshot.run.status !== 'executing' || snapshot.run.currentTaskId !== task.id ||
+      if (snapshot.run.status !== 'executing' || !isActiveTask(snapshot.run, task.id) ||
           attempt.status !== 'running' || attempt.prototypeRunId !== run.id) return snapshot;
 
       const resultCommit = run.checkpointCommit;
@@ -1245,7 +1244,7 @@ export class OrchestrationService {
       const task = snapshot?.tasks.find(item => item.id === run.orchestrationTaskId);
       const attempt = snapshot?.attempts.find(item => item.id === run.orchestrationAttemptId);
       if (!snapshot || !task || !attempt) return snapshot;
-      if (snapshot.run.status === 'cancelling' && snapshot.run.currentTaskId === task.id &&
+      if (snapshot.run.status === 'cancelling' && isActiveTask(snapshot.run, task.id) &&
           attempt.status === 'running' && attempt.prototypeRunId === run.id) {
         return this.store.cancelOrchestrationRun({
           runId: snapshot.run.id,
@@ -1253,7 +1252,7 @@ export class OrchestrationService {
           reason: snapshot.run.stoppedReason ?? 'The specialist finished settling after the stop request.'
         });
       }
-      if (snapshot.run.status !== 'executing' || snapshot.run.currentTaskId !== task.id ||
+      if (snapshot.run.status !== 'executing' || !isActiveTask(snapshot.run, task.id) ||
           attempt.status !== 'running' || attempt.prototypeRunId !== run.id) return snapshot;
       const failedStage = run.stages.find(stage => stage.status === 'failed');
       const verificationRefusal = run.verificationEvidence?.refusal;
@@ -1280,7 +1279,7 @@ export class OrchestrationService {
       const task = snapshot?.tasks.find(item => item.id === run.orchestrationTaskId);
       const attempt = snapshot?.attempts.find(item => item.id === run.orchestrationAttemptId);
       if (!snapshot || !task || !attempt) return snapshot;
-      if (snapshot.run.status === 'cancelling' && snapshot.run.currentTaskId === task.id &&
+      if (snapshot.run.status === 'cancelling' && isActiveTask(snapshot.run, task.id) &&
           attempt.status === 'running' && attempt.prototypeRunId === run.id) {
         return this.store.cancelOrchestrationRun({
           runId: snapshot.run.id,
@@ -1288,8 +1287,19 @@ export class OrchestrationService {
           reason: snapshot.run.stoppedReason ?? 'The specialist process stopped after a cancellation request.'
         });
       }
-      if (snapshot.run.status !== 'executing' || snapshot.run.currentTaskId !== task.id ||
+      if (snapshot.run.status !== 'executing' || !isActiveTask(snapshot.run, task.id) ||
           attempt.status !== 'running' || attempt.prototypeRunId !== run.id) return snapshot;
+      const siblings = this.activeAttempts(snapshot).filter(item => item.id !== attempt.id);
+      if (siblings.length) {
+        // A stopped specialist cancels its build; stop the ones running beside it too, so no
+        // writer is left behind, and settle every task together.
+        await Promise.all(siblings.map(item => item.prototypeRunId ? this.executor.cancel?.(item.prototypeRunId).catch(() => undefined) : undefined));
+        return this.store.cancelOrchestrationRun({
+          runId: snapshot.run.id,
+          actorId: 'orchestrator',
+          reason: 'Specialist runner was cancelled. Partial work is preserved for reconciliation.'
+        });
+      }
       return this.store.cancelOrchestrationAttempt({
         runId: snapshot.run.id,
         taskId: task.id,
@@ -1327,6 +1337,13 @@ export class OrchestrationService {
     const repeatedFailure = shouldAutoRepairFailure && hasRepeatedRecoveryFailure(failed, taskId, 'project_code', reason);
     const canAutomaticallyRepair = shouldAutoRepairFailure && !pauseWasRequested &&
       attemptsUsed < AUTO_REPAIR_ATTEMPT_LIMIT && !repeatedFailure;
+    if (failed.run.currentTaskId) {
+      // Other tasks are still running beside this one (parallel scheduling). Blocking the build now
+      // would discard their results, so keep it executing: a focused repair starts at once, and any
+      // other failure stops new work until they settle (stopOnParallelFailure).
+      const failedTask = failed.tasks.find(candidate => candidate.id === taskId);
+      return canAutomaticallyRepair && failedTask ? this.retryFailedTaskUnlocked(failed, failedTask, reason) : failed;
+    }
     const repairAction = pauseWasRequested
       ? `The current specialist failed while a pause was pending. The work is preserved for review; inspect the failed checks before retrying.`
       : repeatedFailure
@@ -1350,6 +1367,14 @@ export class OrchestrationService {
     if (!canAutomaticallyRepair || !failedTask) return blocked;
 
     return this.retryFailedTaskUnlocked(blocked, failedTask, reason);
+  }
+
+  /** The live attempt of each task holding an execution slot (one in a serial build). */
+  private activeAttempts(snapshot: OrchestrationSnapshot): OrchestrationSnapshot['attempts'] {
+    return activeTaskIds(snapshot.run).flatMap(taskId => {
+      const attempt = [...snapshot.attempts].reverse().find(item => item.taskId === taskId && ['starting', 'running', 'submitted'].includes(item.status));
+      return attempt ? [attempt] : [];
+    });
   }
 
   private async retryFailedTaskUnlocked(
@@ -1387,15 +1412,26 @@ export class OrchestrationService {
     startingCommit?: string,
     now?: string,
     reportCorrection?: { validationErrors: string[]; previousResponse: string; startingCommit?: string },
-    developerGuidance?: string
+    developerGuidance?: string,
+    /** The task a retry is for: with tasks side by side its correction must reach that task only. */
+    retriedTaskId?: string
   ): Promise<OrchestrationSnapshot> {
-    if (snapshot.run.status !== 'executing' || snapshot.run.currentTaskId) return snapshot;
+    if (snapshot.run.status !== 'executing') return snapshot;
+    if (snapshot.run.currentTaskId) {
+      // Serial: one task at a time. Parallel: fill free slots beside the running tasks, never
+      // while a pause waits for them to settle.
+      if (this.maxConcurrentTasks <= 1 || snapshot.run.pauseRequestedAt) return snapshot;
+      return this.startBesideUnlocked(snapshot, actorId, now, retriedTaskId ? { taskId: retriedTaskId, startingCommit, reportCorrection, developerGuidance } : undefined);
+    }
     try {
       this.store.ensureOrchestrationPlanDocuments(snapshot.run.id);
     } catch (error) {
       return this.store.transitionOrchestrationRun({ runId: snapshot.run.id, expectedRevision: snapshot.run.revision, nextStatus: 'blocked', actorId,
         reason: `Plan document could not be saved before dispatch: ${error instanceof Error ? error.message : 'Storage unavailable'}`, now });
     }
+    const parallel = this.maxConcurrentTasks > 1;
+    const stopped = parallel ? stoppedRequiredTask(snapshot) : undefined;
+    if (stopped) return this.stopOnParallelFailure(snapshot, stopped.id, actorId, now);
     if (snapshot.run.pauseRequestedAt) {
       return this.store.transitionOrchestrationRun({
         runId: snapshot.run.id,
@@ -1407,7 +1443,10 @@ export class OrchestrationService {
         now
       });
     }
-    const next = selectNextReadyTask(snapshot.run.plan, snapshot.tasks);
+    const candidates = parallel ? dispatchableTasks(snapshot, this.maxConcurrentTasks) : [];
+    const next = parallel
+      ? candidates.find(task => task.id === retriedTaskId) ?? candidates[0]
+      : selectNextReadyTask(snapshot.run.plan, snapshot.tasks);
     if (!next) return this.closeSchedulingWindow(snapshot, actorId, now);
 
     const budgetStop = this.recoveryBudgetStop(snapshot);
@@ -1423,6 +1462,66 @@ export class OrchestrationService {
       });
     }
 
+    // In parallel, a retry's correction belongs to the retried task alone.
+    const ownsRetryContext = !parallel || !retriedTaskId || next.id === retriedTaskId;
+    const started = ownsRetryContext
+      ? await this.launchTaskUnlocked(snapshot, next, actorId, startingCommit, now, reportCorrection, developerGuidance)
+      : await this.launchTaskUnlocked(snapshot, next, actorId, undefined, now);
+    return parallel && started.run.status === 'executing' && started.run.currentTaskId
+      ? this.startBesideUnlocked(started, actorId, now)
+      : started;
+  }
+
+  /** Start every task dispatchableTasks allows beside the ones already running. */
+  private async startBesideUnlocked(
+    snapshot: OrchestrationSnapshot,
+    actorId: string,
+    now?: string,
+    retry?: { taskId: string; startingCommit?: string; reportCorrection?: { validationErrors: string[]; previousResponse: string; startingCommit?: string }; developerGuidance?: string }
+  ): Promise<OrchestrationSnapshot> {
+    let current = snapshot;
+    for (let slot = 0; slot < this.maxConcurrentTasks; slot++) {
+      if (current.run.status !== 'executing' || !current.run.currentTaskId || current.run.pauseRequestedAt) break;
+      // A spent budget stops the build at the next serial handoff, once the running tasks settle.
+      if (this.recoveryBudgetStop(current)) break;
+      const candidates = dispatchableTasks(current, this.maxConcurrentTasks).filter(task => !isActiveTask(current.run, task.id));
+      const candidate = candidates.find(task => task.id === retry?.taskId) ?? candidates[0];
+      if (!candidate) break;
+      current = candidate.id === retry?.taskId
+        ? await this.launchTaskUnlocked(current, candidate, actorId, retry.startingCommit, now, retry.reportCorrection, retry.developerGuidance)
+        : await this.launchTaskUnlocked(current, candidate, actorId, undefined, now);
+    }
+    return current;
+  }
+
+  /**
+   * A required task stopped while others ran beside it. Nothing new started since, and now that the
+   * others have settled the build stops on that failure, as a serial build would have at once.
+   */
+  private stopOnParallelFailure(snapshot: OrchestrationSnapshot, taskId: string, actorId: string, now?: string): OrchestrationSnapshot {
+    const task = snapshot.tasks.find(item => item.id === taskId)!;
+    const attempt = [...snapshot.attempts].reverse().find(item => item.taskId === taskId);
+    const detail = attempt?.failureReason ? ` ${safeRecoverySummary(attempt.failureReason)}` : '';
+    return this.store.transitionOrchestrationRun({
+      runId: snapshot.run.id,
+      expectedRevision: snapshot.run.revision,
+      nextStatus: 'blocked',
+      actorId,
+      reason: `${task.title} stopped while other tasks were running, so Alpha let them finish and started nothing new. Alpha preserved the work and error details for review.${detail}`,
+      clearPauseRequest: Boolean(snapshot.run.pauseRequestedAt),
+      now
+    });
+  }
+
+  private async launchTaskUnlocked(
+    snapshot: OrchestrationSnapshot,
+    next: OrchestrationSnapshot['tasks'][number],
+    actorId: string,
+    startingCommit?: string,
+    now?: string,
+    reportCorrection?: { validationErrors: string[]; previousResponse: string; startingCommit?: string },
+    developerGuidance?: string
+  ): Promise<OrchestrationSnapshot> {
     const attemptId = `attempt-${randomUUID()}`;
     const contextManifest = {
       ...this.createFixtureManifest(snapshot, next.id),
@@ -1462,60 +1561,10 @@ export class OrchestrationService {
       try {
         prepared = await this.executor.prepare?.(baseRequest) ?? {};
       } catch (error) {
-        const reason = error instanceof Error ? error.message : 'The task workspace or persona could not be prepared.';
-        const started = this.store.startOrchestrationAttempt({
-          runId: snapshot.run.id,
-          taskId: next.id,
-          expectedTaskRevision: next.revision,
-          attemptId,
-          startingCommit: baseRequest.baseCommit,
-          contextManifest: { ...contextManifest, orchestrationPreparationFailed: true },
-          actorId,
-          now
-        });
-        const failedTask = started.tasks.find(item => item.id === next.id);
-        if (!failedTask) throw new Error('The failed preparation attempt could not be read after it was persisted.');
-        const failed = this.store.failOrchestrationAttempt({
-          runId: started.run.id,
-          taskId: next.id,
-          attemptId,
-          expectedTaskRevision: failedTask.revision,
-          reason,
-          actorId: 'orchestrator'
-        });
-        return failed.run.status === 'executing'
-          ? this.store.transitionOrchestrationRun({
-              runId: failed.run.id,
-              expectedRevision: failed.run.revision,
-              nextStatus: 'blocked',
-              actorId,
-              reason: `The task could not be prepared for its specialist: ${reason}`,
-              now
-            })
-          : failed;
+        return this.failPreparation(snapshot, next, attemptId, baseRequest.baseCommit, contextManifest, error, actorId, now);
       }
     } catch (error) {
-      const reason = error instanceof Error ? error.message : 'The task workspace or persona could not be prepared.';
-      let blocked = this.store.transitionOrchestrationTask({
-        runId: snapshot.run.id,
-        taskId: next.id,
-        expectedRevision: next.revision,
-        nextStatus: 'blocked',
-        actorId,
-        reason,
-        now
-      });
-      if (blocked.run.status === 'executing') {
-        blocked = this.store.transitionOrchestrationRun({
-          runId: blocked.run.id,
-          expectedRevision: blocked.run.revision,
-          nextStatus: 'blocked',
-          actorId,
-          reason,
-          now
-        });
-      }
-      return blocked;
+      return this.blockUnpreparedTask(snapshot, next, error, actorId, now);
     }
     const finalContextManifest = {
       ...contextManifest,
@@ -1539,6 +1588,7 @@ export class OrchestrationService {
       taskId: next.id,
       expectedTaskRevision: next.revision,
       attemptId,
+      maxConcurrentTasks: this.maxConcurrentTasks,
       startingCommit: prepared.startingCommit ?? startingCommit,
       personaHash: prepared.personaHash,
       modelProvider: prepared.modelProvider,
@@ -1563,24 +1613,7 @@ export class OrchestrationService {
       modelName: prepared.modelName
     };
     try {
-      const deadline = launchDeadlineMs();
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      let timedOut = false;
-      const launching = this.executor.launch(launch);
-      const receipt = await Promise.race([
-        launching,
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(() => {
-            timedOut = true;
-            reject(new Error(`The specialist did not start within ${Math.round(deadline / 1000)} seconds, so Alpha stopped waiting. Nothing was changed; if the process starts late, Alpha stops it. Retry the task when ready.`));
-          }, deadline);
-          timer.unref?.();
-        })
-      ]).finally(() => {
-        if (timer) clearTimeout(timer);
-        // A launch that returns after Alpha gave up must not leave a writer behind.
-        if (timedOut) void launching.then(late => this.executor.cancel?.(late.prototypeRunId)).catch(() => undefined);
-      });
+      const receipt = await this.launchWithDeadline(launch);
       return runWithWorkspace(started.run.workspaceId, () => {
         return this.store.bindOrchestrationAttempt({
           runId: started.run.id,
@@ -1590,33 +1623,125 @@ export class OrchestrationService {
         });
       });
     } catch (error) {
-      return runWithWorkspace(started.run.workspaceId, () => {
-        const current = this.store.getOrchestrationSnapshot(started.run.id);
-        const currentTask = current?.tasks.find(item => item.id === next.id);
-        const active = current?.attempts.find(item => item.id === attemptId);
-        if (!current) throw new Error('Orchestration run disappeared while its task launch was being reconciled.');
-        if (!currentTask || !active || !['starting', 'running'].includes(active.status)) return current;
-        const launchError = error instanceof Error ? error.message : 'The executor failed to start the task.';
-        const failed = this.store.failOrchestrationAttempt({
-          runId: started.run.id,
-          taskId: next.id,
-          attemptId,
-          expectedTaskRevision: currentTask.revision,
-          reason: launchError,
-          actorId
-        });
-        if (failed.run.status === 'executing') {
-          return this.store.transitionOrchestrationRun({
-            runId: failed.run.id,
-            expectedRevision: failed.run.revision,
-            nextStatus: 'blocked',
-            actorId,
-            reason: `Specialist launch failed before the task could run: ${launchError}`,
-          });
-        }
-        return failed;
-      });
+      return runWithWorkspace(started.run.workspaceId, () => this.reconcileFailedLaunch(started, next.id, attemptId, error, actorId));
     }
+  }
+
+  /** The executor could not prepare the task: record a failed attempt, and stop the build unless others still run. */
+  private failPreparation(
+    snapshot: OrchestrationSnapshot,
+    next: OrchestrationSnapshot['tasks'][number],
+    attemptId: string,
+    baseCommit: string | undefined,
+    contextManifest: Record<string, unknown>,
+    error: unknown,
+    actorId: string,
+    now?: string
+  ): OrchestrationSnapshot {
+    const reason = error instanceof Error ? error.message : 'The task workspace or persona could not be prepared.';
+    const started = this.store.startOrchestrationAttempt({
+      runId: snapshot.run.id,
+      taskId: next.id,
+      expectedTaskRevision: next.revision,
+      attemptId,
+      maxConcurrentTasks: this.maxConcurrentTasks,
+      startingCommit: baseCommit,
+      contextManifest: { ...contextManifest, orchestrationPreparationFailed: true },
+      actorId,
+      now
+    });
+    const failedTask = started.tasks.find(item => item.id === next.id);
+    if (!failedTask) throw new Error('The failed preparation attempt could not be read after it was persisted.');
+    const failed = this.store.failOrchestrationAttempt({
+      runId: started.run.id,
+      taskId: next.id,
+      attemptId,
+      expectedTaskRevision: failedTask.revision,
+      reason,
+      actorId: 'orchestrator'
+    });
+    // With tasks still running beside it, the build stops on this once they settle (stopOnParallelFailure).
+    return failed.run.status === 'executing' && !failed.run.currentTaskId
+      ? this.store.transitionOrchestrationRun({
+          runId: failed.run.id,
+          expectedRevision: failed.run.revision,
+          nextStatus: 'blocked',
+          actorId,
+          reason: `The task could not be prepared for its specialist: ${reason}`,
+          now
+        })
+      : failed;
+  }
+
+  /** The task package or workspace could not be built: block the task, and the build unless others still run. */
+  private blockUnpreparedTask(snapshot: OrchestrationSnapshot, next: OrchestrationSnapshot['tasks'][number], error: unknown, actorId: string, now?: string): OrchestrationSnapshot {
+    const reason = error instanceof Error ? error.message : 'The task workspace or persona could not be prepared.';
+    const blocked = this.store.transitionOrchestrationTask({
+      runId: snapshot.run.id,
+      taskId: next.id,
+      expectedRevision: next.revision,
+      nextStatus: 'blocked',
+      actorId,
+      reason,
+      now
+    });
+    if (blocked.run.status !== 'executing' || blocked.run.currentTaskId) return blocked;
+    return this.store.transitionOrchestrationRun({
+      runId: blocked.run.id,
+      expectedRevision: blocked.run.revision,
+      nextStatus: 'blocked',
+      actorId,
+      reason,
+      now
+    });
+  }
+
+  /** Start the specialist, giving up after the launch deadline; a late start is stopped so no writer is left behind. */
+  private async launchWithDeadline(launch: OrchestrationLaunchRequest): Promise<{ prototypeRunId: string }> {
+    const deadline = launchDeadlineMs();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let timedOut = false;
+    const launching = this.executor.launch(launch);
+    return Promise.race([
+      launching,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          reject(new Error(`The specialist did not start within ${Math.round(deadline / 1000)} seconds, so Alpha stopped waiting. Nothing was changed; if the process starts late, Alpha stops it. Retry the task when ready.`));
+        }, deadline);
+        timer.unref?.();
+      })
+    ]).finally(() => {
+      if (timer) clearTimeout(timer);
+      // A launch that returns after Alpha gave up must not leave a writer behind.
+      if (timedOut) void launching.then(late => this.executor.cancel?.(late.prototypeRunId)).catch(() => undefined);
+    });
+  }
+
+  /** The specialist did not start: fail its attempt, and stop the build unless others still run. */
+  private reconcileFailedLaunch(started: OrchestrationSnapshot, taskId: string, attemptId: string, error: unknown, actorId: string): OrchestrationSnapshot {
+    const current = this.store.getOrchestrationSnapshot(started.run.id);
+    const currentTask = current?.tasks.find(item => item.id === taskId);
+    const active = current?.attempts.find(item => item.id === attemptId);
+    if (!current) throw new Error('Orchestration run disappeared while its task launch was being reconciled.');
+    if (!currentTask || !active || !['starting', 'running'].includes(active.status)) return current;
+    const launchError = error instanceof Error ? error.message : 'The executor failed to start the task.';
+    const failed = this.store.failOrchestrationAttempt({
+      runId: started.run.id,
+      taskId,
+      attemptId,
+      expectedTaskRevision: currentTask.revision,
+      reason: launchError,
+      actorId
+    });
+    if (failed.run.status !== 'executing' || failed.run.currentTaskId) return failed;
+    return this.store.transitionOrchestrationRun({
+      runId: failed.run.id,
+      expectedRevision: failed.run.revision,
+      nextStatus: 'blocked',
+      actorId,
+      reason: `Specialist launch failed before the task could run: ${launchError}`,
+    });
   }
 
   private recoveryBudgetStop(snapshot: OrchestrationSnapshot): { reason: string; evidence: Record<string, unknown> } | undefined {

@@ -13,7 +13,7 @@ import { MEMORY_FILES } from '../services/repositoryMemory.js';
 import { orchestrationSessionId } from '../services/orchestrationSession.js';
 import { dependencyAuditEvidenceSchema } from '../services/dependencyAuditContract.js';
 import { resolvedWithoutYou } from '../services/resolvedWithoutYou.js';
-import type { OrchestrationRunStatus } from '../services/orchestrationStateMachine.js';
+import { activeTaskIds, type OrchestrationRunStatus } from '../services/orchestrationStateMachine.js';
 import {
   requireProjectWorkspace,
   requireWorkspaceCapability
@@ -296,6 +296,8 @@ function safeOrchestrationProjection(
         branchName: safeOperationalText(item.branchName, 180) ?? ''
       })),
       currentTaskId: snapshot.run.currentTaskId,
+      /** Every running task; more than one when tasks run side by side (ALPHA_MAX_CONCURRENT_TASKS). */
+      activeTaskIds: activeTaskIds(snapshot.run),
       stoppedReason: safeOperationalText(snapshot.run.stoppedReason, 500),
       pauseRequestedAt: snapshot.run.pauseRequestedAt,
       publication: snapshot.run.publication ? {

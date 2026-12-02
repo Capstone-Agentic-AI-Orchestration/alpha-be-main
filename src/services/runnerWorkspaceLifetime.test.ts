@@ -50,6 +50,8 @@ beforeEach(async () => {
     saveChatUsage: vi.fn(),
     isPathAllowed: () => true, addAllowedPath: vi.fn(),
     getPrototypeRuns: () => [...rows.values()].map(value => structuredClone(value)),
+    getPrototypeRun: (id: string) => rows.has(id) ? structuredClone(rows.get(id)) : undefined,
+    isOpen: () => true,
     savePrototypeRun: (value: any) => rows.set(value.id, structuredClone(value)),
     getIssues: () => issues.map(value => structuredClone(value)), getProjects: () => projects,
     getAgents: () => [agent, secondAgent], getRuntimes: () => [], recordRemoteAction: vi.fn(),

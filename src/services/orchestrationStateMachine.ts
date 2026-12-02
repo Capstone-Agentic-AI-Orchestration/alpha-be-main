@@ -203,6 +203,12 @@ export interface OrchestrationRunRecord {
   status: OrchestrationRunStatus;
   revision: number;
   currentTaskId?: string;
+  /**
+   * Tasks running next to currentTaskId when parallel scheduling is on (ALPHA_MAX_CONCURRENT_TASKS
+   * above 1). currentTaskId is set whenever any task is active, so "no task is active" still reads
+   * as a missing currentTaskId everywhere; this list is empty in serial builds.
+   */
+  parallelTaskIds?: string[];
   pauseRequestedAt?: string;
   pauseRequestedBy?: string;
   stoppedReason?: string;
@@ -297,6 +303,15 @@ export function transitionRun(
   return { ...run, status: nextStatus, revision: run.revision + 1, updatedAt: now };
 }
 
+/** Every task holding an execution slot: currentTaskId first, then any running beside it. */
+export function activeTaskIds(run: Pick<OrchestrationRunRecord, 'currentTaskId' | 'parallelTaskIds'>): string[] {
+  return run.currentTaskId ? [run.currentTaskId, ...(run.parallelTaskIds ?? []).filter(id => id !== run.currentTaskId)] : [];
+}
+
+export function isActiveTask(run: Pick<OrchestrationRunRecord, 'currentTaskId' | 'parallelTaskIds'>, taskId: string): boolean {
+  return activeTaskIds(run).includes(taskId);
+}
+
 /**
  * Return the first ready task in immutable plan order whose dependencies have
  * been accepted. Multiple tasks for the same agent remain separate entries.
@@ -305,6 +320,14 @@ export function selectNextReadyTask(
   plan: OrchestrationPlan,
   tasks: readonly OrchestrationTaskRecord[]
 ): OrchestrationTaskRecord | undefined {
+  return selectReadyTasks(plan, tasks)[0];
+}
+
+/** Every task selectNextReadyTask could pick, in plan order: the candidates for parallel dispatch. */
+export function selectReadyTasks(
+  plan: OrchestrationPlan,
+  tasks: readonly OrchestrationTaskRecord[]
+): OrchestrationTaskRecord[] {
   const byId = new Map(tasks.map(task => [task.id, task]));
   // An optional task only runs when a required task depends on it. This keeps
   // optional planner suggestions from turning into extra specialist calls.
@@ -320,7 +343,7 @@ export function selectNextReadyTask(
 
   return plan.tasks
     .map(definition => byId.get(definition.id))
-    .find((task): task is OrchestrationTaskRecord => Boolean(task)
+    .filter((task): task is OrchestrationTaskRecord => Boolean(task)
       && task!.status === 'ready'
       && requiredWorkClosure.has(task!.id)
       && task!.dependsOn.every(dependencyId => byId.get(dependencyId)?.status === 'accepted'));

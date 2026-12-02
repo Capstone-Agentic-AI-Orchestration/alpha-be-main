@@ -651,7 +651,7 @@ export class RunnerService extends EventEmitter {
     const execution = workspaceQueue
       .run(cwd, async () => {
         // Waiting is over; say so before the first stage moves.
-        const queued = sqliteService.getPrototypeRuns().find(r => r.id === runId);
+        const queued = sqliteService.getPrototypeRun(runId);
         if (queued?.status === 'queued') this.markRunStarted(runId);
 
         if (params.ticketExecution) {
@@ -679,7 +679,7 @@ export class RunnerService extends EventEmitter {
         // checkout. Check again at the front of the queue so cancellation
         // prevents the process from ever being spawned.
         shouldStart: async () => {
-          const latest = sqliteService.getPrototypeRuns().find(r => r.id === runId);
+          const latest = sqliteService.getPrototypeRun(runId);
           if (!latest || this.cancellationRequests.has(runId) || (latest.status !== 'queued' && latest.status !== 'running')) return false;
           if (!params.ticketExecution) return true;
           try {
@@ -963,7 +963,7 @@ export class RunnerService extends EventEmitter {
 
     // Cancellation can arrive while asynchronous branch preparation is in
     // progress, after the queue's initial shouldStart check.
-    const latestBeforeSpawn = sqliteService.getPrototypeRuns().find(run => run.id === runId);
+    const latestBeforeSpawn = sqliteService.getPrototypeRun(runId);
     if (!latestBeforeSpawn || latestBeforeSpawn.status !== 'running' || this.cancellationRequests.has(runId)) {
       cleanupRunMcpConfig(runId);
       return;
@@ -1122,7 +1122,7 @@ export class RunnerService extends EventEmitter {
       this.checkRecordKeys.delete(runId);
       break;
       } finally {
-        const status = sqliteService.getPrototypeRuns().find(run => run.id === runId)?.status;
+        const status = sqliteService.getPrototypeRun(runId)?.status;
         usage?.finish(status === 'cancelled' ? 'stopped' : status === 'failed' ? 'failed' : 'completed');
       }
     }
@@ -1140,7 +1140,7 @@ export class RunnerService extends EventEmitter {
    * other writers of this row.
    */
   private recordUsage(runId: string, telemetry: RunTelemetry) {
-    const run = sqliteService.getPrototypeRuns().find(r => r.id === runId);
+    const run = sqliteService.getPrototypeRun(runId);
     if (!run) return;
 
     const usage = mergeUsage(run.usage, telemetry);
@@ -1346,7 +1346,7 @@ ${instructions}${remoteSection}${hostingSection}${computerServersSection(mcpServ
     // spawn; leaving them would accumulate a directory per run.
     cleanupRunMcpConfig(runId);
 
-    const run = sqliteService.getPrototypeRuns().find(r => r.id === runId);
+    const run = sqliteService.getPrototypeRun(runId);
     if (!run) return;
 
     // A requested cancellation is finalized only from this exit path, after
@@ -1409,7 +1409,7 @@ ${instructions}${remoteSection}${hostingSection}${computerServersSection(mcpServ
           ? { status: 'skipped', commands: [], missingScripts: [], summary: 'Dependency audit evidence is checked by Alpha task acceptance; no functional scripts were assigned.' }
           : await this.verifyTask(runId, cwd, requiredChecks, orchestration ? taskPackage?.kind : undefined, startCommit);
 
-      const statusAfterVerification = sqliteService.getPrototypeRuns().find(item => item.id === runId)?.status;
+      const statusAfterVerification = sqliteService.getPrototypeRun(runId)?.status;
       if (statusAfterVerification !== 'running') return;
 
       // Keep the command result in the existing run log. Output is bounded by
@@ -1444,7 +1444,7 @@ ${instructions}${remoteSection}${hostingSection}${computerServersSection(mcpServ
         }
       }
 
-      const verificationRun = sqliteService.getPrototypeRuns().find(item => item.id === runId);
+      const verificationRun = sqliteService.getPrototypeRun(runId);
       if (verificationRun) {
         sqliteService.savePrototypeRun({
           ...verificationRun,
@@ -1651,7 +1651,7 @@ ${issue.description}
        * totals frequently arrives in the same tick as the exit, so this is the
        * normal case, not a race.
        */
-      const current = sqliteService.getPrototypeRuns().find(r => r.id === runId) ?? run;
+      const current = sqliteService.getPrototypeRun(runId) ?? run;
 
       const updatedStages = current.stages.map(s => ({
         ...s,
@@ -1753,7 +1753,7 @@ ${issue.description}
   }
 
   private advanceStage(runId: string, stageId: StageId, status: 'running' | 'success' | 'failed' | 'skipped') {
-    const run = sqliteService.getPrototypeRuns().find(r => r.id === runId);
+    const run = sqliteService.getPrototypeRun(runId);
     if (!run || ['cancelled', 'failed', 'awaiting_approval', 'completed', 'changes_requested'].includes(run.status)) return;
 
     const now = new Date().toISOString();
@@ -1810,8 +1810,8 @@ ${issue.description}
       activityMessage?: string;
     } = {}
   ) {
-    const run = sqliteService.getPrototypeRuns().find(r => r.id === runId);
-    if (!run || ['cancelled', 'failed', 'awaiting_approval', 'completed', 'changes_requested'].includes(run.status)) return;
+    const run = this.liveRun(runId);
+    if (!run) return;
 
     const updatedStages = run.stages.map(s => {
       if (s.id === stageId) {
@@ -1821,14 +1821,7 @@ ${issue.description}
     });
 
     const updatedRun = { ...run, stages: updatedStages, updatedAt: new Date().toISOString() };
-    sqliteService.savePrototypeRun(updatedRun);
-    const eventPayload = { runId, stageId, message };
-    // Local only. The desktop shows these lines over its own socket, and the
-    // run row carries them to the cloud when the run ends. Sending each line to
-    // Supabase Realtime cost one REST call per line plus a copy to every
-    // subscriber.
-    this.emit('log_chunk', eventPayload);
-
+    // One read and one write per line: the activity is saved together with the log line.
     this.appendActivity(runId, {
       kind: activityKind,
       stageId,
@@ -1837,7 +1830,23 @@ ${issue.description}
       isStreaming: activityOptions.isStreaming,
       toolName: activityOptions.toolName,
       detail: activityOptions.detail
-    });
+    }, updatedRun);
+    // Local only. The desktop shows these lines over its own socket, and the
+    // run row carries them to the cloud when the run ends. Sending each line to
+    // Supabase Realtime cost one REST call per line plus a copy to every
+    // subscriber.
+    this.emit('log_chunk', { runId, stageId, message });
+  }
+
+  /**
+   * The run a log line or activity belongs to, while it can still take one. Undefined once it
+   * finished, or once the database closed: a stopping CLI can still flush output during shutdown.
+   */
+  private liveRun(runId: string): PrototypeRun | undefined {
+    if (!sqliteService.isOpen()) return undefined;
+    const run = sqliteService.getPrototypeRun(runId);
+    if (!run || ['cancelled', 'failed', 'awaiting_approval', 'completed', 'changes_requested'].includes(run.status)) return undefined;
+    return run;
   }
 
   /**
@@ -1858,10 +1867,11 @@ ${issue.description}
       toolName?: string;
       detail?: string;
       append?: boolean;
-    }
+    },
+    base?: PrototypeRun
   ) {
-    const run = sqliteService.getPrototypeRuns().find(r => r.id === runId);
-    if (!run || ['cancelled', 'failed', 'awaiting_approval', 'completed', 'changes_requested'].includes(run.status)) return;
+    const run = base ?? this.liveRun(runId);
+    if (!run) return;
 
     const activities = [...(run.activities ?? [])];
     const matchIndex = input.streamKey
@@ -1917,7 +1927,7 @@ ${issue.description}
    * cleanly, which used to send that run through the review pipeline.
    */
   private failProviderRun(runId: string, message: string) {
-    const run = sqliteService.getPrototypeRuns().find(r => r.id === runId);
+    const run = sqliteService.getPrototypeRun(runId);
     if (!run || ['cancelled', 'failed', 'awaiting_approval', 'completed', 'changes_requested'].includes(run.status)) return;
 
     // The process exit usually lands before the termination resolves, so the exit handler reports
@@ -1976,7 +1986,7 @@ ${issue.description}
       requiredScripts: requiredChecks,
       ...(changedPaths ? { changedPaths, scopeToChangedApps: true } : {}),
       shouldContinue: () => {
-        const latest = sqliteService.getPrototypeRuns().find(item => item.id === runId);
+        const latest = sqliteService.getPrototypeRun(runId);
         return !!latest && latest.status === 'running';
       }
     });
@@ -2025,7 +2035,7 @@ ${issue.description}
    * that field until the run finishes.
    */
   private markRunStarted(runId: string) {
-    const run = sqliteService.getPrototypeRuns().find(r => r.id === runId);
+    const run = sqliteService.getPrototypeRun(runId);
     if (!run || run.status !== 'queued') return;
 
     const now = new Date().toISOString();
@@ -2058,7 +2068,7 @@ ${issue.description}
 
   private markRunFailed(runId: string, errorMsg: string) {
     this.cancellationRequests.delete(runId);
-    const run = sqliteService.getPrototypeRuns().find(r => r.id === runId);
+    const run = sqliteService.getPrototypeRun(runId);
     if (!run || ['cancelled', 'failed', 'awaiting_approval', 'completed', 'changes_requested'].includes(run.status)) return;
 
     const now = new Date().toISOString();
@@ -2100,7 +2110,7 @@ ${issue.description}
   }
 
   async cancelRun(runId: string): Promise<void> {
-    const run = sqliteService.getPrototypeRuns().find(r => r.id === runId);
+    const run = sqliteService.getPrototypeRun(runId);
     if (!run) throw new Error(`Run not found: ${runId}`);
     if (run.status !== 'queued' && run.status !== 'running') {
       throw new Error(`Run is ${run.status}, not cancellable.`);
@@ -2136,7 +2146,7 @@ ${issue.description}
 
   private markRunCancelled(runId: string): void {
     this.cancellationRequests.delete(runId);
-    const run = sqliteService.getPrototypeRuns().find(r => r.id === runId);
+    const run = sqliteService.getPrototypeRun(runId);
     if (!run || ['cancelled', 'failed', 'awaiting_approval', 'completed', 'changes_requested'].includes(run.status)) return;
     const now = new Date().toISOString();
     const updatedStages = run.stages.map((s, idx) => {

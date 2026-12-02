@@ -12,7 +12,7 @@ import { milestonePlanner } from './orchestrationMilestonePlanner.js';
 import { prepareAcceptedWebsitePreview } from './acceptedWebsitePreview.js';
 import { localPreviewService } from './localPreviewService.js';
 import { desktopBlockerResolution } from './blockerResolutionRuntime.js';
-import type { OrchestrationSnapshot } from './orchestrationStateMachine.js';
+import { isActiveTask, type OrchestrationSnapshot } from './orchestrationStateMachine.js';
 
 /** One local orchestrator/runner pair for the desktop's authoritative executor. */
 export const orchestrationRunnerAdapter = new OrchestrationRunnerAdapter({ store: sqliteService });
@@ -43,8 +43,9 @@ export function startOrchestrationEventDelivery(
 orchestrationRunnerAdapter.attachResultHandlers({
   async handleRunnerCompleted(run) {
     const submitted = await orchestrationService.handleRunnerCompleted(run);
-    if (!submitted?.run.currentTaskId) return submitted;
-    const task = submitted.tasks.find(item => item.id === submitted.run.currentTaskId);
+    // The task this process ran: with tasks side by side it need not be currentTaskId.
+    if (!submitted || !run.orchestrationTaskId || !isActiveTask(submitted.run, run.orchestrationTaskId)) return submitted;
+    const task = submitted.tasks.find(item => item.id === run.orchestrationTaskId);
     const attempt = task && [...submitted.attempts].reverse().find(item => item.taskId === task.id && item.status === 'submitted');
     if (!task || !attempt) return submitted;
     const outcome = await taskAcceptanceService.evaluateAndAccept({
@@ -137,6 +138,16 @@ export async function reconcileInterruptedOrchestrations(): Promise<void> {
         continue;
       }
       if (snapshot.run.status !== 'executing') continue;
+      if (snapshot.run.parallelTaskIds?.length) {
+        // Several specialists were running side by side; none is attached after a restart. Hold the
+        // build for review, as for one interrupted specialist, with every attempt's evidence kept.
+        runWithWorkspace(snapshot.run.workspaceId, () => sqliteService.markOrchestrationRecoveryRequired({
+          runId: snapshot.run.id,
+          actorId: 'orchestrator',
+          reason: 'The Alpha daemon restarted while several specialists were running side by side. Their processes are no longer attached; each branch and attempt was preserved for review before a controlled retry.'
+        }));
+        continue;
+      }
       if (!snapshot.run.currentTaskId) {
         runWithWorkspace(snapshot.run.workspaceId, () => sqliteService.markOrchestrationRecoveryRequired({
           runId: snapshot.run.id,

@@ -6,7 +6,7 @@ import { dependencyInputs, readDependencyAuditEvidence } from './dependencyAudit
 import { dependencyAuditEvidenceSchema, type DependencyAuditEvidence } from './dependencyAuditContract.js';
 import type { OrchestrationAttemptRecord, OrchestrationSnapshot, OrchestrationTaskRecord } from './orchestrationStateMachine.js';
 import { roleCanOwnTask } from './agentRoleContracts.js';
-import { auditablePackageDirs } from './packageFolders.js';
+import { auditablePackageDirs, inPackage } from './packageFolders.js';
 
 const packageOf = (evidence: { packagePath?: string }) => evidence.packagePath ?? '';
 /** The current dependency inputs of one audited package folder. */
@@ -33,7 +33,10 @@ export function taskAuditEvidence(snapshot: OrchestrationSnapshot, task: Orchest
     const report = attempt.result?.agentReport as { reviewFindings?: Array<{ severity: string }> } | undefined;
     const routedFindings = task.kind === 'review' && report?.reviewFindings?.some(finding => ['blocking', 'critical'].includes(finding.severity));
     if (task.dependencyAudit!.purpose === 'verification' && (!evidence.passesPolicy || evidence.resolvedFromManifest) && !routedFindings) {
-      throw new Error(evidence.resolvedFromManifest ? 'Final dependency verification requires a committed lockfile for reproducible versions.' : 'Security verification still reports vulnerabilities at the approved policy threshold.');
+      const folder = packageOf(evidence);
+      throw new Error(evidence.resolvedFromManifest
+        ? `Final dependency verification requires a committed lockfile for reproducible versions. Missing: ${inPackage(folder, 'package-lock.json')} (${folder || 'the repository root'}).`
+        : 'Security verification still reports vulnerabilities at the approved policy threshold.');
     }
     return evidence;
   });

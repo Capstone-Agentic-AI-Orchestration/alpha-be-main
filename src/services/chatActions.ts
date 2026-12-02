@@ -84,18 +84,24 @@ export interface ChatActionDeps {
 
 /**
  * Whether the person's current message authorises the action: the Orchestrator
- * must quote the whole message. The model cannot make consent up, earlier
- * messages never count, and an approving fragment cannot be lifted out of a
- * refusal ("start" from "do not start").
+ * must quote the whole message, or one whole clause of it ("start the plan now"
+ * from "Looks good, start the plan now, and test mobile later"). The model cannot
+ * make consent up, earlier messages never count, and an approving fragment cannot
+ * be lifted out of a refusal or a condition ("start" from "do not start" or "start
+ * if the tests pass"): a clause ends only at punctuation or a joining "and"/"then".
+ * The isolated check still reads the whole message.
  */
 export function quotedConsent(message: string, evidence: string | undefined): boolean {
   const normalize = (value: string) => {
     let text = value.toLowerCase().replace(/\s+/g, ' ').trim();
-    while (text.endsWith('.') || text.endsWith('!')) text = text.slice(0, -1).trimEnd();
+    while (/[.!,;]$/.test(text)) text = text.slice(0, -1).trimEnd();
     return text;
   };
   const quoted = normalize(evidence ?? '');
-  return quoted.length > 0 && quoted === normalize(message);
+  if (!quoted.length) return false;
+  if (quoted === normalize(message)) return true;
+  const clauses = message.split(/[,;.!?]+|\s(?:and|then)\s/i).map(normalize).filter(Boolean);
+  return clauses.length > 1 && clauses.includes(quoted);
 }
 
 const reply = (message: string): ChatActionOutcome => ({ kind: 'reply', message });
@@ -109,7 +115,10 @@ const reply = (message: string): ChatActionOutcome => ({ kind: 'reply', message 
  * restore a plan.
  */
 async function hasConsent(input: ChatActionInput, deps: ChatActionDeps): Promise<boolean> {
-  if (input.hasAttachments || /^\s*[@/]/.test(input.message)) return false;
+  // A revision only changes a plan that still waits for approval, and starting it still needs a
+  // typed message without files. So a person may attach a spec to "revise the plan to match this";
+  // every other action refuses a message with files.
+  if ((input.hasAttachments && input.route !== 'revise_plan') || /^\s*[@/]/.test(input.message)) return false;
   if (NEEDS_CONSENT.has(input.route) && !quotedConsent(input.message, input.evidence)) return false;
   const status = deps.pending(input.projectId, input.threadId)[0]?.run.status ?? 'completed';
   try {
