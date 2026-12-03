@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { Request, Response, Router } from 'express';
 import { IS_CLOUD } from '../config/env.js';
 import { database } from '../store/database.js';
-import { projectStore, runStore } from '../store/stores.js';
+import { projectStore } from '../store/stores.js';
 import { route } from './asyncRoute.js';
 import { relayToCloud } from './cloudRelay.js';
 import { paused, type TicketSlaStateEvent } from '../services/operationsSla.js';
@@ -18,11 +18,10 @@ import { loadWorkspaceSlas } from '../services/projectSla.js';
  * The Operations Center API. Every route covers the workspaces the caller
  * oversees (operationsAccess.ts): every active workspace for an organisation
  * admin. `?workspace=<id>` narrows a read to one of them. Service-level
- * targets belong to the organisation; budgets and expenses to their projects.
+ * targets belong to the organisation.
  */
 export const operationsRouter = Router();
 const priorities = new Set(['urgent', 'high', 'medium', 'low', 'none']);
-const recurrences = new Set(['one_off', 'monthly', 'annual']);
 
 function asIso(value: Date | string | null | undefined): string | null {
   return value ? new Date(value).toISOString() : null;
@@ -73,13 +72,6 @@ const reportProjects = (projects: Awaited<ReturnType<typeof scopeProjects>>): Re
   workspaceId: project.workspaceId, workspaceName: project.workspaceName,
 }));
 
-/** A project in the caller's scope, with its workspace; null when it is not. */
-async function projectInScope(scope: OperationsScope, projectId: string): Promise<{ id: string; workspaceId: string } | null> {
-  const { rows } = await database().query<{ id: string; workspace_id: string }>(
-    `select id,workspace_id from public.projects where id=$1 and workspace_id=any($2::text[]) and archived_at is null`, [projectId, scope.ids]);
-  return rows[0] ? { id: rows[0].id, workspaceId: rows[0].workspace_id } : null;
-}
-
 operationsRouter.get('/operations', route(async (req: Request, res: Response) => {
   const scope = await access(req, res);
   if (!scope) return;
@@ -94,8 +86,7 @@ async function snapshot(scope: OperationsScope, userId: string, history: boolean
   const names = workspaceName(scope);
   const sql = database();
   const projects = await scopeProjects(scope);
-  const runs = (await Promise.all(scope.ids.map(id => runStore().listSummaries(id)))).flat();
-  const [deployments, targets, policies, settings, imports, expenses, budgets, notices, ticketRows, ticketEvents] = await Promise.all([
+  const [deployments, targets, policies, settings, imports, notices, ticketRows, ticketEvents] = await Promise.all([
     sql.query<any>(`select d.*, p.name as project_name from alpha_private.ops_deployments d
       join public.projects p on p.workspace_id=d.workspace_id and p.id=d.project_id
       where d.workspace_id=any($1::text[]) order by d.started_at desc limit 250`, ids),
@@ -112,9 +103,6 @@ async function snapshot(scope: OperationsScope, userId: string, history: boolean
     sql.query<any>('select priority,response_minutes,resolution_minutes,updated_by,updated_at from alpha_private.ops_org_sla_policies'),
     sql.query<any>('select production_availability_target from alpha_private.ops_org_settings'),
     sql.query<any>('select max(last_deployment_import_at) as at from alpha_private.ops_workspace_settings where workspace_id=any($1::text[])', ids),
-    sql.query<any>(`select e.*,p.name as project_name from alpha_private.ops_project_expenses e
-      join public.projects p on p.workspace_id=e.workspace_id and p.id=e.project_id where e.workspace_id=any($1::text[]) order by e.effective_at desc,e.created_at desc`, ids),
-    sql.query<any>('select project_id,amount_usd from alpha_private.ops_project_budgets where workspace_id=any($1::text[])', ids),
     sql.query<any>(`select id,event_type,title,message,created_at,read_at,archived_at,incident_id from alpha_private.ops_notifications
       where workspace_id=any($1::text[]) and user_id=$2 order by created_at desc limit 100`, [scope.ids, userId]),
     sql.query<any>(TICKET_ROWS_SQL, ids),
@@ -146,26 +134,10 @@ async function snapshot(scope: OperationsScope, userId: string, history: boolean
     };
   });
 
-  const expenseRows = expenses.rows.map(row => ({
-    id: row.id, projectId: row.project_id, projectName: row.project_name, workspaceId: row.workspace_id, workspaceName: names.get(row.workspace_id) ?? null,
-    description: row.description, vendor: row.vendor, category: row.category, amountUsd: Number(row.amount_usd), recurrence: row.recurrence,
-    effectiveAt: String(row.effective_at).slice(0, 10), endsAt: row.ends_at ? String(row.ends_at).slice(0, 10) : null,
-    createdBy: row.created_by, createdAt: asIso(row.created_at)
-  }));
-  const budgetByProject = new Map(budgets.rows.map(row => [row.project_id, Number(row.amount_usd)]));
-  const projectCosts = projects.map(project => {
-    const projectExpenses = expenseRows.filter(expense => expense.projectId === project.id);
-    const manualExpenseUsd = projectExpenses.reduce((sum, expense) => sum + expenseTotalToDate(expense), 0);
-    const projectRuns = runs.filter(run => run.projectId === project.id);
-    const reportedRunCosts = projectRuns.map(run => run.usage?.costUsd).filter((amount): amount is number => typeof amount === 'number' && Number.isFinite(amount));
-    const aiRunCostUsd = reportedRunCosts.length ? roundUsd(reportedRunCosts.reduce((sum, amount) => sum + amount, 0)) : null;
+  // Each project's delivery date and whether it was met (the Targets view).
+  const projectDeliveries = projects.map(project => {
     return {
       projectId: project.id, projectName: project.name, workspaceId: project.workspaceId, workspaceName: project.workspaceName, status: project.status,
-      aiRunCostUsd, reportedRunCount: reportedRunCosts.length,
-      unreportedRunCount: projectRuns.length - reportedRunCosts.length,
-      manualExpenseUsd: roundUsd(manualExpenseUsd), totalKnownUsd: roundUsd(manualExpenseUsd + (aiRunCostUsd ?? 0)),
-      budgetUsd: budgetByProject.get(project.id) ?? null,
-      expenses: projectExpenses,
       targetDate: project.targetDate || null, completedAt: project.completedAt ?? null,
       targetPerformance: deadlineState(project.targetDate, project.completedAt ?? null)
     };
@@ -207,7 +179,7 @@ async function snapshot(scope: OperationsScope, userId: string, history: boolean
         : null,
       productionTargetPercent: Number(settings.rows[0]?.production_availability_target ?? 99.9)
     },
-    projects: projectCosts,
+    projects: projectDeliveries,
     milestones,
     deployments: deployments.rows.map(row => ({
       id: row.id, projectId: row.project_id, projectName: row.project_name, workspaceName: names.get(row.workspace_id) ?? null,
@@ -231,7 +203,6 @@ async function snapshot(scope: OperationsScope, userId: string, history: boolean
     }),
     ticketSlaConfigured: policies.rows.length > 0,
     tickets,
-    expenses: expenseRows,
     notifications: notices.rows.map(row => ({
       id: row.id, type: 'ops_incident', title: row.title, message: row.message,
       read: Boolean(row.read_at), archived: Boolean(row.archived_at), timestamp: asIso(row.created_at) ?? new Date().toISOString(), entityType: 'ops_incident', entityId: row.incident_id,
@@ -421,57 +392,6 @@ operationsRouter.patch('/operations/tickets/:ticketId/priority', route(async (re
   res.json({ success: true });
 }));
 
-operationsRouter.put('/operations/projects/:projectId/budget', route(async (req: Request, res: Response) => {
-  const scope = await writeAccess(req, res);
-  if (!scope) return;
-  const project = await projectInScope(scope, req.params.projectId);
-  if (!project) return res.status(404).json({ error: 'Project not found.' });
-  const amount = req.body?.amountUsd;
-  if (amount === null || amount === '') {
-    await database().query('delete from alpha_private.ops_project_budgets where workspace_id=$1 and project_id=$2', [project.workspaceId, project.id]);
-    return res.json({ budgetUsd: null });
-  }
-  const amountUsd = Number(amount);
-  if (!Number.isFinite(amountUsd) || amountUsd < 0 || amountUsd > 99_999_999_999.99) return res.status(400).json({ error: 'Enter a non-negative USD budget.' });
-  await database().query(`insert into alpha_private.ops_project_budgets(workspace_id,project_id,amount_usd,updated_by)
-    values($1,$2,$3,$4) on conflict(workspace_id,project_id) do update set amount_usd=excluded.amount_usd,updated_by=excluded.updated_by,updated_at=now()`,
-  [project.workspaceId, project.id, roundUsd(amountUsd), req.workspace!.userId]);
-  res.json({ budgetUsd: roundUsd(amountUsd) });
-}));
-
-operationsRouter.post('/operations/projects/:projectId/expenses', route(async (req: Request, res: Response) => {
-  const { description, vendor, category, recurrence, effectiveAt, endsAt } = req.body ?? {};
-  const amountUsd = Number(req.body?.amountUsd);
-  if (typeof description !== 'string' || !description.trim() || description.length > 240
-    || typeof category !== 'string' || !category.trim() || category.length > 80
-    || (vendor != null && (typeof vendor !== 'string' || vendor.length > 120))
-    || !recurrences.has(recurrence) || !Number.isFinite(amountUsd) || amountUsd < 0
-    || typeof effectiveAt !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(effectiveAt)
-    || (endsAt != null && (typeof endsAt !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(endsAt) || endsAt < effectiveAt))) {
-    return res.status(400).json({ error: 'Enter a description, category, USD amount, recurrence and valid dates.' });
-  }
-  const scope = await writeAccess(req, res);
-  if (!scope) return;
-  const project = await projectInScope(scope, req.params.projectId);
-  if (!project) return res.status(404).json({ error: 'Project not found.' });
-  const id = `expense-${randomUUID()}`;
-  await database().query(`insert into alpha_private.ops_project_expenses
-    (id,workspace_id,project_id,description,vendor,category,amount_usd,recurrence,effective_at,ends_at,created_by)
-    values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
-  [id, project.workspaceId, project.id, description.trim(), vendor?.trim() || null, category.trim(), roundUsd(amountUsd), recurrence, effectiveAt, endsAt ?? null, req.workspace!.userId]);
-  res.status(201).json({ id, projectId: project.id, description: description.trim(), vendor: vendor?.trim() || null,
-    category: category.trim(), amountUsd: roundUsd(amountUsd), recurrence, effectiveAt, endsAt: endsAt ?? null, createdBy: req.workspace!.userId, createdAt: new Date().toISOString() });
-}));
-
-operationsRouter.delete('/operations/projects/:projectId/expenses/:expenseId', route(async (req: Request, res: Response) => {
-  const scope = await writeAccess(req, res);
-  if (!scope) return;
-  const deleted = await database().query(`delete from alpha_private.ops_project_expenses where workspace_id=any($1::text[]) and project_id=$2 and id=$3 returning id`,
-    [scope.ids, req.params.projectId, req.params.expenseId]);
-  if (!deleted.rows.length) return res.status(404).json({ error: 'Expense not found.' });
-  res.json({ success: true });
-}));
-
 operationsRouter.patch('/operations/notifications/read-all', route(async (req: Request, res: Response) => {
   const scope = await writeAccess(req, res);
   if (!scope) return;
@@ -498,20 +418,10 @@ operationsRouter.patch('/operations/notifications/:id/archive', route(async (req
   res.json({ success: true });
 }));
 
-function roundUsd(value: number): number { return Math.round(value * 100) / 100; }
 function roundPercent(value: number): number { return Math.round(value * 1000) / 1000; }
 
 function deadlineState(targetDate?: string | null, completedAt?: string | null): 'on_track' | 'late' | 'upcoming' | 'unconfigured' {
   if (!targetDate) return 'unconfigured';
   if (!completedAt) return Date.parse(targetDate) < Date.now() ? 'late' : 'upcoming';
   return Date.parse(completedAt) <= Date.parse(targetDate) ? 'on_track' : 'late';
-}
-
-function expenseTotalToDate(expense: { amountUsd: number; recurrence: string; effectiveAt: string; endsAt: string | null }): number {
-  const start = new Date(`${expense.effectiveAt}T00:00:00Z`);
-  const end = new Date(`${(expense.endsAt && expense.endsAt < new Date().toISOString().slice(0, 10) ? expense.endsAt : new Date().toISOString().slice(0, 10))}T00:00:00Z`);
-  if (start > end) return 0;
-  if (expense.recurrence === 'one_off') return expense.amountUsd;
-  const months = Math.max(1, (end.getUTCFullYear() - start.getUTCFullYear()) * 12 + end.getUTCMonth() - start.getUTCMonth() + 1);
-  return expense.amountUsd * (expense.recurrence === 'annual' ? Math.ceil(months / 12) : months);
 }

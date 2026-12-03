@@ -137,6 +137,25 @@ describe('GET /workspaces', () => {
     expect(res.status).toBe(200);
     expect(res.body.map((workspace: any) => workspace.name)).toEqual(['Alpha Workspace']);
   });
+
+  it('makes an organisation admin an admin in every workspace, even one they were added to as a project manager', async () => {
+    const { app, registry } = await startApi();
+    const theirs = await registry.createWorkspace('PM1', { name: 'Client Studio' }, 'pm');
+    await registry.addMember(theirs.id, 'Admin1', 'pm');
+
+    const res = await call(app, 'GET', '/api/workspaces');
+    expect(res.body.map((workspace: any) => [workspace.name, workspace.role])).toEqual([['Alpha Workspace', 'admin'], ['Client Studio', 'admin']]);
+    // Requests in that workspace are an admin's too, so the menu and the permissions agree.
+    const members = await call(app, 'GET', `/api/workspaces/${theirs.id}/members`, { workspaceId: theirs.id });
+    expect(members.status).toBe(200);
+  });
+
+  it('leaves a project manager a project manager', async () => {
+    identity = { login: 'PM1', role: 'pm' };
+    const { app } = await startApi();
+    const res = await call(app, 'GET', '/api/workspaces');
+    expect(res.body.map((workspace: any) => workspace.role)).toEqual(['pm']);
+  });
 });
 
 describe('POST /workspaces', () => {

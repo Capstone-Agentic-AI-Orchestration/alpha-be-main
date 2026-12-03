@@ -236,6 +236,15 @@ const CAPABILITIES: Record<WorkspaceRole, readonly WorkspaceCapability[]> = {
  * are read once when their workspace is resolved -- `WorkspaceAccess`, on the
  * request's context -- and the checks below are pure functions of it.
  */
+/**
+ * An organisation admin (the GitHub admin team) is an admin in every workspace they belong to.
+ * Their membership row may say otherwise (a workspace they joined, or were added to, as a project
+ * manager); the team role wins, so an admin never works a workspace as a project manager.
+ */
+export function asOrganisationAdmin<T extends { role: WorkspaceRole }>(workspace: T, teamRole?: WorkspaceRole): T {
+  return teamRole === 'admin' && workspace.role !== 'admin' ? { ...workspace, role: 'admin' } : workspace;
+}
+
 class WorkspaceRegistry {
   private db: Database.Database | null = null;
   private directoryInstance: WorkspaceDirectory | null = null;
@@ -312,12 +321,14 @@ class WorkspaceRegistry {
 
   // ── The directory ────────────────────────────────────────────────────────
 
-  resolve(userId: string, requestedWorkspaceId?: string, teamRole?: WorkspaceRole) {
-    return this.directory().resolve(userId, requestedWorkspaceId, teamRole);
+  async resolve(userId: string, requestedWorkspaceId?: string, teamRole?: WorkspaceRole): Promise<WorkspaceContext | null> {
+    const context = await this.directory().resolve(userId, requestedWorkspaceId, teamRole);
+    if (!context || teamRole !== 'admin') return context;
+    return { ...context, role: 'admin', workspace: asOrganisationAdmin(context.workspace, teamRole) };
   }
 
-  listForUser(userId: string, teamRole?: WorkspaceRole): Promise<WorkspaceSummary[]> {
-    return this.directory().listForUser(userId, teamRole);
+  async listForUser(userId: string, teamRole?: WorkspaceRole): Promise<WorkspaceSummary[]> {
+    return (await this.directory().listForUser(userId, teamRole)).map(workspace => asOrganisationAdmin(workspace, teamRole));
   }
 
   createWorkspace(
