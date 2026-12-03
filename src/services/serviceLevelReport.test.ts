@@ -64,7 +64,7 @@ describe('service level report', () => {
     const kpi = (id: string) => report.kpis.find(item => item.id === id)!;
 
     expect(report.kpis).toHaveLength(15);
-    expect(kpi('availability')).toMatchObject({ value: 90, sampleSize: 10, target: 99.9, targetSource: 'agreed', gap: 9.9 });
+    expect(kpi('availability')).toMatchObject({ value: 90, sampleSize: 10, target: 99.9, targetSource: 'standard', gap: 9.9 });
     expect(kpi('availability').summary).toMatch(/health checks/);
     // t1 resolved in 10 h (within its contract 12 h), t2 in 38 h (late); t3 (low, organisation 10 h) is still open and late.
     // No ticket got a reply, so t1 and t2 were answered by closing — both past the 2 h response target.

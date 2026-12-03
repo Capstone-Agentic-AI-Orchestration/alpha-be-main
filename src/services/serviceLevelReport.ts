@@ -8,7 +8,7 @@ import {
   slaAttainmentRate, standardPolicies, taskOnTimeRate, uatFirstPassRate, weeklyPeriods,
   type DeploymentInput, type ImprovementStats, type ImprovementStatus, type IncidentInput, type KpiId, type KpiUnit,
   type MeasuredTicket, type MilestoneInput, type Period, type ProbeBucket, type RatingInput, type SlaSource,
-  type StandardPolicy, type TaskInput, type TicketInput, type UatRoundInput,
+  type StandardPolicy, type StandardPolicyVersion, type TaskInput, type TicketInput, type UatRoundInput,
 } from './serviceLevelMetrics.js';
 
 /**
@@ -30,7 +30,7 @@ export interface KpiValue {
   value: number | null;
   /** How many items the value is measured over (tickets, checks, ratings…); null where it is not a ratio or mean. */
   sampleSize: number | null;
-  target: number | null; targetSource: 'set' | 'agreed' | 'default' | null;
+  target: number | null; targetSource: 'set' | 'agreed' | 'standard' | 'default' | null;
   gap: number | null; change: number | null;
   series: KpiPoint[] | null;
 }
@@ -71,6 +71,8 @@ export interface ReportProject {
 export interface ReportData {
   projects: ReportProject[];
   tickets: TicketInput[]; policies: StandardPolicy[]; slas: ProjectSlaVersion[];
+  /** Every saved version of the organisation's request targets, so each request is measured against those in force when it started. */
+  policyHistory?: StandardPolicyVersion[];
   probes: ProbeBucket[]; incidents: IncidentInput[]; deployments: DeploymentInput[];
   ratings: RatingInput[]; uatRounds: UatRoundInput[]; countedRevisionRounds: number; projectsInDelivery: number;
   tasks: TaskInput[]; stages: Map<string, ProjectStage>;
@@ -102,13 +104,25 @@ export async function loadStandardPolicies(sql: Sql): Promise<StandardPolicy[]> 
   return standardPolicies(rows.map(row => ({ priority: row.priority, responseMinutes: Number(row.response_minutes), resolutionMinutes: Number(row.resolution_minutes) })));
 }
 
+/** Every saved version of the organisation's request targets, oldest first. */
+export async function loadStandardPolicyHistory(sql: Sql): Promise<StandardPolicyVersion[]> {
+  const { rows } = await sql.query<any>(`select priority,response_minutes,resolution_minutes,removed,effective_from
+    from alpha_private.ops_org_sla_policy_versions order by effective_from`);
+  return rows.map(row => ({
+    priority: row.priority, removed: Boolean(row.removed), effectiveFrom: iso(row.effective_from)!,
+    responseMinutes: row.response_minutes == null ? null : Number(row.response_minutes),
+    resolutionMinutes: row.resolution_minutes == null ? null : Number(row.resolution_minutes),
+  }));
+}
+
 export async function loadReportData(sql: Sql, workspaceIds: readonly string[], projects: ReportData['projects']): Promise<ReportData> {
   const scope = [workspaceIds];
-  const [tickets, events, policies, settings, probes, incidents, deployments, ratings, uat, revisions, delivery, targets, improvements, stages, tasks] = await Promise.all([
+  const [tickets, events, policies, policyHistory, settings, probes, incidents, deployments, ratings, uat, revisions, delivery, targets, improvements, stages, tasks] = await Promise.all([
     sql.query<any>(TICKET_ROWS_SQL, scope),
     sql.query<any>(`select ticket_id,status,action_owner,occurred_at from alpha_private.ops_ticket_sla_events
       where workspace_id=any($1::text[]) order by ticket_id,occurred_at,id`, scope),
     loadStandardPolicies(sql),
+    loadStandardPolicyHistory(sql),
     sql.query<any>('select production_availability_target from alpha_private.ops_org_settings'),
     sql.query<any>(`select t.project_id,date_trunc('day',s.checked_at) as day,count(*)::int as total,(count(*) filter (where s.ok))::int as ok
       from alpha_private.ops_probe_samples s join alpha_private.ops_monitored_targets t on t.id=s.target_id and t.workspace_id=s.workspace_id
@@ -143,7 +157,7 @@ export async function loadReportData(sql: Sql, workspaceIds: readonly string[], 
     eventsById.set(row.ticket_id, list);
   }
   return {
-    projects, slas, policies,
+    projects, slas, policies, policyHistory,
     tickets: tickets.rows.map(row => ticketInput(row, eventsById.get(row.id) ?? [])),
     probes: probes.rows.map(row => ({ projectId: row.project_id, start: iso(row.day)!, total: Number(row.total), ok: Number(row.ok) })),
     incidents: incidents.rows.map(row => ({ projectId: row.project_id, startedAt: iso(row.started_at)!, resolvedAt: iso(row.resolved_at) })),
@@ -196,9 +210,10 @@ function availabilityTargetFor(context: Context, projectId: string): number {
 }
 
 function targetFor(context: Context, kpi: KpiId): { target: number | null; source: KpiValue['targetSource'] } {
+  // Availability has one target: the company uptime target (a project's contract can agree its own).
+  if (kpi === 'availability') return { target: context.data.workspaceAvailabilityTarget, source: 'standard' };
   const set = context.data.targets.get(kpi);
   if (set !== undefined) return { target: set, source: 'set' };
-  if (kpi === 'availability') return { target: context.data.workspaceAvailabilityTarget, source: 'agreed' };
   const fallback = KPIS.find(definition => definition.id === kpi)!.defaultTarget;
   return fallback === null ? { target: null, source: null } : { target: fallback, source: 'default' };
 }
@@ -297,7 +312,7 @@ export function currentKpiValue(data: ReportData, kpi: KpiId, now = Date.now()):
 function contextFor(data: ReportData, now: number): Context {
   return {
     data, now, milestones: milestonesOf(data.projects),
-    tickets: measureTickets(data.tickets, data.policies, data.slas, now),
+    tickets: measureTickets(data.tickets, data.policies, data.slas, now, data.policyHistory),
     contractProjects: latestSlaByProject(data.slas),
   };
 }
