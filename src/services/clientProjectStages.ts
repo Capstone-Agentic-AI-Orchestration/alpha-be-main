@@ -157,7 +157,7 @@ export class ClientProjectStages {
     requireActor(subject, 'pm');
     return this.db.transaction(async sql => {
       await this.portal.authorizeThread(sql, target, subject, clientId, false);
-      return loadSlaDefaults(sql, target.workspaceId);
+      return loadSlaDefaults(sql);
     });
   }
 

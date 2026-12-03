@@ -1,5 +1,5 @@
 import { elapsedTicketMinutes, ticketSlaMetric, type TicketSlaMetric, type TicketSlaStateEvent } from './operationsSla.js';
-import { slaInForce, type ProjectSlaVersion, type SlaPriority } from './projectSla.js';
+import { DEFAULT_TICKET_TARGETS, SLA_PRIORITIES, slaInForce, type ProjectSlaVersion, type SlaPriority } from './projectSla.js';
 
 /**
  * The measurable service-level metrics of the Operations Center, as pure
@@ -14,42 +14,61 @@ import { slaInForce, type ProjectSlaVersion, type SlaPriority } from './projectS
 export type KpiId =
   | 'availability' | 'response_compliance' | 'resolution_compliance' | 'sla_breaches' | 'at_risk_tickets'
   | 'first_response_minutes' | 'milestone_on_time' | 'sla_attainment' | 'csat'
-  | 'mtrs_minutes' | 'change_success' | 'uat_first_pass' | 'revision_rounds' | 'backlog_age_days';
+  | 'mtrs_minutes' | 'change_success' | 'uat_first_pass' | 'revision_rounds' | 'backlog_age_days' | 'task_on_time';
 export type KpiUnit = '%' | 'count' | 'minutes' | 'score' | 'rounds' | 'days';
 export interface KpiDefinition {
   id: KpiId; code: string; label: string; unit: KpiUnit; direction: 'higher' | 'lower';
   group: 'slm' | 'supporting'; practice: string; defaultTarget: number | null; formula: string;
+  /** What the metric means, in one plain sentence for someone seeing the dashboard for the first time. */
+  summary: string;
 }
 
 export const KPIS: readonly KpiDefinition[] = [
   { id: 'availability', code: 'M1', label: 'Availability', unit: '%', direction: 'higher', group: 'slm', practice: 'Service level management',
-    defaultTarget: null, formula: 'Successful health checks ÷ all health checks × 100 (production)' },
+    defaultTarget: null, formula: 'Successful health checks ÷ all health checks × 100 (production)',
+    summary: 'How often the live (production) sites answered their health checks.' },
   { id: 'response_compliance', code: 'M2', label: 'Response SLA compliance', unit: '%', direction: 'higher', group: 'slm', practice: 'Service level management',
-    defaultTarget: 95, formula: 'Tickets answered within target ÷ tickets answered × 100' },
+    defaultTarget: 95, formula: 'Tickets answered within target ÷ tickets answered × 100',
+    summary: 'Client requests that got a first reply within their target time.' },
   { id: 'resolution_compliance', code: 'M3', label: 'Resolution SLA compliance', unit: '%', direction: 'higher', group: 'slm', practice: 'Service level management',
-    defaultTarget: 90, formula: 'Tickets resolved within target ÷ tickets resolved × 100' },
+    defaultTarget: 90, formula: 'Tickets resolved within target ÷ tickets resolved × 100',
+    summary: 'Client requests finished (closed or marked done) within their target time.' },
   { id: 'sla_breaches', code: 'M4', label: 'SLA breaches', unit: 'count', direction: 'lower', group: 'slm', practice: 'Service level management',
-    defaultTarget: 0, formula: 'Tickets whose response or resolution exceeded its target' },
+    defaultTarget: 0, formula: 'Tickets whose response or resolution exceeded its target',
+    summary: 'Client requests that missed their reply or finish target.' },
   { id: 'at_risk_tickets', code: 'M5', label: 'At-risk tickets', unit: 'count', direction: 'lower', group: 'slm', practice: 'Service level management',
-    defaultTarget: 0, formula: 'Open tickets that have used ≥ 80% of a target (now)' },
+    defaultTarget: 0, formula: 'Open tickets that have used ≥ 80% of a target (now)',
+    summary: 'Open client requests that have used at least 80% of a target.' },
   { id: 'first_response_minutes', code: 'M6', label: 'Mean first-response time', unit: 'minutes', direction: 'lower', group: 'slm', practice: 'Service level management',
-    defaultTarget: null, formula: 'Σ response minutes (excluding time waiting on the client) ÷ tickets answered' },
+    defaultTarget: null, formula: 'Σ response minutes (excluding time waiting on the client) ÷ tickets answered',
+    summary: 'Average time to the first reply on a request, not counting time waiting on the client.' },
   { id: 'milestone_on_time', code: 'M7', label: 'On-time milestone delivery', unit: '%', direction: 'higher', group: 'slm', practice: 'Service level management',
-    defaultTarget: 90, formula: 'Milestones completed by their target date ÷ milestones completed × 100' },
+    defaultTarget: 90, formula: 'Milestones completed by their target date ÷ milestones completed × 100',
+    summary: 'Project milestones finished by their target date.' },
   { id: 'sla_attainment', code: 'M8', label: 'SLA attainment by project', unit: '%', direction: 'higher', group: 'slm', practice: 'Service level management',
-    defaultTarget: 100, formula: 'Projects meeting all agreed targets ÷ projects with a contract SLA × 100' },
+    defaultTarget: 100, formula: 'Projects meeting all agreed targets ÷ projects with a contract SLA × 100',
+    summary: 'Projects with a contract SLA that met every target agreed in it.' },
   { id: 'csat', code: 'M9', label: 'Customer satisfaction', unit: 'score', direction: 'higher', group: 'slm', practice: 'Service level management',
-    defaultTarget: 4, formula: 'Σ final ratings ÷ number of ratings (1–5)' },
+    defaultTarget: 4, formula: 'Σ final ratings ÷ number of ratings (1–5)',
+    summary: 'Average client rating of final deliveries, from 1 to 5.' },
   { id: 'mtrs_minutes', code: 'S1', label: 'Mean time to restore service', unit: 'minutes', direction: 'lower', group: 'supporting', practice: 'Incident management',
-    defaultTarget: null, formula: 'Σ (restored − started) ÷ restored incidents' },
+    defaultTarget: null, formula: 'Σ (restored − started) ÷ restored incidents',
+    summary: 'Average time to bring a live site back after an outage.' },
   { id: 'change_success', code: 'S2', label: 'Change success rate', unit: '%', direction: 'higher', group: 'supporting', practice: 'Change enablement',
-    defaultTarget: 90, formula: 'Successful deployments ÷ finished deployments × 100' },
+    defaultTarget: 90, formula: 'Successful deployments ÷ finished deployments × 100',
+    summary: 'Production deployments that succeeded.' },
   { id: 'uat_first_pass', code: 'S3', label: 'UAT first-pass rate', unit: '%', direction: 'higher', group: 'supporting', practice: 'Service validation and testing',
-    defaultTarget: null, formula: 'First UAT rounds that passed ÷ first UAT rounds reviewed × 100' },
+    defaultTarget: null, formula: 'First UAT rounds that passed ÷ first UAT rounds reviewed × 100',
+    summary: 'Projects whose first client test round passed.' },
   { id: 'revision_rounds', code: 'S4', label: 'Revision rounds per project', unit: 'rounds', direction: 'lower', group: 'supporting', practice: 'Release management',
-    defaultTarget: 3, formula: 'Σ counted revision rounds ÷ projects in development or completed' },
+    defaultTarget: 3, formula: 'Σ counted revision rounds ÷ projects in development or completed',
+    summary: 'Average counted revision rounds per project in development or completed.' },
   { id: 'backlog_age_days', code: 'S5', label: 'Ticket backlog age', unit: 'days', direction: 'lower', group: 'supporting', practice: 'Service desk',
-    defaultTarget: null, formula: 'Median days open, across open tickets (now)' },
+    defaultTarget: null, formula: 'Median days open, across open tickets (now)',
+    summary: 'How long open client requests have been waiting (median).' },
+  { id: 'task_on_time', code: 'S6', label: 'On-time task delivery', unit: '%', direction: 'higher', group: 'supporting', practice: 'Project management',
+    defaultTarget: 90, formula: 'Tasks completed by their due date ÷ tasks completed with a due date × 100',
+    summary: 'Project tasks finished by their due date.' },
 ];
 export const KPI_BY_ID = new Map(KPIS.map(kpi => [kpi.id, kpi]));
 export const isKpiId = (value: unknown): value is KpiId => typeof value === 'string' && KPI_BY_ID.has(value as KpiId);
@@ -87,7 +106,18 @@ export interface TicketInput {
   events: TicketSlaStateEvent[];
 }
 export interface PolicyInput { priority: string; responseMinutes: number; resolutionMinutes: number }
-export type SlaSource = 'contract' | 'standard' | 'none';
+/** A ticket's targets: its project's contract SLA, the organisation standard, the default targets, or none (priority unset). */
+export type SlaSource = 'contract' | 'standard' | 'default' | 'none';
+/** A standard target; `isDefault` when the organisation has not saved one for that priority. */
+export interface StandardPolicy extends PolicyInput { isDefault?: boolean }
+
+/** The organisation's saved targets per priority, plus the default targets for every priority it has not saved. */
+export function standardPolicies(saved: readonly PolicyInput[]): StandardPolicy[] {
+  const savedPriorities = new Set(saved.map(policy => policy.priority));
+  const defaults = SLA_PRIORITIES.filter(priority => !savedPriorities.has(priority))
+    .map(priority => ({ priority, ...DEFAULT_TICKET_TARGETS[priority], isDefault: true }));
+  return [...saved.map(policy => ({ ...policy, isDefault: false })), ...defaults];
+}
 export interface MeasuredTicket extends TicketInput {
   slaSource: SlaSource; slaVersion: number | null;
   response: TicketSlaMetric; resolution: TicketSlaMetric;
@@ -98,16 +128,17 @@ export interface MeasuredTicket extends TicketInput {
 /**
  * Each ticket's clocks, measured against the SLA in force when it started: the
  * project's contract SLA when one was recorded by then, otherwise the
- * workspace standard. A priority the contract does not cover uses the standard.
+ * organisation standard. A priority the contract does not cover uses the standard.
  */
-export function measureTickets(tickets: readonly TicketInput[], policies: readonly PolicyInput[],
+export function measureTickets(tickets: readonly TicketInput[], policies: readonly StandardPolicy[],
   slas: readonly ProjectSlaVersion[], now: number): MeasuredTicket[] {
   const standard = new Map(policies.map(policy => [policy.priority, policy]));
   return tickets.map(ticket => {
     const contract = slaInForce(slas, ticket.projectId, ticket.clientUserId, ticket.startedAt);
     const agreed = contract?.ticketTargets[ticket.priority as SlaPriority];
-    const policy = agreed ?? standard.get(ticket.priority);
-    const slaSource: SlaSource = agreed ? 'contract' : policy ? 'standard' : 'none';
+    const standardPolicy = standard.get(ticket.priority);
+    const policy = agreed ?? standardPolicy;
+    const slaSource: SlaSource = agreed ? 'contract' : standardPolicy ? (standardPolicy.isDefault ? 'default' : 'standard') : 'none';
     const at = new Date(now).toISOString();
     return {
       ...ticket, slaSource, slaVersion: agreed ? contract!.version : null,
@@ -159,14 +190,18 @@ export function backlogAgeDays(tickets: readonly MeasuredTicket[], now: number):
 
 // ---- availability, incidents, changes --------------------------------------------
 
-/** Health checks per production target, bucketed by hour. */
-export interface ProbeBucket { projectId: string; hour: string; total: number; ok: number }
+/**
+ * Health checks per production project, counted per day (the report reads
+ * daily totals so a long monitoring history stays small). `start` is when the
+ * bucket begins; a bucket belongs to a period when it starts inside it.
+ */
+export interface ProbeBucket { projectId: string; start: string; total: number; ok: number }
 /** M1: successful checks ÷ all checks × 100, pooled over the buckets in the period. */
 export function availabilityRate(buckets: readonly ProbeBucket[], period: Period, projectId?: string): number | null {
   let total = 0; let ok = 0;
   for (const bucket of buckets) {
     if (projectId && bucket.projectId !== projectId) continue;
-    if (!inPeriod(bucket.hour, period)) continue;
+    if (!inPeriod(bucket.start, period)) continue;
     total += bucket.total; ok += bucket.ok;
   }
   return total ? round3(ok * 100 / total) : null;
@@ -200,6 +235,21 @@ export function milestoneOnTimeRate(milestones: readonly MilestoneInput[], perio
   // A target date is a calendar day: completing any time that day is on time.
   const onTime = done.filter(milestone => Date.parse(milestone.completedAt!) < Date.parse(milestone.targetDate!.slice(0, 10)) + DAY);
   return percent(onTime.length, done.length);
+}
+
+/** A board task: its project, due date (a calendar day), status, and when it was last moved to done. */
+export interface TaskInput { projectId: string; dueDate: string | null; status: string; completedAt: string | null }
+const onTime = (task: TaskInput) => Date.parse(task.completedAt!) < Date.parse(task.dueDate!) + DAY;
+/** S6: tasks completed in the period by their due date ÷ tasks completed in the period that had one. */
+export function taskOnTimeRate(tasks: readonly TaskInput[], period: Period, projectId?: string): { value: number | null; count: number } {
+  const done = tasks.filter(task => task.dueDate && task.status === 'done' && inPeriod(task.completedAt, period)
+    && (!projectId || task.projectId === projectId));
+  return { value: percent(done.filter(onTime).length, done.length), count: done.length };
+}
+/** Tasks not done whose due date has passed (a due date is the whole day). */
+export function overdueTasks(tasks: readonly TaskInput[], now: number, projectId?: string): number {
+  return tasks.filter(task => task.dueDate && task.status !== 'done' && Date.parse(task.dueDate) + DAY <= now
+    && (!projectId || task.projectId === projectId)).length;
 }
 
 export interface RatingInput { projectId: string; rating: number; ratedAt: string }

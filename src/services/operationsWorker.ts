@@ -47,10 +47,11 @@ async function upsertTarget(input: Omit<Target, 'availability_target'>, producti
 
 async function discoverWorkspace(workspaceId: string, projects: Project[]): Promise<void> {
   const sql = database();
-  const settingsResult = await sql.query<any>(`insert into alpha_private.ops_workspace_settings(workspace_id)
-    values($1) on conflict(workspace_id) do update set updated_at=now()
-    returning production_availability_target,last_deployment_import_at`, [workspaceId]);
-  const targetPercent = Number(settingsResult.rows[0]?.production_availability_target ?? 99.9);
+  await sql.query(`insert into alpha_private.ops_workspace_settings(workspace_id)
+    values($1) on conflict(workspace_id) do update set updated_at=now()`, [workspaceId]);
+  // The availability target belongs to the organisation (ops_org_settings).
+  const orgSettings = await sql.query<any>('select production_availability_target from alpha_private.ops_org_settings');
+  const targetPercent = Number(orgSettings.rows[0]?.production_availability_target ?? 99.9);
   const discovered = new Set<string>();
 
   for (const project of monitoredProjects(projects)) {

@@ -13,7 +13,8 @@ export interface TicketSlaMetric {
   state: TicketSlaState;
 }
 
-function paused(event: TicketSlaStateEvent): boolean {
+/** Whether a ticket's clocks are paused from this event on: it is waiting on the client, or on hold. */
+export function paused(event: TicketSlaStateEvent): boolean {
   return event.status === 'awaiting_client' || event.status === 'on_hold' || event.actionOwner === 'client';
 }
 
