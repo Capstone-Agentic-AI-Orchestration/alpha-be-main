@@ -1,11 +1,12 @@
 import { Router, type Request, type Response } from 'express';
 import type { ClientProjectStages } from '../services/clientProjectStages.js';
 import type { ProjectTarget } from '../services/clientProjectPortal.js';
+import { TicketWorkflowError } from '../ticketing/workflow.js';
 import { route } from './asyncRoute.js';
 import { pmTicketSubject, relayPmTicketRequest } from './ticketRequestAuth.js';
 
 /**
- * PM side of a project's stages (POC mockup → Development → Completed).
+ * PM side of a project's stages (Proof of concept, Development, Completed).
  * The client is picked with `?clientId=`, as in the project conversation; the
  * workspace comes only from the authenticated PM middleware.
  */
@@ -26,9 +27,12 @@ export function createPmProjectStageRouter(app: ClientProjectStages, relay = rel
   router.get(base, handle((_req, subject, target, clientId) => app.summary(target, subject, clientId)));
   router.get(base + '/operations/:operationId', handle((req, subject, target, clientId) =>
     app.operation(target, subject, req.params.operationId, clientId)));
-  router.post(base + '/starting-stage', handle((req, subject, target, clientId) => app.setStartingStage(target, subject, req.body, clientId)));
-  router.post(base + '/poc', handle((req, subject, target, clientId) => app.publishPoc(target, subject, req.body, clientId)));
-  router.post(base + '/development/start', handle((req, subject, target, clientId) => app.startDevelopment(target, subject, req.body, clientId)));
+  router.post(base + '/move', handle((req, subject, target, clientId) => app.setStage(target, subject, req.body, clientId)));
+  // What frontends from before the stage became a plain setting still call.
+  router.post(base + '/starting-stage', handle((req, subject, target, clientId) => app.setStage(target, subject, req.body, clientId)));
+  router.post(base + '/development/start', handle((req, subject, target, clientId) =>
+    app.setStage(target, subject, { ...(req.body ?? {}), stage: 'development' }, clientId)));
+  router.post(base + '/poc', handle(async () => { throw pocMockupsRemoved(); }));
   router.get(base + '/sla/defaults', handle((_req, subject, target, clientId) => app.slaDefaults(target, subject, clientId)));
   router.post(base + '/sla', handle((req, subject, target, clientId) => app.amendSla(target, subject, req.body, clientId)));
   router.post(base + '/rounds', handle((req, subject, target, clientId) => app.shareBuild(target, subject, req.body, clientId)));
@@ -42,4 +46,9 @@ export function createPmProjectStageRouter(app: ClientProjectStages, relay = rel
   router.post(base + '/requests/:requestId/done', handle((req, subject, target, clientId) =>
     app.completeRequest(target, subject, req.params.requestId, req.body, clientId)));
   return router;
+}
+
+/** POC mockups were removed: an older page that still offers them gets a clear answer. */
+export function pocMockupsRemoved() {
+  return new TicketWorkflowError(409, 'poc_mockups_removed', 'POC mockups were removed. Refresh the page.');
 }

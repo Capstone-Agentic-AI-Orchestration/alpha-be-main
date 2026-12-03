@@ -2,7 +2,7 @@ import type { Sql } from './database.js';
 import { ticketSqlIso } from './ticketPostgresCodec.js';
 import {
   contentHash, nextAction, revisionsUsed, STAGE_LABEL,
-  type ContractStatus, type NextAction, type PocStatus, type ProjectStage, type RequestStatus,
+  type ContractStatus, type NextAction, type ProjectStage, type RequestStatus,
   type RevisionClassification, type RoundStatus, type StageState,
 } from '../services/projectStageRules.js';
 import { loadCurrentSla, type ProjectSlaView } from '../services/projectSla.js';
@@ -32,8 +32,8 @@ export interface ContractView {
   clientSignedName: string | null; clientSignedAt: string | null; pmSignedName: string | null; pmSignedAt: string | null;
 }
 /**
- * A verified UAT build, pinned to one deployment: what a POC mockup, a feedback
- * round or the final delivery showed the client. The URL is the deployment's
+ * A verified UAT build, pinned to one deployment: what a feedback round or the
+ * final delivery showed the client. The URL is the deployment's
  * own address, so it keeps showing exactly this build.
  *
  * `backends` records the UAT API deployments that were live when the build was
@@ -54,10 +54,6 @@ export function pinnedBuildHash(build: PinnedBuild, extra: Record<string, unknow
   const backends = build.backends?.map(({ repository, deploymentId, commitSha, url }) => ({ repository, deploymentId, commitSha, url }));
   return contentHash({ build: { repository: build.repository, deploymentId: build.deploymentId, commitSha: build.commitSha, url: build.url, backends }, ...extra });
 }
-export interface PocMockupView {
-  id: string; number: number; status: PocStatus; note: string; build: PinnedBuild; buildHash: string;
-  publishedAt: string; clientNote: string | null; respondedAt: string | null; approvedName: string | null; approvedAt: string | null;
-}
 export interface RevisionItemView { id: string; position: number; body: string; classification: RevisionClassification | null; pmNote: string }
 export interface RoundView {
   id: string; number: number; status: RoundStatus; buildNote: string; previewUrl: string | null; counts: boolean | null;
@@ -77,8 +73,6 @@ export interface StageSummary {
   contract: ContractView | null; rounds: RoundView[]; requests: RequestView[];
   /** The service levels agreed in the contract (latest version), or null when none was recorded. */
   sla: ProjectSlaView | null;
-  /** POC mockup versions, newest first. The approved one is the baseline for development. */
-  pocMockups: PocMockupView[];
   final: {
     deliveredAt: string; note: string; acceptedAt: string | null; acceptedName: string | null;
     /** The build marked as the final delivery, and the hash its acceptance is checked against; null for older deliveries. */
@@ -105,10 +99,6 @@ interface ContractRow {
 interface RoundRow {
   id: string; number: number; status: RoundStatus; build_note: string; preview_url: string | null; counts: boolean | null; extra: boolean;
   opened_at: Time; submitted_at: Time | null; classified_at: Time | null; build: PinnedBuild | null; closed_at: Time | null;
-}
-interface PocRow {
-  id: string; number: number; status: PocStatus; note: string; build: PinnedBuild; build_hash: string; published_at: Time;
-  client_note: string | null; responded_at: Time | null; approved_name: string | null; approved_at: Time | null;
 }
 interface ItemRow { round_id: string; id: string; position: number; body: string; classification: RevisionClassification | null; pm_note: string }
 interface RequestRow {
@@ -169,22 +159,10 @@ async function loadRequests(sql: Sql, thread: StageThread): Promise<RequestView[
   }));
 }
 
-export async function loadPocMockups(sql: Sql, thread: StageThread): Promise<PocMockupView[]> {
-  const { rows } = await sql.query<PocRow>(`select id,number,status,note,build,build_hash,published_at,client_note,responded_at,approved_name,approved_at
-    from alpha_private.client_project_poc_mockups where ${THREAD} order by number desc`, params(thread));
-  return rows.map(row => ({
-    id: row.id, number: row.number, status: row.status, note: row.note, build: row.build, buildHash: row.build_hash,
-    publishedAt: ticketSqlIso(row.published_at), clientNote: row.client_note, respondedAt: iso(row.responded_at),
-    approvedName: row.approved_name, approvedAt: iso(row.approved_at),
-  }));
-}
-
-function stageState(row: StageRow, rounds: RoundView[], requests: RequestView[], mockups: PocMockupView[]): StageState {
+function stageState(row: StageRow, rounds: RoundView[], requests: RequestView[]): StageState {
   const active = rounds.find(round => round.status === 'open' || round.status === 'submitted') ?? null;
-  const poc = mockups.find(mockup => mockup.status !== 'superseded') ?? null;
   return {
     stage: row.stage,
-    poc: poc ? { status: poc.status, number: poc.number } : null,
     round: active ? { status: active.status, number: active.number } : null,
     finalDelivered: row.final_delivered_at !== null && row.final_accepted_at === null,
     requests: requests.map(request => ({ status: request.status })),
@@ -198,15 +176,14 @@ export async function loadStageSummary(sql: Sql, thread: StageThread, audience: 
   const contract = await loadContract(sql, thread);
   const rounds = await loadRounds(sql, thread);
   const requests = await loadRequests(sql, thread);
-  const pocMockups = await loadPocMockups(sql, thread);
   const sla = await loadCurrentSla(sql, thread);
   const forClient = audience === 'client';
   return {
     stage: row.stage, stageLabel: STAGE_LABEL[row.stage], revisionLimit: row.revision_limit,
     revisionsUsed: revisionsUsed(rounds, row.revisions_offset), version: row.version, stageChangedAt: ticketSqlIso(row.stage_changed_at),
-    nextAction: nextAction(stageState(row, rounds, requests, pocMockups)),
+    nextAction: nextAction(stageState(row, rounds, requests)),
     // Only a contract countersigned in Alpha, before contracts moved to signing in person; shown read-only.
-    contract, rounds, requests, pocMockups, sla,
+    contract, rounds, requests, sla,
     final: row.final_delivered_at ? {
       deliveredAt: ticketSqlIso(row.final_delivered_at), note: row.final_delivered_note ?? '',
       acceptedAt: iso(row.final_accepted_at), acceptedName: row.final_accepted_name,

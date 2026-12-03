@@ -4,10 +4,10 @@ import type { Sql, TransactionalSql } from '../store/database.js';
 import type { TicketSubject } from '../store/ticketCommandStore.js';
 import { TicketWorkflowError } from '../ticketing/workflow.js';
 import {
-  finalBuildHash, loadStageSummary, lockStageRow, pinnedBuildHash, type PinnedBuild, type StageSummary, type StageThread,
+  finalBuildHash, loadStageSummary, lockStageRow, type PinnedBuild, type StageSummary, type StageThread,
 } from '../store/clientProjectStageStore.js';
 import {
-  canTransition, contentHash, INCLUDED_REVISION_ROUNDS, revisionsUsed, roundCounts, roundIsExtra, type ProjectStage,
+  canTransition, contentHash, INCLUDED_REVISION_ROUNDS, revisionsUsed, roundCounts, roundIsExtra, SETTABLE_STAGES, STAGE_LABEL, type ProjectStage,
 } from './projectStageRules.js';
 import type { PostgresClientProjectPortal, ProjectTarget } from './clientProjectPortal.js';
 import type { ProjectUatBuilds } from './projectUatBuilds.js';
@@ -17,17 +17,15 @@ import { insertSlaVersion, loadSlaDefaults, slaTermsSchema, type SlaTerms } from
  * A project's stages in the PM–client conversation: POC → Development →
  * Completed (see projectStageRules.ts and the migrations
  * 20261125120000_client_project_stages.sql, 20261126200000_client_project_contract_in_person.sql,
- * 20261201130000_stage_rounds_pinned_and_closable.sql and 20261201130200_client_project_poc_mockups.sql).
+ * 20261201130000_stage_rounds_pinned_and_closable.sql).
  *
- * The POC is a mockup preview of the whole concept. The PM shares the project's
- * current verified UAT build as POC mockup v1, v2…; the client approves a
- * version or asks for changes, as often as needed. The development contract is
- * drafted and signed in person, outside Alpha; once a mockup is approved and the
- * contract is signed, the PM starts development. Development includes exactly
- * three revision rounds. Every build the client is shown (a mockup, a feedback
- * round, the final delivery) is pinned to its deployment. Projects that reached
- * the old in-app Contract stage start development without a mockup; contracts
- * already signed in Alpha are kept and shown read-only.
+ * The PM sets the stage: Proof of concept, Development or Completed, forward or
+ * back. The POC is talked through in the conversation; the development contract
+ * is signed in person, outside Alpha. Development includes exactly three
+ * revision rounds. Every build the client is shown (a feedback round, the final
+ * delivery) is pinned to its deployment. POC mockups shared before the stage
+ * became a plain setting stay in their table, unused; contracts already signed
+ * in Alpha are kept and shown read-only.
  *
  * Every call authorizes through the project conversation's own rule
  * (`authorizeThread`), so a stage is visible to exactly the people who can read
@@ -44,17 +42,18 @@ const command = z.object({ schemaVersion: z.literal(1), operationId: id });
 const hash = z.string().regex(/^[a-f0-9]{64}$/);
 /** Rounds are fixed at three; a `revisionLimit` an older frontend still sends is accepted and ignored. */
 const ignoredLimit = z.number().int().min(0).max(20).optional();
-const startingStageSchema = command.extend({
-  stage: z.enum(['poc', 'development', 'completed']),
-  revisionsUsed: z.number().int().min(0).max(20).default(0),
+/**
+ * `revisionsUsed`: rounds a project that predates stages already used (only when it is first set to Development).
+ * `sla`: the service levels in the contract signed in person, recorded when the project moves to Development.
+ */
+const setStageSchema = command.extend({
+  stage: z.enum(SETTABLE_STAGES),
+  revisionsUsed: z.number().int().min(0).max(20).optional(),
   revisionLimit: ignoredLimit,
+  sla: slaTermsSchema.optional(),
 }).strict();
-/** `sla`: the service levels in the contract signed in person. Older frontends leave it out. */
-const startDevelopmentSchema = command.extend({ revisionLimit: ignoredLimit, sla: slaTermsSchema.optional() }).strict();
 const amendSlaSchema = command.extend({ sla: slaTermsSchema }).strict();
 const shareBuildSchema = command.extend({ note: text(4000).default('') }).strict();
-const pocChangesSchema = command.extend({ note: z.string().trim().min(1).max(4000) }).strict();
-const approvePocSchema = command.extend({ buildHash: hash, fullName, consent: z.literal(true) }).strict();
 const roundItemsSchema = z.object({ items: z.array(z.string().trim().min(1).max(4000)).max(50) }).strict();
 const submitRoundSchema = command.extend({ acknowledgeExtra: z.boolean().default(false) }).strict();
 const classifySchema = command.extend({
@@ -71,8 +70,6 @@ const shortTitle = (body: string) => { const line = body.split(/\s+/).join(' ');
 
 function invalid(): never { throw new TicketWorkflowError(400, 'invalid_stage_input', 'Check the details and try again.'); }
 function missing(): never { throw new TicketWorkflowError(404, 'client_conversation_unavailable', 'This conversation is unavailable.'); }
-/** The stages a project starts development from: the POC, or the in-app Contract stage some projects reached before it was removed. */
-const BEFORE_DEVELOPMENT: readonly ProjectStage[] = ['poc', 'contract'];
 export function parseStageInput<S extends z.ZodTypeAny>(schema: S, value: unknown): z.output<S> {
   const result = schema.safeParse(value);
   if (!result.success) invalid();
@@ -80,6 +77,7 @@ export function parseStageInput<S extends z.ZodTypeAny>(schema: S, value: unknow
 }
 function stageMismatch(message: string): never { throw new TicketWorkflowError(409, 'stage_mismatch', message); }
 
+/** Events recorded today, plus the POC and start-development events older timelines still show. */
 export type StageAction =
   | 'stage_set' | 'poc_published' | 'poc_changes_requested' | 'poc_approved' | 'development_started'
   | 'build_shared' | 'round_submitted' | 'round_classified' | 'round_closed'
@@ -125,96 +123,33 @@ export class ClientProjectStages {
     });
   }
 
-  /** PM: where a project that predates stages starts. Only once, while it is unset. */
-  async setStartingStage(target: ProjectTarget, subject: TicketSubject, input: unknown, clientId?: unknown) {
-    const value = parseStageInput(startingStageSchema, input);
-    return this.mutate(target, subject, clientId, 'pm', value.operationId, 'stage_set', value, async ({ sql, thread, stage }) => {
-      if (stage !== 'unset') stageMismatch('This project’s stage is already set.');
-      await sql.query(`update alpha_private.client_project_stages set revision_limit=$4,revisions_offset=$5
-        where workspace_id=$1 and project_id=$2 and client_user_id=$3`,
-      [thread.workspaceId, thread.projectId, thread.clientId, INCLUDED_REVISION_ROUNDS, value.stage === 'development' ? value.revisionsUsed : 0]);
-      return { refId: null, metadata: { stage: value.stage }, moveTo: value.stage };
-    });
-  }
-
   /**
-   * PM: share the project's current verified build with the client as the next
-   * POC mockup version. It replaces any earlier version, including an approved
-   * one: the client then approves the new version.
+   * PM: put the project in Proof of concept, Development or Completed, forward
+   * or back. Leaving Development closes a round the client hasn't sent (it never
+   * counts) and takes back a final delivery that wasn't accepted; a round the
+   * client has sent must be labelled first. A first move to Development can
+   * record the service levels in the contract signed in person (`sla`), and for
+   * a project that predates stages, the rounds it already used.
    */
-  async publishPoc(target: ProjectTarget, subject: TicketSubject, input: unknown, clientId?: unknown) {
-    const value = parseStageInput(shareBuildSchema, input);
-    return this.mutate(target, subject, clientId, 'pm', value.operationId, 'poc_published', { note: value.note }, async ({ sql, thread, stage, subject: pm }) => {
-      if (stage !== 'poc') stageMismatch('POC mockups are shared before development starts.');
-      const build = await this.pinSharedBuild(sql, thread);
-      await sql.query(`update alpha_private.client_project_poc_mockups set status='superseded'
-        where workspace_id=$1 and project_id=$2 and client_user_id=$3 and status<>'superseded'`, threadParams(thread));
-      const { rows: last } = await sql.query<{ number: number | null }>(`select max(number) as number from alpha_private.client_project_poc_mockups
-        where workspace_id=$1 and project_id=$2 and client_user_id=$3`, threadParams(thread));
-      const number = (last[0]?.number ?? 0) + 1;
-      const pocId = randomUUID();
-      await sql.query(`insert into alpha_private.client_project_poc_mockups
-          (workspace_id,project_id,client_user_id,id,number,status,note,build,build_hash,published_by)
-        values ($1,$2,$3,$4,$5,'published',$6,$7::jsonb,$8,$9)`,
-      [...threadParams(thread), pocId, number, value.note, JSON.stringify(build), pinnedBuildHash(build, { number, note: value.note }), pm.userId]);
-      return { refId: pocId, body: value.note || null, metadata: { number } };
+  async setStage(target: ProjectTarget, subject: TicketSubject, input: unknown, clientId?: unknown) {
+    const value = parseStageInput(setStageSchema, input);
+    return this.mutate(target, subject, clientId, 'pm', value.operationId, 'stage_set', value, async ({ sql, thread, stage, subject: pm }) => {
+      if (STAGE_LABEL[stage] === STAGE_LABEL[value.stage]) stageMismatch(`This project is already in ${STAGE_LABEL[value.stage]}.`);
+      if (stage === 'development') {
+        const { rows: sent } = await sql.query<{ number: number }>(`select number from alpha_private.client_project_revision_rounds
+          where workspace_id=$1 and project_id=$2 and client_user_id=$3 and status='submitted' for update`, threadParams(thread));
+        if (sent[0]) stageMismatch(`The client sent feedback round ${sent[0].number}. Label it first, then change the stage.`);
+        await sql.query(`update alpha_private.client_project_revision_rounds set status='closed',closed_at=now(),counts=null,extra=false
+          where workspace_id=$1 and project_id=$2 and client_user_id=$3 and status='open'`, threadParams(thread));
+        await sql.query(`update alpha_private.client_project_stages set final_delivered_at=null,final_delivered_note=null,final_delivered_build=null
+          where workspace_id=$1 and project_id=$2 and client_user_id=$3 and final_accepted_at is null`, threadParams(thread));
+      }
+      const offset = stage === 'unset' && value.stage === 'development' ? value.revisionsUsed ?? 0 : null;
+      await sql.query(`update alpha_private.client_project_stages set revision_limit=$4,revisions_offset=coalesce($5,revisions_offset)
+        where workspace_id=$1 and project_id=$2 and client_user_id=$3`, [...threadParams(thread), INCLUDED_REVISION_ROUNDS, offset]);
+      const slaVersion = value.stage === 'development' && value.sla ? await insertSlaVersion(sql, thread, value.sla, pm.userId) : null;
+      return { refId: null, metadata: { stage: value.stage, from: stage, ...(slaVersion ? { slaVersion } : {}) }, moveTo: value.stage };
     });
-  }
-
-  /** Client: ask for changes to the POC mockup being reviewed. There is no limit on how often. */
-  async requestPocChanges(target: ProjectTarget, subject: TicketSubject, pocId: unknown, input: unknown) {
-    const poc = parseStageInput(id, pocId);
-    const value = parseStageInput(pocChangesSchema, input);
-    return this.mutate(target, subject, undefined, 'client', value.operationId, 'poc_changes_requested', { poc, note: value.note },
-      async ({ sql, thread, stage }) => {
-        if (stage !== 'poc') stageMismatch('Development has already started for this project.');
-        const current = await this.mockupIn(sql, thread, poc);
-        await sql.query(`update alpha_private.client_project_poc_mockups set status='changes_requested',client_note=$5,responded_at=now()
-          where workspace_id=$1 and project_id=$2 and client_user_id=$3 and id=$4`, [...threadParams(thread), poc, value.note]);
-        return { refId: poc, body: value.note, metadata: { number: current.number } };
-      });
-  }
-
-  /** Client: approve exactly the POC mockup version they reviewed (its hash must still match). */
-  async approvePoc(target: ProjectTarget, subject: TicketSubject, pocId: unknown, input: unknown) {
-    const poc = parseStageInput(id, pocId);
-    const value = parseStageInput(approvePocSchema, input);
-    return this.mutate(target, subject, undefined, 'client', value.operationId, 'poc_approved', { poc, buildHash: value.buildHash, fullName: value.fullName },
-      async ({ sql, thread, stage }) => {
-        if (stage !== 'poc') stageMismatch('Development has already started for this project.');
-        const current = await this.mockupIn(sql, thread, poc);
-        if (current.build_hash !== value.buildHash) {
-          throw new TicketWorkflowError(409, 'poc_changed', 'This mockup changed while you were reviewing it. Refresh to see the latest version.');
-        }
-        await sql.query(`update alpha_private.client_project_poc_mockups set status='approved',approved_name=$5,approved_at=now(),responded_at=now()
-          where workspace_id=$1 and project_id=$2 and client_user_id=$3 and id=$4`, [...threadParams(thread), poc, value.fullName]);
-        return { refId: poc, metadata: { number: current.number, name: value.fullName } };
-      });
-  }
-
-  /**
-   * PM: the client approved a POC mockup and the contract was signed in person;
-   * development starts, with the three included revision rounds. The service
-   * levels in that contract (`sla`) are recorded as its SLA version 1.
-   */
-  async startDevelopment(target: ProjectTarget, subject: TicketSubject, input: unknown, clientId?: unknown) {
-    const value = parseStageInput(startDevelopmentSchema, input);
-    return this.mutate(target, subject, clientId, 'pm', value.operationId, 'development_started', value.sla ? { sla: value.sla } : {},
-      async ({ sql, thread, stage, subject: pm }) => {
-        if (!BEFORE_DEVELOPMENT.includes(stage)) stageMismatch('Development has already started for this project.');
-        if (stage === 'poc') {
-          const { rows } = await sql.query(`select 1 from alpha_private.client_project_poc_mockups
-            where workspace_id=$1 and project_id=$2 and client_user_id=$3 and status='approved'`, threadParams(thread));
-          if (!rows.length) throw new TicketWorkflowError(409, 'poc_not_approved', 'The client hasn’t approved a POC mockup yet.');
-        }
-        await sql.query(`update alpha_private.client_project_stages set revision_limit=$4
-          where workspace_id=$1 and project_id=$2 and client_user_id=$3`, [...threadParams(thread), INCLUDED_REVISION_ROUNDS]);
-        const slaVersion = value.sla ? await insertSlaVersion(sql, thread, value.sla, pm.userId) : null;
-        return {
-          refId: null, metadata: slaVersion ? { revisionLimit: INCLUDED_REVISION_ROUNDS, slaVersion } : { revisionLimit: INCLUDED_REVISION_ROUNDS },
-          moveTo: 'development',
-        };
-      });
   }
 
   /** PM: the service levels a project starts from — the workspace standard, or sensible values where none is set. */
@@ -366,7 +301,9 @@ export class ClientProjectStages {
 
   /**
    * PM: the agreed deliverables are done; the client is asked to accept them,
-   * on the project's current verified build, pinned to its deployment.
+   * on the project's current verified build, pinned to its deployment. A project
+   * moved back from Completed can be delivered again: the new delivery replaces
+   * the accepted one (its acceptance stays in the stage history).
    */
   async markFinalDelivery(target: ProjectTarget, subject: TicketSubject, input: unknown, clientId?: unknown) {
     const value = parseStageInput(shareBuildSchema, input);
@@ -374,9 +311,10 @@ export class ClientProjectStages {
       if (stage !== 'development') stageMismatch('The final delivery is part of development.');
       if (await this.activeRound(sql, thread)) stageMismatch('Finish the open feedback round first.');
       const row = await lockStageRow(sql, thread, true);
-      if (row.final_delivered_at) stageMismatch('The final delivery is already waiting for the client.');
+      if (row.final_delivered_at && !row.final_accepted_at) stageMismatch('The final delivery is already waiting for the client.');
       const build = await this.pinSharedBuild(sql, thread);
-      await sql.query(`update alpha_private.client_project_stages set final_delivered_at=now(),final_delivered_note=$4,final_delivered_build=$5::jsonb
+      await sql.query(`update alpha_private.client_project_stages set final_delivered_at=now(),final_delivered_note=$4,final_delivered_build=$5::jsonb,
+          final_accepted_at=null,final_accepted_name=null,final_accepted_hash=null,final_rating=null,final_rating_comment=null
         where workspace_id=$1 and project_id=$2 and client_user_id=$3`, [...threadParams(thread), value.note, JSON.stringify(build)]);
       return { refId: null };
     });
@@ -455,15 +393,6 @@ export class ClientProjectStages {
     const { rows } = await sql.query(`select id from alpha_private.client_project_revision_rounds
       where workspace_id=$1 and project_id=$2 and client_user_id=$3 and status in ('open','submitted') for update`, threadParams(thread));
     return rows.length > 0;
-  }
-
-  /** The POC mockup the client is reviewing, locked; anything else is a stage mismatch. */
-  protected async mockupIn(sql: Sql, thread: StageThread, poc: string) {
-    const { rows } = await sql.query<{ number: number; status: string; build_hash: string }>(`select number,status,build_hash
-      from alpha_private.client_project_poc_mockups
-      where workspace_id=$1 and project_id=$2 and client_user_id=$3 and id=$4 for update`, [...threadParams(thread), poc]);
-    if (!rows[0] || rows[0].status !== 'published') stageMismatch('This mockup is no longer waiting for your review. Refresh to see the latest version.');
-    return rows[0];
   }
 
   /**

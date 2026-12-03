@@ -72,68 +72,86 @@ beforeEach(async () => {
   await sharePreview();
 });
 
-/** The PM shares a POC mockup and the client approves it. */
-async function approvedPoc() {
-  const shared = await stages.publishPoc(target, pm, cmd({ note: 'The whole concept' }), 'client-a');
-  const mockup = shared.stage.pocMockups[0]!;
-  return stages.approvePoc(target, client, mockup.id, cmd({ buildHash: mockup.buildHash, fullName: 'Juan Dela Cruz', consent: true }));
-}
+/** The PM moves the project to a stage. */
+const move = (stage: string, extra: Record<string, unknown> = {}) => stages.setStage(target, pm, cmd({ stage, ...extra }), 'client-a');
 
-describe('project stages: POC', () => {
-  it('starts a new conversation in the POC stage, waiting on the PM to share a mockup', async () => {
+describe('project stages: the PM sets the stage', () => {
+  it('starts a new conversation in the POC stage, with nothing waiting', async () => {
     const summary = await stages.summary(target, client);
-    expect(summary).toMatchObject({ stage: 'poc', revisionLimit: 3, revisionsUsed: 0, contract: null, pocMockups: [],
-      nextAction: { who: 'pm', kind: 'share_poc' } });
+    expect(summary).toMatchObject({ stage: 'poc', stageLabel: 'Proof of concept', revisionLimit: 3, revisionsUsed: 0, contract: null, nextAction: null });
+    expect('pocMockups' in summary).toBe(false);
     expect('clientId' in summary).toBe(false);
     expect((await stages.summary(target, pm, 'client-a')).clientId).toBe('client-a');
   });
 
-  it('shares the verified preview as a pinned mockup the client approves or sends back, as often as needed', async () => {
-    await db.query(`delete from alpha_private.client_project_previews`);
-    await expect(stages.publishPoc(target, pm, cmd(), 'client-a')).rejects.toMatchObject({ code: 'preview_not_shared' });
-    await sharePreview();
-    await expect(stages.publishPoc(target, client, cmd())).rejects.toMatchObject({ code: 'stage_action_not_allowed' });
-
-    let shared = await stages.publishPoc(target, pm, cmd({ note: 'First look' }), 'client-a');
-    expect(shared.stage.pocMockups[0]).toMatchObject({ number: 1, status: 'published', note: 'First look',
-      build: { repository: 'org/project-a', deploymentId: 'dpl_1', commitSha: 'a'.repeat(40), url: uat.url } });
-    expect(shared.stage.nextAction).toMatchObject({ who: 'client', kind: 'review_poc', label: 'Review POC mockup v1' });
-    // Changes are unlimited: each round of changes leads to a new version.
-    for (let round = 1; round <= 4; round += 1) {
-      const current = shared.stage.pocMockups[0]!;
-      await expect(stages.requestPocChanges(target, client, current.id, cmd({ note: ' ' }))).rejects.toMatchObject({ code: 'invalid_stage_input' });
-      const changed = await stages.requestPocChanges(target, client, current.id, cmd({ note: `Change ${round}` }));
-      expect(changed.stage.nextAction).toMatchObject({ who: 'pm', kind: 'share_poc' });
-      shared = await stages.publishPoc(target, pm, cmd(), 'client-a');
-    }
-    const latest = shared.stage.pocMockups[0]!;
-    expect(latest.number).toBe(5);
-    expect(shared.stage.pocMockups.slice(1).map(item => item.status)).toEqual(['superseded', 'superseded', 'superseded', 'superseded']);
-    expect(shared.stage.revisionsUsed).toBe(0);
-
-    await expect(stages.approvePoc(target, client, latest.id, cmd({ buildHash: 'f'.repeat(64), fullName: 'Juan Dela Cruz', consent: true })))
-      .rejects.toMatchObject({ code: 'poc_changed' });
-    const approved = await stages.approvePoc(target, client, latest.id, cmd({ buildHash: latest.buildHash, fullName: 'Juan Dela Cruz', consent: true }));
-    expect(approved.stage.pocMockups[0]).toMatchObject({ status: 'approved', approvedName: 'Juan Dela Cruz' });
-    expect(approved.stage.nextAction).toMatchObject({ who: 'pm', kind: 'start_development' });
-    const events = (await conversation.timeline(target, pm, 'client-a')).items.filter(item => item.kind === 'stage_event');
-    expect(events.at(-1)?.stage).toMatchObject({ action: 'poc_approved', number: 5, name: 'Juan Dela Cruz' });
+  it('lets only the PM move the project to any stage, forward or back, with no mockup or sign-off', async () => {
+    await expect(stages.setStage(target, client, cmd({ stage: 'development' }))).rejects.toMatchObject({ code: 'stage_action_not_allowed' });
+    await expect(move('contract')).rejects.toMatchObject({ code: 'invalid_stage_input' });
+    await expect(move('poc')).rejects.toMatchObject({ code: 'stage_mismatch' });
+    // An older frontend may still send a round count: it is ignored.
+    const step = cmd({ stage: 'development', revisionLimit: 5 });
+    const developing = await stages.setStage(target, pm, step, 'client-a');
+    expect(developing.receipt).toMatchObject({ action: 'stage_set', refId: null });
+    expect(developing.stage).toMatchObject({ stage: 'development', revisionLimit: 3, nextAction: { who: 'pm', kind: 'share_build' } });
+    // A repeated request returns the same receipt.
+    expect((await stages.setStage(target, pm, step, 'client-a')).receipt).toEqual(developing.receipt);
+    expect((await stages.operation(target, pm, step.operationId, 'client-a')).receipt).toEqual(developing.receipt);
+    expect((await move('completed')).stage).toMatchObject({ stage: 'completed', nextAction: null });
+    expect((await move('poc')).stage).toMatchObject({ stage: 'poc', nextAction: null });
+    expect((await move('development')).stage.stage).toBe('development');
+    expect((await stages.summary(target, client)).stage).toBe('development');
   });
 
-  it('records the UAT API deployment each mockup was shared with, and approval covers it', async () => {
-    api = [{ url: 'https://project-a-api-uat.onrender.com', deploymentId: 'dep_1', commitSha: 'c'.repeat(40) }];
-    const first = (await stages.publishPoc(target, pm, cmd(), 'client-a')).stage.pocMockups[0]!;
-    expect(first.build.backends).toEqual([
-      { repository: 'org/project-a-api', deploymentId: 'dep_1', commitSha: 'c'.repeat(40), url: 'https://project-a-api-uat.onrender.com' }]);
+  it('shows each stage change in the project conversation for both sides', async () => {
+    await move('development');
+    await move('completed');
+    for (const reader of [await conversation.timeline(target, client), await conversation.timeline(target, pm, 'client-a')]) {
+      const items = reader.items.filter(item => item.kind === 'stage_event');
+      expect(items.map(item => [item.author, item.stage?.action, item.stage?.stage])).toEqual([
+        ['pm', 'stage_set', 'development'], ['pm', 'stage_set', 'completed']]);
+    }
+  });
 
-    // Same frontend, newer API: a new version with a different hash.
-    api = [{ ...api[0]!, deploymentId: 'dep_2', commitSha: 'd'.repeat(40) }];
-    await stages.requestPocChanges(target, client, first.id, cmd({ note: 'Fix the totals' }));
-    const second = (await stages.publishPoc(target, pm, cmd(), 'client-a')).stage.pocMockups[0]!;
-    expect(second.build.backends?.[0]).toMatchObject({ deploymentId: 'dep_2', commitSha: 'd'.repeat(40) });
-    expect(second.build.deploymentId).toBe('dpl_1');
-    expect(pinnedBuildHash(second.build, { number: 2, note: '' })).toBe(second.buildHash);
-    expect(pinnedBuildHash({ ...second.build, backends: first.build.backends }, { number: 2, note: '' })).not.toBe(second.buildHash);
+  it('closes an unsent round and takes back an unaccepted final delivery when development is left', async () => {
+    await move('development');
+    const shared = await stages.shareBuild(target, pm, cmd(), 'client-a');
+    await stages.saveRoundItems(target, client, shared.receipt.refId!, { items: ['A draft note'] });
+    const back = await move('poc');
+    expect(back.stage.rounds[0]).toMatchObject({ status: 'closed', counts: null, extra: false });
+    expect(back.stage.revisionsUsed).toBe(0);
+    await move('development');
+    await stages.markFinalDelivery(target, pm, cmd({ note: 'Done' }), 'client-a');
+    const done = await move('completed');
+    expect(done.stage).toMatchObject({ stage: 'completed', final: null, nextAction: null });
+  });
+
+  it('asks the PM to label a round the client sent before leaving development', async () => {
+    await move('development');
+    const shared = await stages.shareBuild(target, pm, cmd(), 'client-a');
+    await stages.saveRoundItems(target, client, shared.receipt.refId!, { items: ['Change the logo'] });
+    await stages.submitRound(target, client, shared.receipt.refId!, cmd());
+    await expect(move('completed')).rejects.toMatchObject({ code: 'stage_mismatch' });
+    expect((await stages.summary(target, client)).stage).toBe('development');
+  });
+
+  it('keeps an accepted delivery when a completed project is reopened, and lets the PM deliver again', async () => {
+    await move('development');
+    await stages.markFinalDelivery(target, pm, cmd({ note: 'Done' }), 'client-a');
+    await stages.acceptFinal(target, client, cmd({ fullName: 'Juan Dela Cruz', consent: true, buildHash: await finalHash(), rating: 5 }));
+    const reopened = await move('development');
+    expect(reopened.stage).toMatchObject({ stage: 'development', final: { acceptedName: 'Juan Dela Cruz', rating: 5 },
+      nextAction: { who: 'pm', kind: 'share_build' } });
+    const again = await stages.markFinalDelivery(target, pm, cmd({ note: 'Second delivery' }), 'client-a');
+    expect(again.stage.final).toMatchObject({ note: 'Second delivery', acceptedAt: null, acceptedName: null, rating: null });
+    expect(again.stage.nextAction).toMatchObject({ who: 'client', kind: 'accept_final' });
+  });
+
+  it('records the UAT API deployment a shared build was pinned with', async () => {
+    api = [{ url: 'https://project-a-api-uat.onrender.com', deploymentId: 'dep_1', commitSha: 'c'.repeat(40) }];
+    await move('development');
+    const shared = await stages.shareBuild(target, pm, cmd(), 'client-a');
+    expect(shared.stage.rounds[0]!.build?.backends).toEqual([
+      { repository: 'org/project-a-api', deploymentId: 'dep_1', commitSha: 'c'.repeat(40), url: 'https://project-a-api-uat.onrender.com' }]);
   });
 
   it('hashes a build pinned before backends were recorded as it always did', () => {
@@ -143,37 +161,9 @@ describe('project stages: POC', () => {
       build: { repository: legacy.repository, deploymentId: legacy.deploymentId, commitSha: legacy.commitSha, url: legacy.url }, number: 1, note: '' }));
   });
 
-  it('lets only the PM start development, once, after the client approves a mockup, with three rounds', async () => {
-    await expect(stages.startDevelopment(target, client, cmd())).rejects.toMatchObject({ code: 'stage_action_not_allowed' });
-    await expect(stages.startDevelopment(target, pm, cmd(), 'client-a')).rejects.toMatchObject({ code: 'poc_not_approved' });
-    await approvedPoc();
-    // An older frontend may still send a round count: it is ignored.
-    const start = cmd({ revisionLimit: 5 });
-    const result = await stages.startDevelopment(target, pm, start, 'client-a');
-    expect(result.receipt).toMatchObject({ action: 'development_started', refId: null });
-    expect(result.stage).toMatchObject({ stage: 'development', revisionLimit: 3, revisionsUsed: 0, contract: null,
-      nextAction: { who: 'pm', kind: 'share_build' } });
-    // A repeated request returns the same receipt.
-    expect((await stages.startDevelopment(target, pm, start, 'client-a')).receipt).toEqual(result.receipt);
-    expect((await stages.operation(target, pm, start.operationId, 'client-a')).receipt).toEqual(result.receipt);
-    await expect(stages.startDevelopment(target, pm, cmd(), 'client-a')).rejects.toMatchObject({ code: 'stage_mismatch' });
-    await expect(stages.publishPoc(target, pm, cmd(), 'client-a')).rejects.toMatchObject({ code: 'stage_mismatch' });
-    expect((await stages.summary(target, client)).stage).toBe('development');
-  });
-
-  it('shows the POC and the start of development in the project conversation for both sides', async () => {
-    await approvedPoc();
-    await stages.startDevelopment(target, pm, cmd(), 'client-a');
-    const items = (await conversation.timeline(target, client)).items.filter(item => item.kind === 'stage_event');
-    expect(items.map(item => [item.author, item.stage?.action])).toEqual([
-      ['pm', 'poc_published'], ['client', 'poc_approved'], ['pm', 'development_started']]);
-    expect((await conversation.timeline(target, pm, 'client-a')).items.some(item => item.stage?.action === 'development_started')).toBe(true);
-  });
-
   it('keeps each client’s stage to that client', async () => {
     await ticket('t-b', 'client-b');
-    await approvedPoc();
-    await stages.startDevelopment(target, pm, cmd(), 'client-a');
+    await move('development');
     expect((await stages.summary(target, other)).stage).toBe('poc');
     await expect(stages.summary({ ...target, projectId: 'project-x' }, client)).rejects.toMatchObject({ status: 404 });
     await expect(stages.summary(target, pm)).rejects.toMatchObject({ code: 'project_thread_client_required' });
@@ -181,22 +171,23 @@ describe('project stages: POC', () => {
 
   it('refuses writes while ticket writes are off', async () => {
     await db.query(`update public.workspaces set settings_json='{"ticketing_write_mode":"disabled"}'`);
-    await expect(stages.startDevelopment(target, pm, cmd(), 'client-a')).rejects.toMatchObject({ status: 503 });
+    await expect(move('development')).rejects.toMatchObject({ status: 503 });
   });
 
-  it('lets the PM choose where a project that predates stages starts, once', async () => {
+  it('lets the PM set where a project that predates stages is, with the rounds it already used', async () => {
     await db.query(`insert into alpha_private.client_project_stages(workspace_id,project_id,client_user_id,stage)
       values ('workspace-a','project-a','client-a','unset')`);
     expect((await stages.summary(target, client)).nextAction).toMatchObject({ who: 'pm', kind: 'set_stage' });
-    await expect(stages.setStartingStage(target, client, cmd({ stage: 'development' }))).rejects.toMatchObject({ code: 'stage_action_not_allowed' });
-    const result = await stages.setStartingStage(target, pm, cmd({ stage: 'development', revisionsUsed: 2 }), 'client-a');
+    const result = await move('development', { revisionsUsed: 2 });
     expect(result.stage).toMatchObject({ stage: 'development', revisionsUsed: 2, revisionLimit: 3 });
-    await expect(stages.setStartingStage(target, pm, cmd({ stage: 'poc' }), 'client-a')).rejects.toMatchObject({ code: 'stage_mismatch' });
+    // Later moves keep the rounds already used, and ignore a new count.
+    await move('poc');
+    expect((await move('development', { revisionsUsed: 9 })).stage.revisionsUsed).toBe(2);
   });
 
   it('puts the stage on the client’s project list', async () => {
     const { items } = await portal.projects(client);
-    expect(items[0]?.stage).toMatchObject({ stage: 'poc', label: 'Proof of concept', waitingOn: 'pm' });
+    expect(items[0]?.stage).toMatchObject({ stage: 'poc', label: 'Proof of concept', waitingOn: null });
   });
 });
 
@@ -212,12 +203,12 @@ describe('project stages: contracts from before signing moved offline', () => {
   const contractTerms = { projectName: 'Project A', clientName: 'Client', deliverables: [], revisionLimit: 3, clauses: [], notes: '',
     scope: { title: 'Booking site', summary: 'Book a table' } };
 
-  it('treats a project left in the Contract stage as ready to start development, with nothing to sign', async () => {
+  it('shows a project left in the Contract stage as the POC, and lets the PM move it on with nothing to sign', async () => {
     await leftInContractStage();
     const before = await stages.summary(target, client);
-    expect(before).toMatchObject({ stage: 'contract', stageLabel: 'Proof of concept', contract: null, nextAction: { who: 'pm', kind: 'start_development' } });
-    // Its POC was approved in writing before mockups existed: no mockup is needed.
-    const result = await stages.startDevelopment(target, pm, cmd(), 'client-a');
+    expect(before).toMatchObject({ stage: 'contract', stageLabel: 'Proof of concept', contract: null, nextAction: null });
+    await expect(move('poc')).rejects.toMatchObject({ code: 'stage_mismatch' });
+    const result = await move('development');
     expect(result.stage).toMatchObject({ stage: 'development', revisionLimit: 3, contract: null });
   });
 
@@ -234,10 +225,9 @@ describe('project stages: contracts from before signing moved offline', () => {
   });
 });
 
-/** A thread whose mockup was approved and contract signed in person: the development stage, with its three rounds. */
+/** A thread the PM moved to Development: the stage with its three rounds. */
 async function toDevelopmentStage() {
-  await approvedPoc();
-  await stages.startDevelopment(target, pm, cmd(), 'client-a');
+  await move('development');
 }
 
 /** The final delivery's build hash, as the client's acceptance dialog sends it. */
@@ -431,19 +421,20 @@ describe('project stages: service levels in the contract', () => {
     await expect(stages.slaDefaults(target, client)).rejects.toMatchObject({ code: 'stage_action_not_allowed' });
   });
 
-  it('records the agreed service levels as version 1 when development starts, and shows them to both sides', async () => {
-    await approvedPoc();
-    const start = cmd({ sla });
-    const started = await stages.startDevelopment(target, pm, start, 'client-a');
+  it('records the agreed service levels as version 1 when the project moves to development, and shows them to both sides', async () => {
+    const start = cmd({ stage: 'development', sla });
+    const started = await stages.setStage(target, pm, start, 'client-a');
     expect(started.stage.sla).toMatchObject({ version: 1, availabilityTarget: 99.5, contractReference: 'DEV-2026-014',
       supportHours: { days: [1, 2, 3, 4, 5] }, maintenanceWindow: { day: 7 } });
     // Replaying the same operation records nothing new.
-    expect((await stages.startDevelopment(target, pm, start, 'client-a')).receipt).toEqual(started.receipt);
+    expect((await stages.setStage(target, pm, start, 'client-a')).receipt).toEqual(started.receipt);
     expect((await stages.summary(target, client)).sla).toMatchObject({ version: 1, ticketTargets: { urgent: { responseMinutes: 30 } } });
+    // Service levels go with Development only.
+    await move('completed', { sla: { ...sla, availabilityTarget: 99.9 } });
+    expect((await stages.summary(target, client)).sla).toMatchObject({ version: 1, availabilityTarget: 99.5 });
   });
 
   it('rejects service levels that do not make sense', async () => {
-    await approvedPoc();
     const bad = [
       { ...sla, availabilityTarget: 80 },
       { ...sla, supportHours: { ...sla.supportHours, start: '18:00', end: '09:00' } },
@@ -451,7 +442,7 @@ describe('project stages: service levels in the contract', () => {
       { ...sla, ticketTargets: { ...sla.ticketTargets, high: { responseMinutes: 600, resolutionMinutes: 60 } } },
     ];
     for (const value of bad) {
-      await expect(stages.startDevelopment(target, pm, cmd({ sla: value }), 'client-a')).rejects.toMatchObject({ code: 'invalid_stage_input' });
+      await expect(move('development', { sla: value })).rejects.toMatchObject({ code: 'invalid_stage_input' });
     }
   });
 
