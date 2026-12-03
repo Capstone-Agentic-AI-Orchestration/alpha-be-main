@@ -2,8 +2,8 @@ import { describe, expect, it } from 'vitest';
 import {
   atRiskTickets, availabilityRate, backlogAgeDays, breachedTickets, changeSuccessRate, complianceRate, gapToTarget,
   improvementStats, meanFirstResponseMinutes, meanTimeToRestoreMinutes, measureTickets, milestoneOnTimeRate, periodChange,
-  projectAttained, reachesTarget, rollingPeriod, satisfaction, slaAttainmentRate, uatFirstPassRate, weeklyPeriods,
-  type TicketInput,
+  priorityLockReason, projectAttained, reachesTarget, rollingPeriod, satisfaction, slaAttainmentRate, standardPolicyAt,
+  uatFirstPassRate, weeklyPeriods, type StandardPolicyVersion, type TicketInput,
 } from './serviceLevelMetrics.js';
 import type { ProjectSlaVersion } from './projectSla.js';
 
@@ -88,6 +88,38 @@ describe('ticket service levels', () => {
       ticket('c', { closedAt: at(5), startedAt: new Date(NOW - 30 * day).toISOString() }),
     ], [], [], NOW);
     expect(backlogAgeDays(tickets, NOW)).toBe(3);
+  });
+});
+
+describe('results already recorded stay as they were', () => {
+  const version = (effectiveMinutes: number, responseMinutes: number | null, removed = false): StandardPolicyVersion => ({
+    priority: 'high', responseMinutes, resolutionMinutes: responseMinutes === null ? null : responseMinutes * 10, removed, effectiveFrom: at(effectiveMinutes),
+  });
+
+  it('measures a request against the company targets in force when it started, not the current ones', () => {
+    // 60 minutes when the first request came in; relaxed to 240 minutes later.
+    const history = [version(-1000, 60), version(500, 240)];
+    const [before, after] = measureTickets([
+      ticket('before', { projectId: 'p2', firstResponseAt: at(120) }),
+      ticket('after', { projectId: 'p2', startedAt: at(600), firstResponseAt: at(720) }),
+    ], standard, [], NOW, history);
+    expect(before).toMatchObject({ slaSource: 'standard', response: { targetMinutes: 60, state: 'breached' } });
+    expect(after).toMatchObject({ slaSource: 'standard', response: { targetMinutes: 240, state: 'met' } });
+  });
+
+  it('falls back to the built-in default before any version, and after a priority is removed', () => {
+    expect(standardPolicyAt([], 'high', at(0))).toMatchObject({ isDefault: true });
+    expect(standardPolicyAt([version(-10, 45), version(100, null, true)], 'high', at(50))).toMatchObject({ responseMinutes: 45, isDefault: false });
+    expect(standardPolicyAt([version(-10, 45), version(100, null, true)], 'high', at(200))).toMatchObject({ isDefault: true });
+    expect(standardPolicyAt([], 'none', at(0))).toBeUndefined();
+  });
+
+  it('keeps a priority once the request is finished or has missed a target', () => {
+    const clock = (state: 'on_track' | 'breached' | 'met') => ({ state, targetMinutes: 60, elapsedMinutes: 10, stoppedAt: null }) as never;
+    expect(priorityLockReason({ closedAt: at(5), response: clock('met'), resolution: clock('met') })).toBe('request_finished');
+    expect(priorityLockReason({ closedAt: null, done: true, response: clock('met'), resolution: clock('on_track') })).toBe('request_finished');
+    expect(priorityLockReason({ closedAt: null, response: clock('breached'), resolution: clock('on_track') })).toBe('target_missed');
+    expect(priorityLockReason({ closedAt: null, response: clock('on_track'), resolution: clock('on_track') })).toBeNull();
   });
 });
 

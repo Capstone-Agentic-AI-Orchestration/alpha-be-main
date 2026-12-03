@@ -119,6 +119,30 @@ export function standardPolicies(saved: readonly PolicyInput[]): StandardPolicy[
     .map(priority => ({ priority, ...DEFAULT_TICKET_TARGETS[priority], isDefault: true }));
   return [...saved.map(policy => ({ ...policy, isDefault: false })), ...defaults];
 }
+
+/** One saved change to the organisation's targets for a priority; `removed` returns it to the default targets. */
+export interface StandardPolicyVersion {
+  priority: string; responseMinutes: number | null; resolutionMinutes: number | null; removed: boolean; effectiveFrom: string;
+}
+
+/**
+ * The organisation's targets for a priority as they stood at `at`: the latest
+ * version saved by then, else the default targets (none for an unset priority).
+ * Editing a target later never changes how an earlier request is measured.
+ */
+export function standardPolicyAt(history: readonly StandardPolicyVersion[], priority: string, at: string): StandardPolicy | undefined {
+  const time = Date.parse(at);
+  let found: StandardPolicyVersion | undefined;
+  for (const version of history) {
+    if (version.priority !== priority || Date.parse(version.effectiveFrom) > time) continue;
+    if (!found || Date.parse(version.effectiveFrom) >= Date.parse(found.effectiveFrom)) found = version;
+  }
+  if (found && !found.removed && found.responseMinutes !== null && found.resolutionMinutes !== null) {
+    return { priority, responseMinutes: found.responseMinutes, resolutionMinutes: found.resolutionMinutes, isDefault: false };
+  }
+  const fallback = (DEFAULT_TICKET_TARGETS as Record<string, { responseMinutes: number; resolutionMinutes: number } | undefined>)[priority];
+  return fallback ? { priority, ...fallback, isDefault: true } : undefined;
+}
 export interface MeasuredTicket extends TicketInput {
   slaSource: SlaSource; slaVersion: number | null;
   response: TicketSlaMetric; resolution: TicketSlaMetric;
@@ -132,12 +156,15 @@ export interface MeasuredTicket extends TicketInput {
  * organisation standard. A priority the contract does not cover uses the standard.
  */
 export function measureTickets(tickets: readonly TicketInput[], policies: readonly StandardPolicy[],
-  slas: readonly ProjectSlaVersion[], now: number): MeasuredTicket[] {
+  slas: readonly ProjectSlaVersion[], now: number, history?: readonly StandardPolicyVersion[]): MeasuredTicket[] {
   const standard = new Map(policies.map(policy => [policy.priority, policy]));
+  // A priority with saved versions is measured by version; one without any keeps today's targets.
+  const versioned = new Set((history ?? []).map(version => version.priority));
   return tickets.map(ticket => {
     const contract = slaInForce(slas, ticket.projectId, ticket.clientUserId, ticket.startedAt);
     const agreed = contract?.ticketTargets[ticket.priority as SlaPriority];
-    const standardPolicy = standard.get(ticket.priority);
+    // With the targets' history, the version in force when the request started; otherwise today's targets.
+    const standardPolicy = history && versioned.has(ticket.priority) ? standardPolicyAt(history, ticket.priority, ticket.startedAt) : standard.get(ticket.priority);
     const policy = agreed ?? standardPolicy;
     const slaSource: SlaSource = agreed ? 'contract' : standardPolicy ? (standardPolicy.isDefault ? 'default' : 'standard') : 'none';
     const at = new Date(now).toISOString();
@@ -343,4 +370,16 @@ export function improvementStats(improvements: readonly ImprovementInput[]): Imp
   const impactByKpi: Partial<Record<KpiId, number>> = {};
   for (const [kpi, values] of deltas) impactByKpi[kpi] = round3(values.reduce((sum, value) => sum + value, 0) / values.length);
   return { byStatus, successRate: percent(judged.filter(Boolean).length, judged.length), impactByKpi };
+}
+
+/**
+ * Why a request's priority can no longer change, or null when it can. Its
+ * targets come from its priority, so changing it once the request is finished,
+ * or after a target was missed, would rewrite a result already recorded.
+ */
+export function priorityLockReason(ticket: Pick<MeasuredTicket, 'closedAt' | 'response' | 'resolution'> & { done?: boolean }):
+  'request_finished' | 'target_missed' | null {
+  if (ticket.closedAt || ticket.done) return 'request_finished';
+  if (ticket.response.state === 'breached' || ticket.resolution.state === 'breached') return 'target_missed';
+  return null;
 }

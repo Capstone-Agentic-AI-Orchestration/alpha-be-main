@@ -9,9 +9,9 @@ import { paused, type TicketSlaStateEvent } from '../services/operationsSla.js';
 import { availabilityPercentFromCounts } from '../services/operationsLogic.js';
 import { cachedRead, clearOperationsCache, operationsScope, type OperationsScope } from '../services/operationsAccess.js';
 import {
-  buildServiceLevelReport, currentKpiValue, loadReportData, loadStandardPolicies, ticketInput, TICKET_ROWS_SQL, type ReportProject,
+  buildServiceLevelReport, currentKpiValue, loadReportData, loadStandardPolicies, loadStandardPolicyHistory, ticketInput, TICKET_ROWS_SQL, type ReportProject,
 } from '../services/serviceLevelReport.js';
-import { isKpiId, KPI_BY_ID, measureTickets, type KpiId } from '../services/serviceLevelMetrics.js';
+import { isKpiId, KPI_BY_ID, measureTickets, priorityLockReason, type KpiId } from '../services/serviceLevelMetrics.js';
 import { loadWorkspaceSlas } from '../services/projectSla.js';
 
 /**
@@ -117,10 +117,10 @@ async function snapshot(scope: OperationsScope, userId: string, history: boolean
   }
   const projectNames = new Map(projects.map(project => [project.id, project.name]));
   const rowsById = new Map(ticketRows.rows.map(row => [row.id as string, row]));
-  const standard = await loadStandardPolicies(sql);
-  // Each ticket is measured against the SLA in force when it started: its project's contract SLA, or the organisation standard.
+  const [standard, standardHistory] = await Promise.all([loadStandardPolicies(sql), loadStandardPolicyHistory(sql)]);
+  // Each ticket is measured against the targets in force when it started: its project's contract SLA, or the organisation standard then.
   const tickets = measureTickets(ticketRows.rows.map(row => ticketInput(row, ticketEventsById.get(row.id) ?? [])),
-    standard, await loadWorkspaceSlas(sql, scope.ids), Date.now()).map(ticket => {
+    standard, await loadWorkspaceSlas(sql, scope.ids), Date.now(), standardHistory).map(ticket => {
     const row = rowsById.get(ticket.id);
     const last = ticket.events.at(-1);
     return {
@@ -221,19 +221,28 @@ operationsRouter.get('/operations/service-levels', route(async (req: Request, re
     buildServiceLevelReport(await loadReportData(database(), scope.ids, reportProjects(await scopeProjects(scope))))));
 }));
 
+/** One requested KPI target, or why it cannot be saved. */
+function parseKpiTarget(entry: Record<string, unknown>): { kpi: KpiId; value: number | null } | { error: string; code?: string } {
+  const value = entry?.value === null || entry?.value === '' ? null : Number(entry?.value);
+  if (!isKpiId(entry?.kpi) || (value !== null && (!Number.isFinite(value) || value < 0 || value > 1_000_000))) {
+    return { error: 'Each target needs a known KPI and a value from 0 to 1,000,000.' };
+  }
+  // Availability has one target, the live site uptime target, so the two can never disagree.
+  if (entry.kpi === 'availability') return { error: 'Set the availability target as the live site uptime target.', code: 'use_uptime_target' };
+  if (value !== null && kpiUnit(entry.kpi) === '%' && value > 100) return { error: 'Percentage targets cannot exceed 100.' };
+  if (value !== null && kpiUnit(entry.kpi) === 'score' && (value < 1 || value > 5)) return { error: 'Rating targets are from 1 to 5.' };
+  return { kpi: entry.kpi, value };
+}
+
 /** Set or clear the organisation's target for each KPI. `value: null` clears a target. */
 operationsRouter.put('/operations/kpi-targets', route(async (req: Request, res: Response) => {
   const entries: unknown[] = Array.isArray(req.body?.targets) ? req.body.targets : [];
   if (!entries.length || entries.length > 20) return res.status(400).json({ error: 'Send between 1 and 20 targets.' });
   const parsed: Array<{ kpi: KpiId; value: number | null }> = [];
   for (const entry of entries as Array<Record<string, unknown>>) {
-    const value = entry?.value === null || entry?.value === '' ? null : Number(entry?.value);
-    if (!isKpiId(entry?.kpi) || (value !== null && (!Number.isFinite(value) || value < 0 || value > 1_000_000))) {
-      return res.status(400).json({ error: 'Each target needs a known KPI and a value from 0 to 1,000,000.' });
-    }
-    if (value !== null && ['%'].includes(kpiUnit(entry.kpi)) && value > 100) return res.status(400).json({ error: 'Percentage targets cannot exceed 100.' });
-    if (value !== null && kpiUnit(entry.kpi) === 'score' && (value < 1 || value > 5)) return res.status(400).json({ error: 'Rating targets are from 1 to 5.' });
-    parsed.push({ kpi: entry.kpi, value });
+    const result = parseKpiTarget(entry);
+    if ('error' in result) return res.status(400).json(result);
+    parsed.push(result);
   }
   if (!(await writeAccess(req, res))) return;
   await database().transaction(async tx => {
@@ -363,12 +372,26 @@ operationsRouter.put('/operations/ticket-policies', route(async (req: Request, r
   if (!(await writeAccess(req, res))) return;
   const updatedBy = req.workspace!.userId;
   await database().transaction(async tx => {
-    if (removePriorities.length) await tx.query('delete from alpha_private.ops_org_sla_policies where priority=any($1::text[])', [removePriorities]);
+    const current = new Map((await tx.query<any>('select priority,response_minutes,resolution_minutes from alpha_private.ops_org_sla_policies')).rows
+      .map(row => [row.priority as string, row]));
+    // A version is recorded for each real change, effective now: requests received earlier keep the targets they started with.
+    const removed = removePriorities.filter(priority => current.has(priority as string));
+    if (removed.length) {
+      await tx.query('delete from alpha_private.ops_org_sla_policies where priority=any($1::text[])', [removed]);
+      await tx.query(`insert into alpha_private.ops_org_sla_policy_versions(priority,removed,created_by)
+        select unnest($1::text[]),true,$2`, [removed, updatedBy]);
+    }
     for (const policy of req.body.policies) {
+      const response = Number(policy.responseMinutes);
+      const resolution = Number(policy.resolutionMinutes);
+      const before = current.get(policy.priority);
+      if (before && Number(before.response_minutes) === response && Number(before.resolution_minutes) === resolution) continue;
       await tx.query(`insert into alpha_private.ops_org_sla_policies(priority,response_minutes,resolution_minutes,updated_by)
         values($1,$2,$3,$4) on conflict(priority) do update set
           response_minutes=excluded.response_minutes,resolution_minutes=excluded.resolution_minutes,updated_by=excluded.updated_by,updated_at=now()`,
-      [policy.priority, Number(policy.responseMinutes), Number(policy.resolutionMinutes), updatedBy]);
+      [policy.priority, response, resolution, updatedBy]);
+      await tx.query(`insert into alpha_private.ops_org_sla_policy_versions(priority,response_minutes,resolution_minutes,created_by)
+        values($1,$2,$3,$4)`, [policy.priority, response, resolution, updatedBy]);
     }
   });
   res.json({ success: true });
@@ -377,7 +400,11 @@ operationsRouter.put('/operations/ticket-policies', route(async (req: Request, r
 operationsRouter.delete('/operations/ticket-policies/:priority', route(async (req: Request, res: Response) => {
   if (!priorities.has(req.params.priority)) return res.status(400).json({ error: 'Unknown ticket priority.' });
   if (!(await writeAccess(req, res))) return;
-  await database().query('delete from alpha_private.ops_org_sla_policies where priority=$1', [req.params.priority]);
+  await database().transaction(async tx => {
+    const deleted = await tx.query('delete from alpha_private.ops_org_sla_policies where priority=$1 returning priority', [req.params.priority]);
+    if (deleted.rows.length) await tx.query(`insert into alpha_private.ops_org_sla_policy_versions(priority,removed,created_by) values($1,true,$2)`,
+      [req.params.priority, req.workspace!.userId]);
+  });
   res.json({ success: true });
 }));
 
@@ -386,9 +413,23 @@ operationsRouter.patch('/operations/tickets/:ticketId/priority', route(async (re
   if (!priorities.has(priority)) return res.status(400).json({ error: 'Choose a valid ticket priority.' });
   const scope = await writeAccess(req, res);
   if (!scope) return;
-  const updated = await database().query(`update alpha_private.tickets set priority=$3 where workspace_id=any($1::text[]) and id=$2 returning id`,
-    [scope.ids, req.params.ticketId, priority]);
-  if (!updated.rows.length) return res.status(404).json({ error: 'Ticket not found.' });
+  const sql = database();
+  // The request as it is measured now: its targets come from its priority, so a finished request
+  // or one that already missed a target keeps its priority (and its result).
+  const [rows, events, standard, history, slas] = await Promise.all([
+    sql.query<any>(TICKET_ROWS_SQL, [scope.ids]),
+    sql.query<any>(`select status,action_owner,occurred_at from alpha_private.ops_ticket_sla_events
+      where workspace_id=any($1::text[]) and ticket_id=$2 order by occurred_at,id`, [scope.ids, req.params.ticketId]),
+    loadStandardPolicies(sql), loadStandardPolicyHistory(sql), loadWorkspaceSlas(sql, scope.ids),
+  ]);
+  const row = rows.rows.find(item => item.id === req.params.ticketId);
+  if (!row) return res.status(404).json({ error: 'Ticket not found.' });
+  const [measured] = measureTickets([ticketInput(row, events.rows.map(event => ({ status: event.status, actionOwner: event.action_owner, occurredAt: event.occurred_at })))],
+    standard, slas, Date.now(), history);
+  const locked = priorityLockReason({ ...measured, done: Boolean(row.done) });
+  if (locked === 'request_finished') return res.status(409).json({ error: 'This request is finished, so its priority stays as it was measured.', code: locked });
+  if (locked === 'target_missed') return res.status(409).json({ error: 'This request already missed a target, so its priority stays as it was measured.', code: locked });
+  await sql.query(`update alpha_private.tickets set priority=$3 where workspace_id=any($1::text[]) and id=$2`, [scope.ids, req.params.ticketId, priority]);
   res.json({ success: true });
 }));
 
