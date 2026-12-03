@@ -61,8 +61,8 @@ export const slaTermsSchema = z.object({
   supportHours: { ...terms.supportHours, days: [...terms.supportHours.days].sort((a, b) => a - b) },
 }));
 
-/** Used when the workspace has no ticket policy for a priority yet. */
-const FALLBACK_TARGETS: Record<SlaPriority, TicketTarget> = {
+/** The ticket targets for a priority the organisation has not set: what requests are measured against by default. */
+export const DEFAULT_TICKET_TARGETS: Record<SlaPriority, TicketTarget> = {
   urgent: { responseMinutes: 60, resolutionMinutes: 480 },
   high: { responseMinutes: 240, resolutionMinutes: 1440 },
   medium: { responseMinutes: 480, resolutionMinutes: 2880 },
@@ -70,15 +70,15 @@ const FALLBACK_TARGETS: Record<SlaPriority, TicketTarget> = {
 };
 
 /**
- * What the Start development form starts from: the workspace's standard
- * service levels (Operations Center), with sensible values where none are set.
+ * What the contract SLA form starts from: the organisation's standard service
+ * levels (Operations Center), with the defaults where none are set.
  */
-export async function loadSlaDefaults(sql: Sql, workspaceId: string): Promise<SlaTerms> {
+export async function loadSlaDefaults(sql: Sql): Promise<SlaTerms> {
   const { rows: settings } = await sql.query<{ production_availability_target: string | number | null }>(
-    `select production_availability_target from alpha_private.ops_workspace_settings where workspace_id=$1`, [workspaceId]);
+    'select production_availability_target from alpha_private.ops_org_settings');
   const { rows: policies } = await sql.query<{ priority: string; response_minutes: number; resolution_minutes: number }>(
-    `select priority,response_minutes,resolution_minutes from alpha_private.ops_ticket_sla_policies where workspace_id=$1`, [workspaceId]);
-  const ticketTargets = { ...FALLBACK_TARGETS };
+    'select priority,response_minutes,resolution_minutes from alpha_private.ops_org_sla_policies');
+  const ticketTargets = { ...DEFAULT_TICKET_TARGETS };
   for (const policy of policies) {
     if ((SLA_PRIORITIES as readonly string[]).includes(policy.priority)) {
       ticketTargets[policy.priority as SlaPriority] = {
@@ -137,10 +137,10 @@ export async function loadCurrentSla(sql: Sql, thread: Thread): Promise<ProjectS
   return { ...terms(row), version: row.version, effectiveFrom: ticketSqlIso(row.effective_from), recordedAt: ticketSqlIso(row.recorded_at) };
 }
 
-/** Every SLA version in a workspace, oldest first, for the metrics. */
-export async function loadWorkspaceSlas(sql: Sql, workspaceId: string): Promise<ProjectSlaVersion[]> {
+/** Every SLA version in the given workspaces, oldest first, for the metrics. */
+export async function loadWorkspaceSlas(sql: Sql, workspaceIds: readonly string[]): Promise<ProjectSlaVersion[]> {
   const { rows } = await sql.query<SlaRow>(`select ${COLUMNS} from alpha_private.client_project_slas
-    where workspace_id=$1 order by project_id,client_user_id,version`, [workspaceId]);
+    where workspace_id=any($1::text[]) order by project_id,client_user_id,version`, [workspaceIds]);
   return rows.map(row => ({
     ...terms(row), projectId: row.project_id, clientUserId: row.client_user_id, version: row.version,
     effectiveFrom: ticketSqlIso(row.effective_from),

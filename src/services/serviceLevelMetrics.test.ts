@@ -94,10 +94,10 @@ describe('ticket service levels', () => {
 describe('availability, incidents and changes', () => {
   it('pools health checks across buckets and projects', () => {
     const buckets = [
-      { projectId: 'p1', hour: at(0), total: 60, ok: 60 },
-      { projectId: 'p1', hour: at(60), total: 60, ok: 57 },
-      { projectId: 'p2', hour: at(0), total: 80, ok: 80 },
-      { projectId: 'p2', hour: at(-50_000), total: 60, ok: 0 },
+      { projectId: 'p1', start: at(0), total: 60, ok: 60 },
+      { projectId: 'p1', start: at(60), total: 60, ok: 57 },
+      { projectId: 'p2', start: at(0), total: 80, ok: 80 },
+      { projectId: 'p2', start: at(-50_000), total: 60, ok: 0 },
     ];
     expect(availabilityRate(buckets, period)).toBe(98.5);
     expect(availabilityRate(buckets, period, 'p1')).toBe(97.5);

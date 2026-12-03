@@ -413,12 +413,13 @@ describe('project stages: service levels in the contract', () => {
     contractReference: 'DEV-2026-014',
   };
 
-  it('offers the workspace standard as the starting point', async () => {
-    await db.query(`insert into alpha_private.ops_ticket_sla_policies(workspace_id,priority,response_minutes,resolution_minutes,updated_by)
-      values ('workspace-a','urgent',20,180,'admin')`);
+  it('offers the organisation standard as the starting point', async () => {
+    await db.query(`insert into alpha_private.ops_org_sla_policies(priority,response_minutes,resolution_minutes,updated_by)
+      values ('urgent',20,180,'admin')`);
     const defaults = await stages.slaDefaults(target, pm, 'client-a');
     expect(defaults).toMatchObject({ availabilityTarget: 99.9, acceptanceWindowDays: 7, ticketTargets: { urgent: { responseMinutes: 20, resolutionMinutes: 180 } } });
     await expect(stages.slaDefaults(target, client)).rejects.toMatchObject({ code: 'stage_action_not_allowed' });
+    await db.query('delete from alpha_private.ops_org_sla_policies');
   });
 
   it('records the agreed service levels as version 1 when the project moves to development, and shows them to both sides', async () => {
