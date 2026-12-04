@@ -15,7 +15,7 @@ import { runWithWorkspace } from './workspaceContext.js';
  * proposed: no tools, no repository, no attachments, no history. The action
  * runs only when both agree.
  */
-export type ConsentTarget = 'start_plan' | 'publish' | 'retry_publication' | 'request_changes' | 'merge_dev'
+export type ConsentTarget = 'start_plan' | 'publish' | 'retry_publication' | 'request_changes' | 'merge_dev' | 'deliver_uat'
   | 'revise_plan' | 'replace_plan' | 'cancel_plan' | 'restore_plan' | 'set_aside_blocking_plan';
 
 const ACTION_TEXT: Record<ConsentTarget, string> = {
@@ -24,6 +24,7 @@ const ACTION_TEXT: Record<ConsentTarget, string> = {
   retry_publication: 'retry publishing the already approved changes',
   request_changes: 'send the finished work back to the specialists with a requested change',
   merge_dev: 'merge the open pull request into the dev branch',
+  deliver_uat: 'promote the build to UAT, merging it into dev first if it is not there yet',
   revise_plan: 'change how the waiting plan organises the same work',
   replace_plan: 'replace the waiting plan with a new plan that includes different or extra work',
   cancel_plan: 'drop the waiting plan without a replacement',

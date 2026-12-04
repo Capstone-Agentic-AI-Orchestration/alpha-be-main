@@ -3,7 +3,7 @@ import { localPreviewService } from './localPreviewService.js';
 import { previewChatContext } from './previewChatContext.js';
 import type { ChatBuildDecision } from './chatBuildDecision.js';
 import { isChatActionRoute, runChatAction, SET_ASIDE_REASON, type ChatActionDeps, type ChatActionRoute } from './chatActions.js';
-import { chatDeliveryStatus, mergedIntoDev, type DeliveryRecord } from './orchestrationDelivery.js';
+import { canDeliverToUat, chatDeliveryStatus, mergedIntoDev, type DeliveryRecord } from './orchestrationDelivery.js';
 import { executeOrchestrationDecision } from './orchestrationDecision.js';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -1559,6 +1559,10 @@ export class ChatService extends EventEmitter {
       merge: async merge => {
         const { mergeFromChat, defaultChatMergeDeps } = await import('./orchestrationChatMerge.js');
         return mergeFromChat(merge, await defaultChatMergeDeps());
+      },
+      deliverUat: async request => {
+        const { deliverToUatFromChat, defaultChatMergeDeps } = await import('./orchestrationChatMerge.js');
+        return deliverToUatFromChat(request, await defaultChatMergeDeps());
       }
     };
   }
@@ -2255,8 +2259,14 @@ function allowedChatActions(run: { status: string; stoppedReason?: string; publi
   if (run.status === 'awaiting_plan_approval') return ['start_plan', 'revise_plan', 'replace_plan', 'cancel_plan', ...extra];
   if (run.status === 'awaiting_approval') return ['publish', 'request_changes'];
   if (run.status === 'publishing') return run.stoppedReason ? ['retry_publication'] : [];
-  // Once the pull requests are in dev there is nothing to merge: the router answers from delivery instead.
-  if (run.status === 'completed' && run.publications?.length) return delivery && mergedIntoDev(delivery) ? extra : ['merge_dev', ...extra];
+  if (run.status === 'completed' && run.publications?.length) {
+    // Once the pull requests are in dev there is nothing to merge, and once UAT delivery is on or done
+    // there is nothing to start: the router answers from delivery instead.
+    const routes: ChatActionRoute[] = [];
+    if (!delivery || !mergedIntoDev(delivery)) routes.push('merge_dev');
+    if (canDeliverToUat(delivery)) routes.push('deliver_uat');
+    return [...routes, ...extra];
+  }
   return extra;
 }
 

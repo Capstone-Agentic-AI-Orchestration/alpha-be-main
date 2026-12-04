@@ -70,6 +70,13 @@ const CASES: Case[] = [
   { message: 'should I merge it?', state: 'completed', decision: null, acts: false },
   { message: "don't merge it", state: 'completed', decision: null, acts: false },
   { message: 'merge it', state: 'completed', decision: { route: 'merge_dev', evidence: 'merge' }, acts: false },
+  // Promoting to UAT, however it is worded; a request for dev and UAT together is one UAT delivery.
+  { message: 'merge to uat', state: 'completed', decision: { route: 'deliver_uat', ...quote('merge to uat') }, acts: true },
+  { message: 'ship it to UAT', state: 'completed', decision: { route: 'deliver_uat', ...quote('ship it to UAT') }, acts: true },
+  { message: 'merge all of the commits to dev then merge dev to uat', state: 'completed',
+    decision: { route: 'deliver_uat', ...quote('merge all of the commits to dev then merge dev to uat') }, acts: true },
+  { message: 'is it in uat yet?', state: 'completed', decision: null, acts: false },
+  { message: "don't promote it to uat yet", state: 'completed', decision: null, acts: false },
   // An action the state does not allow is explained, not taken.
   { message: 'start it', state: 'awaiting_approval', decision: { route: 'start_plan', ...quote('start it') }, acts: false },
   { message: 'publish it', state: 'awaiting_plan_approval', decision: { route: 'publish', ...quote('publish it') }, acts: false }
@@ -83,7 +90,8 @@ function depsFor(state: State) {
     revise: vi.fn(async () => ({ ...snapshot, run: { ...snapshot.run, planVersion: 3 } })),
     cancel: vi.fn(async () => ({ ...snapshot, run: { ...snapshot.run, status: 'cancelled' } })),
     requestChanges: vi.fn(async () => snapshot),
-    merge: vi.fn(async () => 'Merged acme/fe pull request #1 into dev.')
+    merge: vi.fn(async () => 'Merged acme/fe pull request #1 into dev.'),
+    deliverUat: vi.fn(async () => 'Delivery to UAT is on for fe.')
   };
   // The isolated check agrees with a correct reading here; its refusals are covered in chatActions.test.ts.
   const confirmConsent = vi.fn(async () => true);
@@ -114,7 +122,7 @@ describe('the chat decides from the whole message, for the ways people write', (
 
   it('covers the cases the chat used to get wrong', () => {
     expect(CASES.length).toBeGreaterThanOrEqual(40);
-    for (const route of ['start_plan', 'revise_plan', 'replace_plan', 'cancel_plan', 'restore_plan', 'publish', 'retry_publication', 'request_changes', 'merge_dev']) {
+    for (const route of ['start_plan', 'revise_plan', 'replace_plan', 'cancel_plan', 'restore_plan', 'publish', 'retry_publication', 'request_changes', 'merge_dev', 'deliver_uat']) {
       expect(CASES.some(item => item.decision?.route === route && item.acts), route).toBe(true);
     }
   });
