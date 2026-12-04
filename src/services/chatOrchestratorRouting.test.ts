@@ -842,6 +842,21 @@ describe('the Orchestrator decides about a build waiting in the chat', () => {
     const merged = await send(chatService, 'merge it please', { projectId: 'project-1' });
     expect(merge).toHaveBeenCalledTimes(1); expect(merged.agentMessage.content).toContain('Merged acme/fe');
   });
+
+  it('tells the Orchestrator the pull requests are in dev and stops offering a merge', async () => {
+    const { chatService, snapshot } = await decisionFixture();
+    snapshot.run.status = 'completed'; snapshot.run.publications = [{ pullRequestUrl: 'https://github.com/acme/fe/pull/1' }];
+    const { SQLiteService } = await import('./sqliteService.js');
+    vi.spyOn(SQLiteService.prototype, 'getOrchestrationDelivery').mockReturnValue({ runId: 'run-1', stage: 'uat_prepare',
+      reason: 'Dev CI passed. Delivery can prepare the dev → uat promotion PRs.',
+      repositories: [{ repository: 'acme/fe', prNumber: 1, devHead: 'abc', checks: [{ name: 'CI', state: 'passed' }], requiredChecks: ['CI'] }] } as any);
+    cliReply = { content: 'Yes. Both are in dev, and dev CI passed.' };
+    await send(chatService, 'are all already merged', { projectId: 'project-1' });
+    expect(systemPrompts[0]).toContain('"allowedRoutes":[]');
+    expect(systemPrompts[0]).toContain('"stage":"uat_prepare"');
+    expect(systemPrompts[0]).toContain('"mergedIntoDev":true');
+    expect(systemPrompts[0]).toContain('"checks":{"passed":1,"running":0,"failed":0}');
+  });
 });
 
 describe('The Manager Agent keeps the board for a developer', () => {

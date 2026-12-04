@@ -242,6 +242,14 @@ describe('chat actions check their own rules', () => {
     expect(await run('merge_dev', 'merge it into dev', { evidence: 'merge it into dev' }, value)).toEqual({ kind: 'reply', message: expect.stringContaining('Merged acme/fe') });
   });
 
+  it('answers a remark about merged pull requests from delivery instead of asking for a merge', async () => {
+    const merged = { stage: 'dev_checks', reason: 'Waiting for CI on the merged dev commits.', repositories: [{ repository: 'acme/fe', prNumber: 1, devHead: 'abc' }] } as any;
+    const value = deps([], { confirmConsent: vi.fn(async () => false), delivery: () => merged });
+    expect(await run('merge_dev', 'are all already merged', { evidence: 'are all already merged' }, value)).toEqual({ kind: 'reply',
+      message: 'fe pull request #1 is already merged into dev. Waiting for CI on the merged dev commits. The build card shows the result when CI finishes.' });
+    expect(value.merge).not.toHaveBeenCalled();
+  });
+
   it('says what is waiting when the action does not fit the build\'s state', async () => {
     expect(await run('publish', 'publish it', { evidence: 'publish it' }, deps())).toEqual({ kind: 'reply', message: expect.stringContaining('no reviewed build waiting') });
     expect(await run('start_plan', 'start', { evidence: 'start' }, deps([snapshot('awaiting_plan_approval'), snapshot('awaiting_plan_approval', { id: 'run-2' })])))

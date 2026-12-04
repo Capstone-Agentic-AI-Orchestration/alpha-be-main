@@ -99,7 +99,10 @@ orchestrationRouter.get('/projects/:projectId/orchestrations/:runId/delivery', d
   const { orchestrationDeliveryService } = await import('../services/orchestrationDeliveryRuntime.js');
   res.set('Cache-Control', 'no-store');
   const record = orchestrationDeliveryService.ensure(snapshot);
-  res.json({ delivery: record ? await orchestrationDeliveryService.refresh(req.workspace!.workspaceId, snapshot.run.id) : null,
+  // observe=false returns the saved record: the delivery monitor keeps it current, so a chat card can
+  // poll it often without each poll reading GitHub. Without it, the record is observed again first.
+  const observe = req.query.observe !== 'false';
+  res.json({ delivery: record ? (observe ? await orchestrationDeliveryService.refresh(req.workspace!.workspaceId, snapshot.run.id) : record) : null,
     canControl: workspaceRegistry.can(req.workspace!.role, 'project.promote_uat'),
     canPromote: workspaceRegistry.can(req.workspace!.role, 'project.promote_uat') });
 }));

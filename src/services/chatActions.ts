@@ -3,6 +3,8 @@ import type { OrchestrationSnapshot } from './orchestrationStateMachine.js';
 import type { WorkspaceContext } from './workspaceRegistry.js';
 import type { ChatBuildDecision } from './chatBuildDecision.js';
 import { reasonForPerson } from './domainRefusal.js';
+import { mergedIntoDev, type DeliveryRecord } from './orchestrationDelivery.js';
+import { alreadyMergedReply } from './orchestrationChatMerge.js';
 
 /**
  * What the Orchestrator can do about a build from the project chat.
@@ -75,6 +77,8 @@ export interface ChatActionDeps {
   cancel(input: { workspaceId: string; runId: string; expectedRevision: number; actorId: string; reason: string }): Promise<OrchestrationSnapshot>;
   requestChanges(input: { context: WorkspaceContext; projectId: string; runId: string; expectedRunRevision: number; feedback: string }): Promise<OrchestrationSnapshot>;
   merge(input: { context: WorkspaceContext; projectId: string; threadId: string; messageId: string }): Promise<string>;
+  /** The saved delivery of this conversation's latest build, read without asking GitHub. */
+  delivery?(projectId: string, threadId: string): DeliveryRecord | undefined;
   /**
    * An isolated second look (no tools, repository, attachments or history) that must agree the
    * message asks for this action. Text planted in a file the main turn read cannot pass it.
@@ -179,7 +183,11 @@ function askForConsent(input: ChatActionInput, deps: ChatActionDeps): ChatAction
     case 'publish': return reply('The reviewed changes are ready. Tell me to push them and open the pull request when you want that.');
     case 'retry_publication': return reply('Publishing stopped. Tell me to retry it when you want to.');
     case 'request_changes': return reply('Tell me what should change in the finished work, and I\'ll send it back to the specialists.');
-    case 'merge_dev': return reply('Tell me to merge the pull request into dev when you want it merged.');
+    case 'merge_dev': {
+      // A remark such as "they are already merged" is not a merge request: answer it from delivery.
+      const delivery = deps.delivery?.(input.projectId, input.threadId);
+      return reply(delivery && mergedIntoDev(delivery) ? alreadyMergedReply(delivery) : 'Tell me to merge the pull request into dev when you want it merged.');
+    }
     case 'revise_plan': return reply('Tell me how the plan should change, and I\'ll revise it.');
     case 'replace_plan': return reply('Tell me what the new plan should cover, and I\'ll set this one aside and plan it instead.');
     case 'cancel_plan': return reply('Tell me if you want the waiting plan dropped. It can be restored later.');

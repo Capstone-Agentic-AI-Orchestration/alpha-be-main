@@ -158,6 +158,13 @@ describe('task workflow project routes', () => {
     expect((await call(app, 'GET', url)).status).toBe(404);
     expect(calls.deliveryRefresh).toHaveBeenCalledTimes(1);
   });
+  it('serves the saved delivery without observing GitHub again when a card polls', async () => {
+    const { app, calls, awaitingSnapshot } = await startApi();
+    const response = await call(app, 'GET', `/api/projects/project-1/orchestrations/${awaitingSnapshot.run.id}/delivery?observe=false`);
+    expect(response.status).toBe(200);
+    expect(response.body.delivery).toEqual({});
+    expect(calls.deliveryRefresh).not.toHaveBeenCalled();
+  });
   it('allows UAT actions from a developer without a PM capability', async () => {
     const { app, calls, awaitingSnapshot } = await startApi('dev');
     const result = await call(app, 'POST', `/api/projects/project-1/orchestrations/${awaitingSnapshot.run.id}/delivery/actions`,

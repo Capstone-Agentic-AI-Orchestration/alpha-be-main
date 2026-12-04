@@ -1,4 +1,5 @@
 import type { DeliveryRecord } from './orchestrationDelivery.js';
+import { mergedIntoDev } from './orchestrationDelivery.js';
 import type { OrchestrationSnapshot } from './orchestrationStateMachine.js';
 import type { WorkspaceContext } from './workspaceRegistry.js';
 import { reasonForPerson } from './domainRefusal.js';
@@ -25,6 +26,23 @@ export interface ChatMergeDeps {
 
 const repoName = (repository: string) => repository.split('/').pop() || repository;
 
+/**
+ * "shop-fe pull request #1 is already merged into dev. Dev CI passed. …", with what comes next.
+ * Said instead of asking the person to merge something that is already in dev.
+ */
+export function alreadyMergedReply(record: DeliveryRecord): string {
+  const names = record.repositories.map(repo => `${repoName(repo.repository)} pull request #${repo.prNumber}`);
+  const subject = names.length > 1 ? `${names.slice(0, -1).join(', ')} and ${names.at(-1)} are` : `${names[0] ?? 'The pull request'} is`;
+  const grant = record.authorization;
+  const them = names.length > 1 ? 'them' : 'it';
+  let next = '';
+  if (record.stage === 'dev_checks') next = ' The build card shows the result when CI finishes.';
+  if (record.stage === 'uat_prepare' && (!grant || grant.paused || grant.scope === 'dev')) {
+    next = ` To promote ${them} to UAT, use Deliver to UAT automatically in the project's Delivery panel.`;
+  }
+  return `${subject} already merged into dev. ${record.reason}${next}`;
+}
+
 /** What the Orchestrator says after a merge request in chat. Never throws: a refusal is a reply. */
 export async function mergeFromChat(input: { context: WorkspaceContext; projectId: string; threadId: string; messageId: string }, deps: ChatMergeDeps): Promise<string> {
   if (!deps.canPromote(input.context)) {
@@ -40,6 +58,7 @@ export async function mergeFromChat(input: { context: WorkspaceContext; projectI
   if (!existing) return 'This build has no pull request to merge; it changed no repository.';
   try {
     const current = await deps.delivery.refresh(input.context.workspaceId, build.run.id);
+    if (mergedIntoDev(current)) return alreadyMergedReply(current);
     if (current.stage !== 'dev_approval') return `I can't merge it yet: ${current.reason}`;
     const merged = await deps.delivery.act({ context: input.context, runId: build.run.id, projectId: input.projectId,
       expectedRevision: current.revision, action: 'merge_dev', key: `chat-merge-${input.messageId}` });
