@@ -157,6 +157,32 @@ describe('client password account workflow on PostgreSQL', () => {
     expect((await db.query(`select protected_proof from alpha_private.ticket_client_account_setups`)).rows).toEqual([{ protected_proof: null }]);
   }, 60000);
 
+  it('lets an invited client write as soon as they join an inquiry the PM already accepted', async () => {
+    const setup = await app.begin(await invite());
+    await app.finish(setup.token, setup.csrf, { password: initialPassword });
+    expect((await db.query(`select status,write_mode from alpha_private.ticket_service_grants
+      where workspace_id=$1 and client_user_id=$2`, [workspaceId, userId])).rows)
+      .toEqual([{ status: 'active', write_mode: 'enabled' }]);
+  }, 60000);
+
+  it('enables an unapproved grant on redemption but leaves maintenance and failed redemptions alone', async () => {
+    const grantMode = async () => (await db.query<{ write_mode: string }>(`select write_mode
+      from alpha_private.ticket_service_grants where workspace_id=$1 and client_user_id=$2`, [workspaceId, userId])).rows[0]?.write_mode;
+    const store = new PostgresTicketClientActivationStore(db);
+    await db.query(`insert into alpha_private.ticket_service_grants(id,workspace_id,client_user_id,status,display_name,write_mode)
+      values ('stuck-grant',$1,$2,'active','Client portal','disabled')`, [workspaceId, userId]);
+    await expect(store.transaction(async tx => {
+      await tx.ensureClientServiceGrant(workspaceId, userId, new Date().toISOString());
+      throw new Error('invitation rejected');
+    })).rejects.toThrow('invitation rejected');
+    expect(await grantMode()).toBe('disabled');
+    expect(await store.transaction(tx => tx.ensureClientServiceGrant(workspaceId, userId, new Date().toISOString()))).toBe(true);
+    expect(await grantMode()).toBe('enabled');
+    await db.query(`update alpha_private.ticket_service_grants set write_mode='maintenance' where id='stuck-grant'`);
+    await store.transaction(tx => tx.ensureClientServiceGrant(workspaceId, userId, new Date().toISOString()));
+    expect(await grantMode()).toBe('maintenance');
+  }, 60000);
+
   it('lets an invited identity choose its password even when Supabase has a provider-side password hash', async () => {
     await db.query(`update auth.users set encrypted_password='provider-generated-hash' where id=$1`, [userId]);
     await db.query(`insert into alpha_private.ticket_service_grants

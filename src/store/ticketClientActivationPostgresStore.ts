@@ -40,11 +40,18 @@ export class PostgresTicketClientActivationStore implements TicketClientActivati
           `select id from public.workspaces where id=$1 and status='active' for share`, [workspaceId],
         );
         if (workspaces.length !== 1) return false;
+        // Redeeming an invitation means a PM accepted this inquiry and chose to
+        // invite this client, so the client may write from the moment they join.
+        // A grant still in the unapproved 'disabled' state is promoted too; the
+        // caller rolls the whole transaction back if the invitation is invalid.
+        // Suspended, revoked and maintenance grants are never changed here.
         await sql.query(
           `insert into alpha_private.ticket_service_grants
              (id,workspace_id,client_user_id,status,display_name,write_mode,time_zone,created_at)
-           values ($1,$2,$3,'active','Client portal','disabled','UTC',$4)
-           on conflict (workspace_id,client_user_id) do nothing`,
+           values ($1,$2,$3,'active','Client portal','enabled','UTC',$4)
+           on conflict (workspace_id,client_user_id) do update set write_mode='enabled'
+             where ticket_service_grants.status='active' and ticket_service_grants.revoked_at is null
+               and ticket_service_grants.write_mode='disabled'`,
           [randomUUID(), workspaceId, clientUserId, occurredAt],
         );
         const { rows } = await sql.query<{ status: string; revoked_at: Date | string | null }>(
