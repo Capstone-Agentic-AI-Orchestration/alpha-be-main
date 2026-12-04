@@ -13,6 +13,7 @@ import { orchestrationTaskKindSchema, type OrchestrationTaskKind } from './orche
 import { agentRoleContract } from './agentRoleContracts.js';
 import { z } from 'zod';
 import { CHAT_ACTION_ROUTES, type ChatActionRoute } from './chatActions.js';
+import type { ChatDeliveryStatus } from './orchestrationDelivery.js';
 
 /** The most steps Alpha's checklist for a build may have; a specialist question uses at most four. */
 export const MAX_CHECKLIST_STEPS = 8;
@@ -254,6 +255,8 @@ export interface PendingBuildContext {
   goal?: string;
   tasks?: Array<{ title: string; kind: string; repository?: string }>;
   pullRequests?: string[];
+  /** Where the build's pull requests stand after they opened: merged into dev or UAT, CI, and the next step. */
+  delivery?: ChatDeliveryStatus;
   /** The only action routes the server will accept for this conversation right now. */
   allowedRoutes: ChatActionRoute[];
   /** More than one build is waiting: ask which one. */
@@ -315,10 +318,11 @@ export function orchestratorRoutingPrompt(context: OrchestratorPromptContext): s
     '   - cancel_plan: drop the waiting plan with no replacement. restore_plan: bring back the plan that was set aside.',
     '   - publish: at final review, push the reviewed changes and open the pull request. retry_publication: publishing stopped and should be tried again.',
     '   - request_changes: at final review, change the finished work before it is published. Put the change in instruction.',
-    '   - merge_dev: merge the open pull request into dev.',
+    '   - merge_dev: merge the build\'s open pull requests into dev. It is offered only until they are merged.',
     '   - set_aside_blocking_plan: this conversation\'s request was blocked by a plan waiting in another conversation (blockedBy), and the person wants that plan set aside so this one is planned.',
     '   For start_plan, publish, retry_publication, request_changes and merge_dev, copy the WHOLE current message into evidence, word for word. Never use earlier messages or part of a message. A question, a negation ("don\'t start yet"), a condition ("start once the tests pass"), or a wish to wait is not a request: answer or ask instead, with decision null.',
     '   Questions about the build are answered (decision null). If the person wants something its state does not allow, say what is possible now instead of choosing another route.',
+    '   delivery, when present, is the saved delivery status after the pull requests opened: whether each is merged into dev or promoted to UAT, its CI check counts, the stage and its reason. Answer questions and remarks about merging, CI or UAT from it with decision null. Once the pull requests are merged, say so and give the next step from the reason; never ask the person to merge them again. Promotion to UAT is started from the Delivery section of the project panel (Deliver to UAT automatically), not from chat.',
     '',
     'Rules:',
     '- To stop the local website/dev server/preview, use {"route":"stop_preview","goal":"","repositories":[],"assignments":[]}. This stops only this user\'s preview in this conversation, not chat or the product build. Do not tell the user it stopped before the application confirms it.',

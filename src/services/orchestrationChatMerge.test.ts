@@ -46,6 +46,16 @@ describe('merging from chat', () => {
     expect(act).not.toHaveBeenCalled();
   });
 
+  it('says the pull requests are already in dev instead of merging again', async () => {
+    const { value, act } = deps();
+    value.delivery.refresh = async () => ({ ...record('uat_prepare', 'Dev CI passed. Delivery can prepare the dev → uat promotion PRs.'),
+      repositories: [{ repository: 'acme/shop-fe', prNumber: 1, devHead: 'abc' }, { repository: 'acme/shop-be', prNumber: 5, devHead: 'def' }],
+      authorization: { actorId: 'lloyd', grantedAt: '', paused: false, scope: 'dev', sources: [] } }) as unknown as DeliveryRecord;
+    expect(await ask(value)).toBe('shop-fe pull request #1 and shop-be pull request #5 are already merged into dev. ' +
+      "Dev CI passed. Delivery can prepare the dev → uat promotion PRs. To promote them to UAT, use Deliver to UAT automatically in the project's Delivery panel.");
+    expect(act).not.toHaveBeenCalled();
+  });
+
   it('turns a delivery refusal into a reply', async () => {
     const { value } = deps();
     value.delivery.act = async () => { throw new Error('Current PR checks or mergeability do not permit this merge.'); };

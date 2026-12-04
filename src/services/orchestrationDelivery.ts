@@ -36,6 +36,32 @@ export interface DeliveryRecord {
 }
 export type DeliveryAction = 'enable_uat' | 'pause_delivery' | 'resume_delivery' | 'merge_dev' | 'prepare_uat' | 'merge_uat' | 'prepare_repair' | 'sync_dev';
 
+/** Every pull request of this delivery is in dev: Alpha records dev's merge commit once GitHub merged it. */
+export function mergedIntoDev(record: Pick<DeliveryRecord, 'repositories'>): boolean {
+  return record.repositories.length > 0 && record.repositories.every(repo => Boolean(repo.devHead));
+}
+
+/** The saved delivery as the chat Orchestrator reads it: where it stands, without commits, links or history. */
+export interface ChatDeliveryStatus {
+  stage: DeliveryStage; reason: string; mergedIntoDev: boolean;
+  repositories: Array<{ repository: string; pullRequest: number; mergedIntoDev: boolean; promotedToUat: boolean;
+    checks: { passed: number; running: number; failed: number } }>;
+}
+
+export function chatDeliveryStatus(record: DeliveryRecord): ChatDeliveryStatus {
+  return {
+    stage: record.stage, reason: record.reason.slice(0, 600), mergedIntoDev: mergedIntoDev(record),
+    repositories: record.repositories.map(repo => {
+      const checks = repo.checks ?? [];
+      return {
+        repository: repo.repository, pullRequest: repo.prNumber, mergedIntoDev: Boolean(repo.devHead), promotedToUat: Boolean(repo.uatHead),
+        checks: { passed: checks.filter(check => check.state === 'passed').length, running: checks.filter(check => check.state === 'pending').length,
+          failed: checks.filter(check => blocksDelivery(check, repo.requiredChecks ?? [])).length }
+      };
+    })
+  };
+}
+
 export class DeliveryError extends Error {
   constructor(message: string, readonly status = 409) { super(message); }
 }

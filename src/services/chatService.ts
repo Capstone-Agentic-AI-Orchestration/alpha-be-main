@@ -3,6 +3,7 @@ import { localPreviewService } from './localPreviewService.js';
 import { previewChatContext } from './previewChatContext.js';
 import type { ChatBuildDecision } from './chatBuildDecision.js';
 import { isChatActionRoute, runChatAction, SET_ASIDE_REASON, type ChatActionDeps, type ChatActionRoute } from './chatActions.js';
+import { chatDeliveryStatus, mergedIntoDev, type DeliveryRecord } from './orchestrationDelivery.js';
 import { executeOrchestrationDecision } from './orchestrationDecision.js';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -1435,11 +1436,14 @@ export class ChatService extends EventEmitter {
       const snapshot = pending[0] ?? sqliteService.getLatestOrchestrationSnapshot(projectId, thread.id);
       if (!snapshot) return { status: 'none', allowedRoutes: extra };
       const run = snapshot.run;
-      const allowed = allowedChatActions(run, extra);
+      // The saved delivery record only: the monitor keeps it current, and reading it costs no GitHub call.
+      const delivery = run.status === 'completed' ? sqliteService.getOrchestrationDelivery(run.id) : undefined;
+      const allowed = allowedChatActions(run, extra, delivery);
       return {
         status: run.status, planVersion: run.planVersion, goal: run.plan?.goal?.slice(0, 2_000),
         tasks: snapshot.tasks.slice(0, 20).map(task => ({ title: task.title, kind: task.kind, ...(task.repository ? { repository: task.repository } : {}) })),
         ...(run.publications?.length ? { pullRequests: run.publications.map(item => item.pullRequestUrl) } : {}),
+        ...(delivery ? { delivery: chatDeliveryStatus(delivery) } : {}),
         allowedRoutes: allowed
       };
     });
@@ -1523,6 +1527,13 @@ export class ChatService extends EventEmitter {
       }),
       pending: (projectId, threadId) => runWithWorkspace(workspaceId, () => sqliteService.listChatPendingDecisions(projectId, threadId)),
       setAside: threadId => runWithWorkspace(workspaceId, () => this.setAsidePlan(threadId)),
+      delivery: (projectId, threadId) => runWithWorkspace(workspaceId, () => {
+        const latest = sqliteService.getLatestOrchestrationSnapshot(projectId, threadId);
+        return latest ? sqliteService.getOrchestrationDelivery(latest.run.id) : undefined;
+      }),
+      explainDelivery: async explain => (await import('./chatDeliveryReply.js')).explainDeliveryInIsolation({
+        workspaceId, threadId, runId: `chat-delivery-${randomUUID()}`, cwd: chatScratchFolder(threadId, 'Alpha'), ...explain
+      }),
       blockingPlan: threadId => runWithWorkspace(workspaceId, () => this.blockingPlanFor(threadId, routing.context.userId)),
       can: (role, capability) => workspaceRegistry.can(role, capability as Parameters<typeof workspaceRegistry.can>[1]),
       orchestrationEnabled: ALPHA_ORCHESTRATION_ENABLED,
@@ -2239,11 +2250,13 @@ ${priorTurn}` : prompt
 }
 
 /** The action routes the server accepts for a build in this state. */
-function allowedChatActions(run: { status: string; stoppedReason?: string; publications?: unknown[] }, extra: ChatActionRoute[]): ChatActionRoute[] {
+function allowedChatActions(run: { status: string; stoppedReason?: string; publications?: unknown[] }, extra: ChatActionRoute[],
+  delivery?: DeliveryRecord): ChatActionRoute[] {
   if (run.status === 'awaiting_plan_approval') return ['start_plan', 'revise_plan', 'replace_plan', 'cancel_plan', ...extra];
   if (run.status === 'awaiting_approval') return ['publish', 'request_changes'];
   if (run.status === 'publishing') return run.stoppedReason ? ['retry_publication'] : [];
-  if (run.status === 'completed' && run.publications?.length) return ['merge_dev', ...extra];
+  // Once the pull requests are in dev there is nothing to merge: the router answers from delivery instead.
+  if (run.status === 'completed' && run.publications?.length) return delivery && mergedIntoDev(delivery) ? extra : ['merge_dev', ...extra];
   return extra;
 }
 

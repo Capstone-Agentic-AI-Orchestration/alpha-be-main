@@ -3,6 +3,8 @@ import type { OrchestrationSnapshot } from './orchestrationStateMachine.js';
 import type { WorkspaceContext } from './workspaceRegistry.js';
 import type { ChatBuildDecision } from './chatBuildDecision.js';
 import { reasonForPerson } from './domainRefusal.js';
+import { mergedIntoDev, type DeliveryRecord } from './orchestrationDelivery.js';
+import { alreadyMergedReply } from './orchestrationChatMerge.js';
 
 /**
  * What the Orchestrator can do about a build from the project chat.
@@ -75,6 +77,13 @@ export interface ChatActionDeps {
   cancel(input: { workspaceId: string; runId: string; expectedRevision: number; actorId: string; reason: string }): Promise<OrchestrationSnapshot>;
   requestChanges(input: { context: WorkspaceContext; projectId: string; runId: string; expectedRunRevision: number; feedback: string }): Promise<OrchestrationSnapshot>;
   merge(input: { context: WorkspaceContext; projectId: string; threadId: string; messageId: string }): Promise<string>;
+  /** The saved delivery of this conversation's latest build, read without asking GitHub. */
+  delivery?(projectId: string, threadId: string): DeliveryRecord | undefined;
+  /**
+   * The Orchestrator's own words for a merge request about a build already in dev, from only the
+   * message and the saved delivery. Undefined, or a failure, sends the fixed sentence (facts) instead.
+   */
+  explainDelivery?(input: { message: string; delivery: DeliveryRecord; facts: string }): Promise<string | undefined>;
   /**
    * An isolated second look (no tools, repository, attachments or history) that must agree the
    * message asks for this action. Text planted in a file the main turn read cannot pass it.
@@ -131,6 +140,11 @@ async function hasConsent(input: ChatActionInput, deps: ChatActionDeps): Promise
 /** Run one chat action after its own checks. Never throws: every outcome is something to say. */
 export async function runChatAction(input: ChatActionInput, deps: ChatActionDeps): Promise<ChatActionOutcome> {
   try {
+    // Already in dev: whether this was a request or a remark, there is nothing to merge, so answer from delivery.
+    if (input.route === 'merge_dev') {
+      const delivery = deps.delivery?.(input.projectId, input.threadId);
+      if (delivery && mergedIntoDev(delivery)) return reply(await explainMerged(input, deps, delivery));
+    }
     // Every action changes a build, so every one needs the person's own typed words, confirmed in isolation.
     if (!await hasConsent(input, deps)) return askForConsent(input, deps);
     switch (input.route) {
@@ -168,6 +182,17 @@ function personReason(error: unknown): string {
 
 function isOutcome(value: OrchestrationSnapshot | ChatActionOutcome): value is ChatActionOutcome {
   return 'kind' in value;
+}
+
+/** The Orchestrator's answer about a build already in dev, or the fixed sentence when it cannot give one. */
+async function explainMerged(input: ChatActionInput, deps: ChatActionDeps, delivery: DeliveryRecord): Promise<string> {
+  const facts = alreadyMergedReply(delivery);
+  if (!deps.explainDelivery || input.hasAttachments) return facts;
+  try {
+    return await deps.explainDelivery({ message: input.message, delivery, facts }) ?? facts;
+  } catch {
+    return facts;
+  }
 }
 
 function askForConsent(input: ChatActionInput, deps: ChatActionDeps): ChatActionOutcome {
