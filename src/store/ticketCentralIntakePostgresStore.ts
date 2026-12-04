@@ -398,9 +398,9 @@ export class PostgresTicketCentralIntakeStore implements TicketCentralIntakeStor
           [input.workspaceId,existing.client_user_id]);
         const grantRow = grant.rows[0];
         if (grantRow?.status !== 'active' || grantRow.revoked_at != null) return 'client_access_unavailable';
-        // Client activation provisions an active grant in disabled mode until a
-        // PM accepts a proposal or otherwise enables the client's ticket access.
-        // Acceptance is that explicit PM decision, so promote only this safe
+        // A grant left in disabled mode has not been approved yet (invitation
+        // redemption enables it; older grants may still be disabled). Accepting
+        // a proposal is an explicit PM decision, so promote only this safe
         // disabled state. Suspended, revoked, and maintenance grants remain
         // unavailable and must be changed through their own access controls.
         if (grantRow.write_mode === 'disabled') {
