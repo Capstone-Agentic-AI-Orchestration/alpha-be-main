@@ -24,6 +24,8 @@ export const uatResultSchema = z.object({
   if (value.status === 'failed' && !value.reproduction) ctx.addIssue({ code: 'custom', message: 'Add reproduction steps.', path: ['reproduction'] });
 });
 export const uatSubmitSchema = z.object({ operationId: uatId, expectedVersion: z.number().int().nonnegative() }).strict();
+/** The client approves the shared preview for release, signing with their full name. */
+export const uatReleaseApprovalSchema = z.object({ operationId: uatId, fullName: text(200).min(2), consent: z.literal(true) }).strict();
 export type UatItemInput = z.infer<typeof uatItemSchema>;
 export type UatResult = Omit<z.infer<typeof uatResultSchema>, 'operationId' | 'expectedVersion'>;
 export interface UatBuildPart {

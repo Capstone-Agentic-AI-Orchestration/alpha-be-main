@@ -393,6 +393,17 @@ export function createTicketClientApiRouter(
       return res.json(await app.uploadEvidence({workspaceId:req.params.workspaceId,projectId:req.params.projectId},subject,req.params.roundId,req.params.itemId,
         {operationId:metadata.operationId,filename:metadata.filename,contentType:metadata.contentType},req.body));
     }));
+    // Approving the shared preview for release: what production promotion checks for a project with a client.
+    router.get(path+'/release-approval',route(async(req,res)=>{
+      if(!available(res))return;
+      const subject=await authenticate(req,res,false);if(!subject)return;
+      return res.json(await app.releaseApproval({workspaceId:req.params.workspaceId,projectId:req.params.projectId},subject,{}));
+    }));
+    router.post(path+'/release-approval',route(async(req,res)=>{
+      if(!available(res)||!allowedWriteOrigin(req,res))return;
+      const subject=await authenticate(req,res,true);if(!subject)return;
+      return res.json(await app.approveRelease({workspaceId:req.params.workspaceId,projectId:req.params.projectId},subject,req.body));
+    }));
     for(const [method,suffix] of [['get','/rounds'],['get','/rounds/:roundId'],['put','/rounds/:roundId/items/:itemId/result'],
       ['post','/rounds/:roundId/submit'],['get','/operations/:operationId'],['get','/rounds/:roundId/evidence/:evidenceId/content']] as const) {
       router[method](path+suffix,route(async(req,res)=>{
