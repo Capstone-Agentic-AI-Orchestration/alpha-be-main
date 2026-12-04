@@ -19,7 +19,7 @@ import { alreadyMergedReply } from './orchestrationChatMerge.js';
  */
 export const CHAT_ACTION_ROUTES = [
   'start_plan', 'revise_plan', 'replace_plan', 'cancel_plan', 'restore_plan',
-  'publish', 'retry_publication', 'request_changes', 'merge_dev', 'set_aside_blocking_plan'
+  'publish', 'retry_publication', 'request_changes', 'merge_dev', 'deliver_uat', 'set_aside_blocking_plan'
 ] as const;
 export type ChatActionRoute = typeof CHAT_ACTION_ROUTES[number];
 
@@ -28,7 +28,7 @@ export function isChatActionRoute(route: string): route is ChatActionRoute {
 }
 
 /** Actions that change code or reach GitHub: the main turn must also quote the person's whole message. */
-const NEEDS_CONSENT = new Set<ChatActionRoute>(['start_plan', 'publish', 'retry_publication', 'request_changes', 'merge_dev']);
+const NEEDS_CONSENT = new Set<ChatActionRoute>(['start_plan', 'publish', 'retry_publication', 'request_changes', 'merge_dev', 'deliver_uat']);
 
 /** A plan set aside from the chat (replaced or cancelled) is kept and can be restored. */
 export const SET_ASIDE_REASON = 'Set aside from the project chat. It can be restored.';
@@ -77,6 +77,8 @@ export interface ChatActionDeps {
   cancel(input: { workspaceId: string; runId: string; expectedRevision: number; actorId: string; reason: string }): Promise<OrchestrationSnapshot>;
   requestChanges(input: { context: WorkspaceContext; projectId: string; runId: string; expectedRunRevision: number; feedback: string }): Promise<OrchestrationSnapshot>;
   merge(input: { context: WorkspaceContext; projectId: string; threadId: string; messageId: string }): Promise<string>;
+  /** Promote the build to UAT through delivery, as the Delivery panel's Deliver to UAT automatically does. */
+  deliverUat(input: { context: WorkspaceContext; projectId: string; threadId: string; messageId: string }): Promise<string>;
   /** The saved delivery of this conversation's latest build, read without asking GitHub. */
   delivery?(projectId: string, threadId: string): DeliveryRecord | undefined;
   /**
@@ -158,6 +160,7 @@ export async function runChatAction(input: ChatActionInput, deps: ChatActionDeps
       case 'restore_plan': return await restorePlan(input, deps);
       case 'set_aside_blocking_plan': return await setAsideBlockingPlan(input, deps);
       case 'merge_dev': return reply(await deps.merge({ context: input.context, projectId: input.projectId, threadId: input.threadId, messageId: input.messageId }));
+      case 'deliver_uat': return reply(await deps.deliverUat({ context: input.context, projectId: input.projectId, threadId: input.threadId, messageId: input.messageId }));
     }
   } catch (error) {
     return reply(`I couldn't do that: ${personReason(error)}`);
@@ -205,6 +208,7 @@ function askForConsent(input: ChatActionInput, deps: ChatActionDeps): ChatAction
     case 'retry_publication': return reply('Publishing stopped. Tell me to retry it when you want to.');
     case 'request_changes': return reply('Tell me what should change in the finished work, and I\'ll send it back to the specialists.');
     case 'merge_dev': return reply('Tell me to merge the pull request into dev when you want it merged.');
+    case 'deliver_uat': return reply('Tell me to promote the build to UAT when you want it delivered there.');
     case 'revise_plan': return reply('Tell me how the plan should change, and I\'ll revise it.');
     case 'replace_plan': return reply('Tell me what the new plan should cover, and I\'ll set this one aside and plan it instead.');
     case 'cancel_plan': return reply('Tell me if you want the waiting plan dropped. It can be restored later.');

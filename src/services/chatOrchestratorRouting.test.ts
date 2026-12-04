@@ -852,7 +852,9 @@ describe('the Orchestrator decides about a build waiting in the chat', () => {
       repositories: [{ repository: 'acme/fe', prNumber: 1, devHead: 'abc', checks: [{ name: 'CI', state: 'passed' }], requiredChecks: ['CI'] }] } as any);
     cliReply = { content: 'Yes. Both are in dev, and dev CI passed.' };
     await send(chatService, 'are all already merged', { projectId: 'project-1' });
-    expect(systemPrompts[0]).toContain('"allowedRoutes":[]');
+    // Nothing to merge any more; promotion to UAT is the action left.
+    expect(systemPrompts[0]).toContain('"allowedRoutes":["deliver_uat"]');
+    expect(systemPrompts[0]).toContain('"automaticDelivery":"off"');
     expect(systemPrompts[0]).toContain('"stage":"uat_prepare"');
     expect(systemPrompts[0]).toContain('"mergedIntoDev":true');
     expect(systemPrompts[0]).toContain('"checks":{"passed":1,"running":0,"failed":0}');

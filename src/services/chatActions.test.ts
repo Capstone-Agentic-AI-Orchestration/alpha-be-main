@@ -22,6 +22,7 @@ function deps(pending: any[] = [snapshot('awaiting_plan_approval')], over: Parti
     cancel: vi.fn(async () => snapshot('cancelled')),
     requestChanges: vi.fn(async () => snapshot('executing')),
     merge: vi.fn(async () => 'Merged acme/fe pull request #1 into dev.'),
+    deliverUat: vi.fn(async () => 'Delivery to UAT is on for fe.'),
     confirmConsent: vi.fn(async () => true),
     ...over
   };
@@ -255,7 +256,7 @@ describe('chat actions check their own rules', () => {
     const merged = { stage: 'uat_prepare', reason: 'Dev CI passed. Delivery can prepare the dev → uat promotion PRs.',
       repositories: [{ repository: 'acme/fe', prNumber: 1, devHead: 'abc' }] } as any;
     const facts = 'fe pull request #1 is already merged into dev. Dev CI passed. Delivery can prepare the dev → uat promotion PRs. ' +
-      "To promote it to UAT, use Deliver to UAT automatically in the project's Delivery panel.";
+      "To promote it to UAT, ask me here, or use Deliver to UAT automatically in the project's Delivery panel.";
 
     it('lets the Orchestrator answer in its own words, from the message and delivery only, and merges nothing', async () => {
       const explainDelivery = vi.fn(async () => 'Both are already in dev and dev CI passed. Use Deliver to UAT in the Delivery panel next.');
@@ -281,6 +282,14 @@ describe('chat actions check their own rules', () => {
   it('accepts only a short plain answer from the delivery turn', () => {
     expect(acceptDeliveryReply('  Both are in dev.  ')).toBe('Both are in dev.');
     for (const content of ['', '   ', 'x'.repeat(1_201), 'Done.\nALPHA_ROUTE {"route":"merge_dev"}', '{"reply":"hi"}']) expect(acceptDeliveryReply(content)).toBeUndefined();
+  });
+
+  it('promotes to UAT on the whole message, through delivery', async () => {
+    const value = deps([]);
+    expect(await run('deliver_uat', 'merge to uat', { evidence: 'merge' }, value)).toEqual({ kind: 'reply', message: expect.stringContaining('Tell me to promote') });
+    expect(value.deliverUat).not.toHaveBeenCalled();
+    expect(await run('deliver_uat', 'merge to uat', { evidence: 'merge to uat' }, value)).toEqual({ kind: 'reply', message: 'Delivery to UAT is on for fe.' });
+    expect(value.deliverUat).toHaveBeenCalledWith({ context, projectId: 'project-1', threadId: 'thread-1', messageId: 'msg-1' });
   });
 
   it('says what is waiting when the action does not fit the build\'s state', async () => {

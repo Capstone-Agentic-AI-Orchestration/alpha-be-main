@@ -44,13 +44,28 @@ export function mergedIntoDev(record: Pick<DeliveryRecord, 'repositories'>): boo
 /** The saved delivery as the chat Orchestrator reads it: where it stands, without commits, links or history. */
 export interface ChatDeliveryStatus {
   stage: DeliveryStage; reason: string; mergedIntoDev: boolean;
+  /** off, into dev only (granted by approving the build), through to UAT, or paused by a person. */
+  automaticDelivery: 'off' | 'dev' | 'uat' | 'paused';
   repositories: Array<{ repository: string; pullRequest: number; mergedIntoDev: boolean; promotedToUat: boolean;
     checks: { passed: number; running: number; failed: number } }>;
 }
 
+function automaticDelivery(record: DeliveryRecord): ChatDeliveryStatus['automaticDelivery'] {
+  const grant = record.authorization;
+  if (!grant) return 'off';
+  if (grant.paused) return 'paused';
+  return grant.scope === 'dev' ? 'dev' : 'uat';
+}
+
+/** Whether "promote it to UAT" from chat has something to start: not in UAT yet, and not already on its way. */
+export function canDeliverToUat(record: DeliveryRecord | undefined): boolean {
+  if (!record) return true;
+  return !['uat_ready', 'superseded'].includes(record.stage) && automaticDelivery(record) !== 'uat';
+}
+
 export function chatDeliveryStatus(record: DeliveryRecord): ChatDeliveryStatus {
   return {
-    stage: record.stage, reason: record.reason.slice(0, 600), mergedIntoDev: mergedIntoDev(record),
+    stage: record.stage, reason: record.reason.slice(0, 600), mergedIntoDev: mergedIntoDev(record), automaticDelivery: automaticDelivery(record),
     repositories: record.repositories.map(repo => {
       const checks = repo.checks ?? [];
       return {
