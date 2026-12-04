@@ -153,4 +153,36 @@ describe('PM notices for client stage actions', () => {
     expect((await notices.list('workspace-a', pm)).some(item => item.id === round)).toBe(false);
     await expect(notices.markRead('workspace-a', pm, round)).rejects.toMatchObject({ status: 404 });
   });
+
+  /** Ana approves the shared UAT build: the approval is a UAT round and event, not a stage event. */
+  async function releaseApproval(id: string, minutesAgo: number) {
+    await db.query(`insert into alpha_private.client_uat_rounds(workspace_id,project_id,client_user_id,id,number,title,build,build_key,created_by)
+      values ('workspace-a','project-a','client-ana',$1,(select coalesce(max(number),0)+1 from alpha_private.client_uat_rounds),
+        'Approved for release','{"frontend":{"branch":"uat"}}'::jsonb,'key','client-ana')`, [`round-${id}`]);
+    await db.query(`insert into alpha_private.client_uat_events(workspace_id,project_id,client_user_id,round_id,id,actor_kind,actor_id,action,
+        operation_id,fingerprint,receipt,created_at)
+      values ('workspace-a','project-a','client-ana',$2,$1,'client','client-ana','release_approved',$1,'f','{}'::jsonb,now() - make_interval(mins => $3))`,
+    [id, `round-${id}`, minutesAgo]);
+    return `release-approval:${id}`;
+  }
+
+  it('tells the PM when a client approves the shared build for release, among the stage actions', async () => {
+    await anaProject();
+    const round = await stageEvent('client', 'round_submitted', { number: 1 });
+    const approved = await releaseApproval('uat-ev-1', 1);
+    const items = (await notices.list('workspace-a', pm)).filter(item => item.kind !== 'client_account_created');
+    expect(items.map(item => [item.id, item.kind, item.clientName, 'projectName' in item ? item.projectName : null])).toEqual([
+      [approved, 'client_release_approved', 'Ana Cruz', 'Booking Site'],
+      [round, 'client_stage_action', 'Ana Cruz', 'Booking Site'],
+    ]);
+    await notices.archive('workspace-a', pm, approved);
+    expect((await notices.list('workspace-a', pm)).find(item => item.id === approved)).toMatchObject({ read: true, archived: true });
+  });
+
+  it('drops release approvals on a project the client can no longer see', async () => {
+    await anaProject();
+    const approved = await releaseApproval('uat-ev-2', 1);
+    await db.query(`update alpha_private.tickets set project_client_visible=false where id='t-ana-1'`);
+    expect((await notices.list('workspace-a', pm)).some(item => item.id === approved)).toBe(false);
+  });
 });

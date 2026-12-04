@@ -39,6 +39,10 @@ async function startApi(options: { role?: string; canSeeProject?: boolean; promo
     productionReadiness: async (_ws: string, projectId: string, repo: string) => {
       calls.push(`readiness ${projectId} ${repo}`);
       return options.readiness ?? { state: 'approved', repository: repo, sha: 'a'.repeat(40), round: 1, submittedAt: 't' };
+    },
+    clearForProduction: async (readiness: { repository: string; sha: string }) => {
+      calls.push(`clear ${readiness.repository} ${readiness.sha.slice(0, 7)}`);
+      return { enforced: true };
     }
   }));
   vi.doMock('../store/stores.js', () => ({
@@ -87,6 +91,10 @@ async function startApi(options: { role?: string; canSeeProject?: boolean; promo
       promote: async (repo: string, from: string, to: string) => {
         calls.push(`promote ${repo} ${from}->${to}`);
         return options.promoteAnswer ?? { status: 'opened', url: 'u', number: 1, commits: 1 };
+      },
+      publishToProduction: async (repo: string, sha: string) => {
+        calls.push(`publish ${repo} ${sha.slice(0, 7)}`);
+        return { status: 'published', url: 'u', number: 1, sha };
       }
     };
   });
@@ -319,7 +327,8 @@ describe('promotion', () => {
     const res = await call(app, 'POST', '/api/projects/p1/repos/acme/shop-be/promote', { from: 'uat', to: 'main' });
 
     expect(res).toEqual({ status: 200, body: { status: 'existing', url: 'u', number: 4,
-      readiness: { state: 'approved', repository: 'acme/shop-be', sha: 'a'.repeat(40), round: 1, submittedAt: 't' } } });
+      readiness: { state: 'approved', repository: 'acme/shop-be', sha: 'a'.repeat(40), round: 1, submittedAt: 't' },
+      enforcement: { enforced: true } } });
   });
 
   it('refuses production until the client passes UAT for the commit on uat, and opens nothing', async () => {
@@ -332,13 +341,13 @@ describe('promotion', () => {
     expect(calls).toEqual(['readiness p1 acme/shop-fe']);
   });
 
-  it('opens production for a project manager once the client passed UAT', async () => {
+  it('opens production for a project manager once the client passed UAT, marking the approved commit first', async () => {
     const { app, calls } = await startApi({ role: 'pm' });
 
     const res = await call(app, 'POST', '/api/projects/p1/repos/acme/shop-fe/promote', { from: 'uat', to: 'main' });
 
     expect(res.status).toBe(201);
-    expect(calls).toEqual(['readiness p1 acme/shop-fe', 'promote acme/shop-fe uat->main']);
+    expect(calls).toEqual(['readiness p1 acme/shop-fe', 'clear acme/shop-fe aaaaaaa', 'promote acme/shop-fe uat->main']);
   });
 
   it('does not check client UAT for a dev -> uat promotion', async () => {
@@ -356,6 +365,35 @@ describe('promotion', () => {
     const res = await call(pm.app, 'GET', '/api/projects/p1/repos/acme/shop-fe/production-readiness');
     expect(res.status).toBe(200);
     expect(res.body.state).toBe('approved');
+  });
+});
+
+describe('publishing to production', () => {
+  it('is for project managers and admins only', async () => {
+    const { app, calls } = await startApi({ role: 'dev' });
+
+    expect((await call(app, 'POST', '/api/projects/p1/repos/acme/shop-fe/publish')).status).toBe(403);
+    expect(calls).toEqual([]);
+  });
+
+  it('refuses until the client approves the commit on uat, and neither marks nor merges anything', async () => {
+    const readiness = { state: 'not_approved', repository: 'acme/shop-fe', sha: 'a'.repeat(40), reason: 'The client has not passed UAT.' };
+    const { app, calls } = await startApi({ role: 'pm', readiness });
+
+    const res = await call(app, 'POST', '/api/projects/p1/repos/acme/shop-fe/publish');
+
+    expect(res).toEqual({ status: 409, body: { error: 'The client has not passed UAT.', readiness } });
+    expect(calls).toEqual(['readiness p1 acme/shop-fe']);
+  });
+
+  it('marks the approved commit, then merges exactly that commit', async () => {
+    const { app, calls } = await startApi({ role: 'pm' });
+
+    const res = await call(app, 'POST', '/api/projects/p1/repos/acme/shop-fe/publish');
+
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ status: 'published', number: 1, sha: 'a'.repeat(40), enforcement: { enforced: true } });
+    expect(calls).toEqual(['readiness p1 acme/shop-fe', 'clear acme/shop-fe aaaaaaa', 'publish acme/shop-fe aaaaaaa']);
   });
 });
 

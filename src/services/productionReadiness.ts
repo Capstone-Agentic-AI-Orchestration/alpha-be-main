@@ -3,6 +3,7 @@ import { sameRepository } from '../utils/repositoryName.js';
 import { database, type Sql } from '../store/database.js';
 import { cloudRequest } from './cloudWorkspaces.js';
 import { githubApi, type GitHubApi } from './githubApi.js';
+import { RELEASE_CLEARANCE_CHECK, requireClearanceOnMain, type ReleaseEnforcement } from './githubRepoProvisioning.js';
 import { RepoWorkspaceError } from './githubRepoWorkspace.js';
 
 /**
@@ -24,6 +25,9 @@ export type ProductionReadiness =
   | { state: 'approved'; repository: string; sha: string; round: number; submittedAt: string }
   | { state: 'no_client'; repository: string; sha: string; reason: string }
   | { state: 'not_approved'; repository: string; sha: string; reason: string; round?: number; outcome?: string };
+
+/** Readiness that lets the commit on `uat` go to production. */
+export type ClearedReadiness = Exclude<ProductionReadiness, { state: 'not_approved' }>;
 
 interface BuildPart {
   repository?: string;
@@ -138,4 +142,25 @@ export async function productionReadiness(
     throw new RepoWorkspaceError(`Could not confirm the client's UAT approval with Alpha cloud${detail}. Production promotion was not opened.`, 503);
   }
   return answer.body;
+}
+
+/**
+ * Mark the cleared `uat` commit on GitHub, as the person releasing it, and have
+ * GitHub require that mark on `main` (see requireClearanceOnMain).
+ *
+ * The client approves in Alpha and has no GitHub account, so the mark is made
+ * here, when a project manager takes the build to production. It belongs to
+ * exactly this commit: anything that reaches `uat` afterwards has no mark, and
+ * GitHub holds it back from `main` until the client approves that build too.
+ */
+export async function clearForProduction(readiness: ClearedReadiness, api: GitHubApi = githubApi()): Promise<ReleaseEnforcement> {
+  const description = readiness.state === 'approved'
+    ? `The client approved this build for release (UAT round ${readiness.round}).`
+    : 'No client has access to this project: released on the project manager\'s decision.';
+  await api.post(`/repos/${readiness.repository}/statuses/${readiness.sha}`, {
+    state: 'success',
+    context: RELEASE_CLEARANCE_CHECK,
+    description
+  });
+  return requireClearanceOnMain(readiness.repository, api);
 }

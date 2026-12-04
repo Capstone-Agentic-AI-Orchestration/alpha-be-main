@@ -11,7 +11,8 @@ import {
   getTree,
   listBranches,
   listPullRequests,
-  promote
+  promote,
+  publishToProduction
 } from './githubRepoWorkspace.js';
 
 type Call = { method: string; path: string; body?: any };
@@ -242,5 +243,51 @@ describe('promotion', () => {
     expect(post.body.body).toContain('- fix: tax (sha1abc)');
     // Compared the right way round: what dev has that uat does not.
     expect(calls.find(call => call.path.includes('/compare/'))!.path).toBe('/repos/acme/shop/compare/uat...dev');
+  });
+});
+
+describe('publishing to production', () => {
+  const sha = 'a'.repeat(40);
+  const openPromotion = [{ number: 7, html_url: 'https://github.com/acme/shop/pull/7' }];
+
+  it('merges the uat -> main pull request only at the cleared commit, keeping uat history', async () => {
+    const { api, calls } = fakeGitHub(call => (call.method === 'PUT' ? { merged: true } : openPromotion));
+
+    expect(await publishToProduction('acme/shop', sha, api)).toEqual({
+      status: 'published', url: 'https://github.com/acme/shop/pull/7', number: 7, sha
+    });
+    expect(calls.at(-1)).toEqual({ method: 'PUT', path: '/repos/acme/shop/pulls/7/merge', body: { sha, merge_method: 'merge' } });
+  });
+
+  it('leaves the pull request open when uat moved on after the approval', async () => {
+    const { api } = fakeGitHub(call => {
+      if (call.method === 'PUT') throw new GitHubApiError('GitHub 409 on PUT /repos/acme/shop/pulls/7/merge: Head branch was modified.', 409);
+      return openPromotion;
+    });
+
+    expect(await publishToProduction('acme/shop', sha, api)).toEqual({
+      status: 'merge_blocked', url: 'https://github.com/acme/shop/pull/7', number: 7,
+      reason: 'uat changed after the client approved it. Share the new build with the client and publish once they approve it.'
+    });
+  });
+
+  it("passes on GitHub's reason when it will not merge yet", async () => {
+    const { api } = fakeGitHub(call => {
+      if (call.method === 'PUT') {
+        throw new GitHubApiError('GitHub 405 on PUT /repos/acme/shop/pulls/7/merge: Required status check "lint" is expected.', 405);
+      }
+      return openPromotion;
+    });
+
+    expect(await publishToProduction('acme/shop', sha, api)).toMatchObject({
+      status: 'merge_blocked', reason: 'GitHub would not merge it: Required status check "lint" is expected.'
+    });
+  });
+
+  it('merges nothing when main already has everything on uat', async () => {
+    const { api, calls } = fakeGitHub(call => (call.path.includes('/compare/') ? comparison(0) : []));
+
+    expect(await publishToProduction('acme/shop', sha, api)).toEqual({ status: 'nothing_to_promote' });
+    expect(calls.some(call => call.method === 'PUT')).toBe(false);
   });
 });
