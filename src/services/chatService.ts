@@ -1531,6 +1531,9 @@ export class ChatService extends EventEmitter {
         const latest = sqliteService.getLatestOrchestrationSnapshot(projectId, threadId);
         return latest ? sqliteService.getOrchestrationDelivery(latest.run.id) : undefined;
       }),
+      explainDelivery: async explain => (await import('./chatDeliveryReply.js')).explainDeliveryInIsolation({
+        workspaceId, threadId, runId: `chat-delivery-${randomUUID()}`, cwd: chatScratchFolder(threadId, 'Alpha'), ...explain
+      }),
       blockingPlan: threadId => runWithWorkspace(workspaceId, () => this.blockingPlanFor(threadId, routing.context.userId)),
       can: (role, capability) => workspaceRegistry.can(role, capability as Parameters<typeof workspaceRegistry.can>[1]),
       orchestrationEnabled: ALPHA_ORCHESTRATION_ENABLED,

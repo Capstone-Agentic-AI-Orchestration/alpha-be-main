@@ -80,6 +80,11 @@ export interface ChatActionDeps {
   /** The saved delivery of this conversation's latest build, read without asking GitHub. */
   delivery?(projectId: string, threadId: string): DeliveryRecord | undefined;
   /**
+   * The Orchestrator's own words for a merge request about a build already in dev, from only the
+   * message and the saved delivery. Undefined, or a failure, sends the fixed sentence (facts) instead.
+   */
+  explainDelivery?(input: { message: string; delivery: DeliveryRecord; facts: string }): Promise<string | undefined>;
+  /**
    * An isolated second look (no tools, repository, attachments or history) that must agree the
    * message asks for this action. Text planted in a file the main turn read cannot pass it.
    */
@@ -135,6 +140,11 @@ async function hasConsent(input: ChatActionInput, deps: ChatActionDeps): Promise
 /** Run one chat action after its own checks. Never throws: every outcome is something to say. */
 export async function runChatAction(input: ChatActionInput, deps: ChatActionDeps): Promise<ChatActionOutcome> {
   try {
+    // Already in dev: whether this was a request or a remark, there is nothing to merge, so answer from delivery.
+    if (input.route === 'merge_dev') {
+      const delivery = deps.delivery?.(input.projectId, input.threadId);
+      if (delivery && mergedIntoDev(delivery)) return reply(await explainMerged(input, deps, delivery));
+    }
     // Every action changes a build, so every one needs the person's own typed words, confirmed in isolation.
     if (!await hasConsent(input, deps)) return askForConsent(input, deps);
     switch (input.route) {
@@ -174,6 +184,17 @@ function isOutcome(value: OrchestrationSnapshot | ChatActionOutcome): value is C
   return 'kind' in value;
 }
 
+/** The Orchestrator's answer about a build already in dev, or the fixed sentence when it cannot give one. */
+async function explainMerged(input: ChatActionInput, deps: ChatActionDeps, delivery: DeliveryRecord): Promise<string> {
+  const facts = alreadyMergedReply(delivery);
+  if (!deps.explainDelivery || input.hasAttachments) return facts;
+  try {
+    return await deps.explainDelivery({ message: input.message, delivery, facts }) ?? facts;
+  } catch {
+    return facts;
+  }
+}
+
 function askForConsent(input: ChatActionInput, deps: ChatActionDeps): ChatActionOutcome {
   const plan = deps.pending(input.projectId, input.threadId).find(item => item.run.status === 'awaiting_plan_approval');
   switch (input.route) {
@@ -183,11 +204,7 @@ function askForConsent(input: ChatActionInput, deps: ChatActionDeps): ChatAction
     case 'publish': return reply('The reviewed changes are ready. Tell me to push them and open the pull request when you want that.');
     case 'retry_publication': return reply('Publishing stopped. Tell me to retry it when you want to.');
     case 'request_changes': return reply('Tell me what should change in the finished work, and I\'ll send it back to the specialists.');
-    case 'merge_dev': {
-      // A remark such as "they are already merged" is not a merge request: answer it from delivery.
-      const delivery = deps.delivery?.(input.projectId, input.threadId);
-      return reply(delivery && mergedIntoDev(delivery) ? alreadyMergedReply(delivery) : 'Tell me to merge the pull request into dev when you want it merged.');
-    }
+    case 'merge_dev': return reply('Tell me to merge the pull request into dev when you want it merged.');
     case 'revise_plan': return reply('Tell me how the plan should change, and I\'ll revise it.');
     case 'replace_plan': return reply('Tell me what the new plan should cover, and I\'ll set this one aside and plan it instead.');
     case 'cancel_plan': return reply('Tell me if you want the waiting plan dropped. It can be restored later.');

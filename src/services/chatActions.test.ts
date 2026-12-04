@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { parseConsentCheck } from './chatConsentCheck.js';
+import { acceptDeliveryReply } from './chatDeliveryReply.js';
 import { quotedConsent, runChatAction, SET_ASIDE_REASON, type ChatActionDeps, type ChatActionInput, type ChatActionRoute } from './chatActions.js';
 
 const context = { workspaceId: 'ws', userId: 'user-1', role: 'dev', access: {} } as any;
@@ -248,6 +249,38 @@ describe('chat actions check their own rules', () => {
     expect(await run('merge_dev', 'are all already merged', { evidence: 'are all already merged' }, value)).toEqual({ kind: 'reply',
       message: 'fe pull request #1 is already merged into dev. Waiting for CI on the merged dev commits. The build card shows the result when CI finishes.' });
     expect(value.merge).not.toHaveBeenCalled();
+  });
+
+  describe('once the pull requests are in dev', () => {
+    const merged = { stage: 'uat_prepare', reason: 'Dev CI passed. Delivery can prepare the dev → uat promotion PRs.',
+      repositories: [{ repository: 'acme/fe', prNumber: 1, devHead: 'abc' }] } as any;
+    const facts = 'fe pull request #1 is already merged into dev. Dev CI passed. Delivery can prepare the dev → uat promotion PRs. ' +
+      "To promote it to UAT, use Deliver to UAT automatically in the project's Delivery panel.";
+
+    it('lets the Orchestrator answer in its own words, from the message and delivery only, and merges nothing', async () => {
+      const explainDelivery = vi.fn(async () => 'Both are already in dev and dev CI passed. Use Deliver to UAT in the Delivery panel next.');
+      const value = deps([], { delivery: () => merged, explainDelivery });
+      expect(await run('merge_dev', 'merge all of the commits to dev then merge dev to uat', { evidence: 'merge all of the commits to dev then merge dev to uat' }, value))
+        .toEqual({ kind: 'reply', message: 'Both are already in dev and dev CI passed. Use Deliver to UAT in the Delivery panel next.' });
+      expect(explainDelivery).toHaveBeenCalledWith({ message: 'merge all of the commits to dev then merge dev to uat', delivery: merged, facts });
+      expect(value.merge).not.toHaveBeenCalled();
+    });
+
+    it('says the fixed sentence when the Orchestrator cannot answer, or the message carried files', async () => {
+      for (const explainDelivery of [vi.fn(async () => undefined), vi.fn(async () => { throw new Error('runtime down'); })]) {
+        expect(await run('merge_dev', 'merge it', { evidence: 'merge it' }, deps([], { delivery: () => merged, explainDelivery })))
+          .toEqual({ kind: 'reply', message: facts });
+      }
+      const explainDelivery = vi.fn(async () => 'model words');
+      expect(await run('merge_dev', 'merge it', { evidence: 'merge it', hasAttachments: true }, deps([], { delivery: () => merged, explainDelivery })))
+        .toEqual({ kind: 'reply', message: facts });
+      expect(explainDelivery).not.toHaveBeenCalled();
+    });
+  });
+
+  it('accepts only a short plain answer from the delivery turn', () => {
+    expect(acceptDeliveryReply('  Both are in dev.  ')).toBe('Both are in dev.');
+    for (const content of ['', '   ', 'x'.repeat(1_201), 'Done.\nALPHA_ROUTE {"route":"merge_dev"}', '{"reply":"hi"}']) expect(acceptDeliveryReply(content)).toBeUndefined();
   });
 
   it('says what is waiting when the action does not fit the build\'s state', async () => {
