@@ -88,6 +88,8 @@ function fakeVercelClient(overrides: Partial<Record<string, any>> = {}) {
   const projects = new Map<string, any>();
   const envVars = new Map<string, any[]>();
   const domains = new Map<string, any[]>();
+  /** Custom domains whose DNS the client has pointed at Vercel. */
+  const dnsPointed = new Set<string>();
   const deployments: any[] = [];
   const deleted: string[] = [];
   let nextId = 1;
@@ -111,6 +113,17 @@ function fakeVercelClient(overrides: Partial<Record<string, any>> = {}) {
       return true;
     }),
     listDomains: vi.fn(async (projectId: string) => domains.get(projectId) ?? []),
+    addProjectDomain: vi.fn(async (projectId: string, name: string, redirect?: string) => {
+      const domain = { name, apexName: name.replace(/^www\./, ''), redirect: redirect ?? null, verified: true };
+      domains.set(projectId, [...(domains.get(projectId) ?? []), domain]);
+      return domain;
+    }),
+    removeProjectDomain: vi.fn(async (projectId: string, name: string) => {
+      domains.set(projectId, (domains.get(projectId) ?? []).filter(domain => domain.name !== name));
+    }),
+    getProjectDomain: vi.fn(async (projectId: string, name: string) => (domains.get(projectId) ?? []).find(d => d.name === name) ?? null),
+    verifyProjectDomain: vi.fn(async () => null),
+    domainConfig: vi.fn(async (_projectId: string, name: string) => ({ misconfigured: !dnsPointed.has(name) })),
     productionDomain: vi.fn(async (projectId: string) => {
       const project = [...projects.values()].find(p => p.id === projectId);
       return project ? `${project.name}.vercel.app` : null;
@@ -129,7 +142,7 @@ function fakeVercelClient(overrides: Partial<Record<string, any>> = {}) {
     ...overrides
   };
 
-  return { client, projects, envVars, domains, deployments, deleted };
+  return { client, projects, envVars, domains, dnsPointed, deployments, deleted };
 }
 
 const HOSTING_KEYS = ['RENDER_API_KEY', 'VERCEL_TOKEN', 'RENDER_OWNER_ID', 'VERCEL_TEAM_ID', 'RENDER_REGION'] as const;
@@ -926,5 +939,140 @@ describe('a monorepo: a frontend and a backend hosted from one repository', () =
       'Render service shop-api', 'Render service shop-api-uat', 'Vercel project shop-web'
     ]));
     expect(teardown.failed).toEqual([]);
+  });
+});
+
+describe('custom domains', () => {
+  const FRONTEND = { repo: 'acme/shop-fe', stackHint: 'react', partnerHint: 'acme/shop-be' };
+
+  /** A hosted frontend (Vercel project shop-fe) paired with a hosted backend (Render services shop-be*). */
+  async function hostedPair() {
+    const render = fakeRenderClient();
+    render.services.set('shop-be', { id: 'srv-1', name: 'shop-be', serviceDetails: { url: 'shop-be.onrender.com' }, dashboardUrl: 'd' });
+    render.services.set('shop-be-uat', { id: 'srv-2', name: 'shop-be-uat', serviceDetails: { url: 'shop-be-uat.onrender.com' }, dashboardUrl: 'd' });
+    const vercel = fakeVercelClient();
+    vercel.projects.set('shop-fe', { id: 'proj-1', name: 'shop-fe', link: { org: 'acme', repo: 'shop-fe' } });
+    const loaded = await load({ env: BOTH_ENV, render, vercel });
+    return { ...loaded, render, vercel };
+  }
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('connects a bare domain with a www that forwards to it, and shows the records to add', async () => {
+    const { service, vercel } = await hostedPair();
+
+    const view = await service.addCustomDomain(FRONTEND, 'https://ClientShop.com/', { login: 'pm' });
+
+    expect(vercel.client.addProjectDomain).toHaveBeenCalledWith('proj-1', 'clientshop.com');
+    expect(vercel.client.addProjectDomain).toHaveBeenCalledWith('proj-1', 'www.clientshop.com', 'clientshop.com');
+    expect(view.domains).toEqual([
+      {
+        name: 'clientshop.com',
+        redirectsTo: null,
+        state: 'waiting_dns',
+        records: [{ type: 'A', host: '@', value: '76.76.21.21', purpose: 'routing' }]
+      },
+      {
+        name: 'www.clientshop.com',
+        redirectsTo: 'clientshop.com',
+        state: 'waiting_dns',
+        records: [{ type: 'CNAME', host: 'www', value: 'cname.vercel-dns.com', purpose: 'routing' }]
+      }
+    ]);
+  });
+
+  it('adding the same domain again changes nothing', async () => {
+    const { service, vercel } = await hostedPair();
+    await service.addCustomDomain(FRONTEND, 'clientshop.com', { login: 'pm' });
+
+    await service.addCustomDomain(FRONTEND, 'clientshop.com', { login: 'pm' });
+
+    expect(vercel.client.addProjectDomain).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps a domain that does not reach Vercel yet out of the backend’s CORS', async () => {
+    const { service, vercel, render } = await hostedPair();
+    vercel.domains.set('proj-1', [{ name: 'clientshop.com', apexName: 'clientshop.com', verified: true }]);
+
+    await service.refreshCustomDomains(FRONTEND);
+
+    expect(render.envVars.get('srv-1')?.CORS_ORIGINS).toBe('https://shop-fe.vercel.app');
+    const status = await service.getHostingStatus(FRONTEND);
+    expect(status.environments.find(env => env.branch === 'main')?.url).toBe('https://shop-fe.vercel.app');
+  });
+
+  it('makes a live domain production’s address and adds it to the backend’s CORS, once', async () => {
+    const { service, vercel, render } = await hostedPair();
+    vercel.domains.set('proj-1', [{ name: 'clientshop.com', apexName: 'clientshop.com', verified: true }]);
+    vercel.dnsPointed.add('clientshop.com');
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(null, { status: 200 })));
+
+    const view = await service.refreshCustomDomains(FRONTEND);
+
+    expect(view.domains[0].state).toBe('live');
+    expect(view.partnerWiring).toEqual({ ok: true });
+    expect(render.envVars.get('srv-1')).toMatchObject({
+      CORS_ORIGINS: 'https://clientshop.com,https://shop-fe.vercel.app',
+      FRONTEND_URL: 'https://clientshop.com'
+    });
+    const status = await service.getHostingStatus(FRONTEND);
+    expect(status.environments.find(env => env.branch === 'main')?.url).toBe('https://clientshop.com');
+
+    const deploys = render.deploysTriggered.length;
+    await service.refreshCustomDomains(FRONTEND);
+    expect(render.deploysTriggered).toHaveLength(deploys);
+  });
+
+  it('says the certificate is pending while the domain points at Vercel but HTTPS does not answer', async () => {
+    const { service, vercel } = await hostedPair();
+    vercel.domains.set('proj-1', [{ name: 'clientshop.com', apexName: 'clientshop.com', verified: true }]);
+    vercel.dnsPointed.add('clientshop.com');
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      throw new TypeError('certificate not yet issued');
+    }));
+
+    const view = await service.getCustomDomains(FRONTEND);
+
+    expect(view.domains[0].state).toBe('issuing_certificate');
+  });
+
+  it('removes a domain with its forwarding www, returns their records, and takes it out of the CORS', async () => {
+    const { service, vercel, render } = await hostedPair();
+    vercel.domains.set('proj-1', [
+      { name: 'clientshop.com', apexName: 'clientshop.com', verified: true },
+      { name: 'www.clientshop.com', apexName: 'clientshop.com', redirect: 'clientshop.com', verified: true }
+    ]);
+    render.envVars.set('srv-1', { CORS_ORIGINS: 'https://clientshop.com,https://shop-fe.vercel.app' });
+
+    const view = await service.removeCustomDomain(FRONTEND, 'clientshop.com', { login: 'pm' });
+
+    expect(vercel.domains.get('proj-1')).toEqual([]);
+    expect(view.domains).toEqual([]);
+    expect(view.removed?.map(domain => domain.name)).toEqual(['clientshop.com', 'www.clientshop.com']);
+    expect(render.envVars.get('srv-1')?.CORS_ORIGINS).toBe('https://shop-fe.vercel.app');
+  });
+
+  it('refuses a backend, a hosting address, and a frontend with no hosting yet', async () => {
+    const { service } = await hostedPair();
+
+    await expect(service.addCustomDomain({ repo: 'acme/shop-be', stackHint: 'nodejs' }, 'clientshop.com', { login: 'pm' }))
+      .rejects.toThrow('frontends hosted on Vercel');
+    await expect(service.addCustomDomain(FRONTEND, 'shop-fe.vercel.app', { login: 'pm' })).rejects.toThrow('hosting address');
+    await expect(service.addCustomDomain({ repo: 'acme/new-fe', stackHint: 'react' }, 'clientshop.com', { login: 'pm' }))
+      .rejects.toThrow('Set up hosting');
+  });
+
+  it('names the client domains a teardown leaves pointing at Vercel', async () => {
+    const { service, vercel } = await hostedPair();
+    vercel.domains.set('proj-1', [
+      { name: 'shop-fe-uat.vercel.app', gitBranch: 'uat' },
+      { name: 'clientshop.com', apexName: 'clientshop.com', verified: true }
+    ]);
+
+    const teardown = await service.tearDownHosting('acme/shop-fe');
+
+    expect(teardown.customDomains).toEqual(['clientshop.com']);
   });
 });

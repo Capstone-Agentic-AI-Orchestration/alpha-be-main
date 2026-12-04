@@ -3,7 +3,8 @@ import type { Server } from 'node:http';
 import type { Project } from '../models/index.js';
 import { database } from '../store/database.js';
 import { projectStore } from '../store/stores.js';
-import { getHostingStatus, renderClient, vercelClient } from './hosting/hostingService.js';
+import { getHostingStatus, renderClient, syncBackendOrigins, vercelClient } from './hosting/hostingService.js';
+import { isCustomDomain, readCustomDomains } from './hosting/customDomains.js';
 import { hostedName, hostedTargetsFor } from './monorepoApps.js';
 import { parseRepoRef } from './githubIssueMapping.js';
 import { logError, logInfo } from '../utils/logger.js';
@@ -91,9 +92,15 @@ async function discoverWorkspace(workspaceId: string, projects: Project[]): Prom
         const [domains, productionDomain] = await Promise.all([
           client.listDomains(vercelProject.id), client.productionDomain(vercelProject.id)
         ]);
+        // A client's domain is watched once it serves the site. Until the client's DNS
+        // reaches Vercel it is not down, only not live yet, and a forwarding www is
+        // covered by the domain it forwards to.
+        const customDomains = await readCustomDomains(client, vercelProject.id, domains);
+        const notServing = new Set(customDomains.filter(domain => domain.state !== 'live' || domain.redirectsTo).map(domain => domain.name));
         const allDomains = [...domains.map(domain => ({ name: domain.name, branch: domain.gitBranch ?? null }))];
         if (productionDomain && !allDomains.some(domain => domain.name === productionDomain)) allDomains.push({ name: productionDomain, branch: null });
         for (const domain of allDomains) {
+          if (notServing.has(domain.name)) continue;
           const mapped = domain.branch == null ? 'production' : domain.branch === 'uat' ? 'staging' : null;
           if (!mapped) continue;
           const url = httpsUrl(domain.name);
@@ -102,6 +109,14 @@ async function discoverWorkspace(workspaceId: string, projects: Project[]): Prom
           await upsertTarget({ id, workspace_id: workspaceId, project_id: project.id, repository, environment: mapped,
             kind: 'domain', provider: 'vercel', url, check_path: '/' }, targetPercent);
           discovered.add(id);
+        }
+        // A domain that went live (or was removed) since the last pass changes which
+        // addresses the paired backend must accept; nobody has to be looking at it.
+        if (domains.some(isCustomDomain)) {
+          const wiring = await syncBackendOrigins({
+            repo: repository, project, ...(target.stack ? { stackHint: target.stack } : {}), ...(target.app ? { app: target.app } : {})
+          });
+          if (wiring && !wiring.ok) logError(`Operations could not update the backend CORS for ${repository}:`, wiring.error);
         }
       }
       } catch (error) {

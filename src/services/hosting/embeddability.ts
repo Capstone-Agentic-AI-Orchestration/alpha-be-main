@@ -22,8 +22,9 @@ export interface EmbeddabilityVerdict {
  * The URLs reaching this probe come from provider metadata and from Vercel's
  * own deployments API, so they are not directly user-authored — but they are
  * still the one place in this flow where an outbound request target is derived
- * from stored data, so it stays on an allowlist. Custom domains get added here
- * only once they are verified.
+ * from stored data, so it stays on an allowlist. A client's custom domain joins
+ * it (`trustCustomHost`) only once Vercel says the domain points at Vercel and
+ * it serves HTTPS.
  */
 const PROBEABLE_HOST_SUFFIXES = ['.vercel.app', '.onrender.com'] as const;
 
@@ -48,6 +49,22 @@ const PROBE_TIMEOUT_MS = 4_000;
 const CACHE_TTL_MS = 5 * 60 * 1_000;
 /** Bounded so a project churning through preview URLs cannot grow this without limit. */
 const CACHE_MAX_ENTRIES = 500;
+
+/** Custom domains confirmed live on Vercel; exact hostnames, never suffixes. */
+const trustedCustomHosts = new Set<string>();
+
+/**
+ * Allow probing one custom domain, once `customDomains` has seen it live on
+ * Vercel. Held for the life of the process: a restart forgets them, and the
+ * next hosting status read confirms them again before any preview asks.
+ */
+export function trustCustomHost(host: string): void {
+  if (trustedCustomHosts.size >= CACHE_MAX_ENTRIES) {
+    const oldest = trustedCustomHosts.values().next();
+    if (!oldest.done) trustedCustomHosts.delete(oldest.value);
+  }
+  trustedCustomHosts.add(host.toLowerCase());
+}
 
 interface CacheEntry {
   verdict: EmbeddabilityVerdict;
@@ -97,7 +114,10 @@ export class UrlEmbeddabilityProbe {
     }
 
     const host = parsed.hostname.toLowerCase();
-    return PROBEABLE_HOST_SUFFIXES.some((suffix) => host.endsWith(suffix));
+    return (
+      PROBEABLE_HOST_SUFFIXES.some((suffix) => host.endsWith(suffix)) ||
+      trustedCustomHosts.has(host)
+    );
   }
 
   private async probe(url: string): Promise<EmbeddabilityVerdict> {
