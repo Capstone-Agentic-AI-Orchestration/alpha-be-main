@@ -26,6 +26,14 @@ import {
   type RenderServiceRecord
 } from './renderClient.js';
 import { createVercelClient, VercelApiError, type VercelClient, type VercelProject } from './vercelClient.js';
+import {
+  DomainRequestError,
+  isCustomDomain,
+  liveCustomOrigins,
+  normalizeDomain,
+  readCustomDomains,
+  type CustomDomainStatus
+} from './customDomains.js';
 
 /**
  * Automatic Render + Vercel hosting for repositories Alpha provisions.
@@ -394,10 +402,20 @@ interface BackendUrls {
 }
 
 interface FrontendUrls {
+  /** The address production is reached at: the client's own domain once it is live, otherwise `.vercel.app`. */
   production: string | null;
+  /**
+   * Every address production answers on -- live custom domains first, then
+   * `.vercel.app` -- which is what a backend's CORS has to allow. A custom
+   * domain joins only once it serves HTTPS, so the backend never trusts a
+   * domain that does not reach this site yet.
+   */
+  productionOrigins: string[];
   uat: string | null;
   dev: string | null;
 }
+
+const NO_FRONTEND_URLS: FrontendUrls = { production: null, productionOrigins: [], uat: null, dev: null };
 
 /**
  * `https://` on whatever a platform handed back, whether that was already a
@@ -435,7 +453,7 @@ function vercelBranchSlug(branch: string): string {
  * branch has never been deployed); status then reports `partial`.
  */
 async function stableFrontendUrls(client: VercelClient, projectId: string): Promise<FrontendUrls> {
-  const [production, domains] = await Promise.all([
+  const [vercelProduction, domains] = await Promise.all([
     client.productionDomain(projectId).catch(() => null),
     client.listDomains(projectId).catch(() => [])
   ]);
@@ -450,14 +468,17 @@ async function stableFrontendUrls(client: VercelClient, projectId: string): Prom
   };
 
   const [uat, dev] = await Promise.all([branchUrl('uat'), branchUrl('dev')]);
-  return { production: httpsUrl(production), uat, dev };
+  const customOrigins = await liveCustomOrigins(client, projectId, domains).catch(() => []);
+  const fallback = httpsUrl(vercelProduction);
+  const productionOrigins = fallback ? [...customOrigins, fallback] : customOrigins;
+  return { production: productionOrigins[0] ?? null, productionOrigins, uat, dev };
 }
 
 async function readPartnerFrontendUrls(target: HostingTarget): Promise<FrontendUrls> {
   const client = vercelClient();
-  if (!client) return { production: null, uat: null, dev: null };
+  if (!client) return NO_FRONTEND_URLS;
   const project = await client.findProjectByName(hostedNameFor(target));
-  if (!project) return { production: null, uat: null, dev: null };
+  if (!project) return NO_FRONTEND_URLS;
   return stableFrontendUrls(client, project.id);
 }
 
@@ -610,8 +631,8 @@ async function setUpBackend(
   // A partner whose platform cannot be read right now leaves these unwired,
   // not this repository unhosted -- the wiring step reports it.
   const partnerUrls = partner
-    ? await readPartnerFrontendUrls(partner).catch(() => ({ production: null, uat: null, dev: null }))
-    : { production: null, uat: null, dev: null };
+    ? await readPartnerFrontendUrls(partner).catch(() => NO_FRONTEND_URLS)
+    : NO_FRONTEND_URLS;
   const ownerId = await resolveRenderOwnerId(client);
   const environments = await ensureRenderProject(client, ownerId, name);
 
@@ -619,7 +640,7 @@ async function setUpBackend(
     const main = await findOrCreateRenderService(client, ownerId, names.main, repoUrl, 'main', '/health', environments.main, created, rootDir);
     const uat = await findOrCreateRenderService(client, ownerId, names.uat, repoUrl, 'uat', '/health', environments.uat, created, rootDir);
 
-    const corsForMain = partnerUrls.production ? [partnerUrls.production] : [];
+    const corsForMain = partnerUrls.productionOrigins;
     const corsForUat = [partnerUrls.uat, partnerUrls.dev].filter((v): v is string => Boolean(v));
 
     await setRenderEnvAndDeploy(client, main.id, {
@@ -938,8 +959,8 @@ async function allowFrontendOnBackend(backend: HostingTarget, own: HostingTarget
   const names = renderServiceNames(hostedNameFor(backend));
   const urls = await readPartnerFrontendUrls(own);
   const [main, uat] = await Promise.all([client.findServiceByName(names.main), client.findServiceByName(names.uat)]);
-  if (main && urls.production) {
-    await setRenderEnvAndDeploy(client, main.id, { CORS_ORIGINS: urls.production, FRONTEND_URL: urls.production });
+  if (main && urls.productionOrigins.length) {
+    await setRenderEnvAndDeploy(client, main.id, { CORS_ORIGINS: urls.productionOrigins.join(','), FRONTEND_URL: urls.productionOrigins[0] });
   }
   const uatOrigins = [urls.uat, urls.dev].filter((v): v is string => Boolean(v));
   if (uat && uatOrigins.length) {
@@ -1256,6 +1277,12 @@ export interface HostingTeardown {
   kept: string[];
   /** Could not be removed; the repository should not be deleted until these are. */
   failed: string[];
+  /**
+   * Client domains that were connected to a removed Vercel project. Their DNS
+   * still points at Vercel until the client deletes those records, and until
+   * then anyone on Vercel could attach the domain to their own project.
+   */
+  customDomains?: string[];
 }
 
 /** `https://github.com/<owner>/<name>` in any casing, with or without `.git`. */
@@ -1336,8 +1363,11 @@ export async function tearDownHosting(repo: string): Promise<HostingTeardown> {
         const project = await vercel.findProjectByName(projectName);
         if (!project) continue;
         if (project.link?.repo && linkedRepo(project).toLowerCase() === repo.toLowerCase()) {
+          const domains = await vercel.listDomains(project.id).catch(() => []);
+          const customDomains = domains.filter(isCustomDomain).map(domain => domain.name);
           await vercel.deleteProject(project.id);
           result.removed.push(`Vercel project ${projectName}`);
+          if (customDomains.length) result.customDomains = [...(result.customDomains ?? []), ...customDomains];
         } else {
           result.kept.push(`Vercel project ${projectName} (linked to ${project.link?.repo ? linkedRepo(project) : 'no repository'})`);
         }
@@ -1353,4 +1383,168 @@ export async function tearDownHosting(repo: string): Promise<HostingTeardown> {
       (result.failed.length ? `; failed [${result.failed.join(', ')}]` : '')
   );
   return result;
+}
+
+// ─── Custom domains ─────────────────────────────────────────────────────────
+
+/** A frontend's custom domains, and what a change to them did. */
+export interface CustomDomainsView {
+  repo: string;
+  app?: MonorepoAppId;
+  domains: CustomDomainStatus[];
+  /** After a change: whether the backend's CORS was brought in line with the live domains. */
+  partnerWiring?: PartnerWiring;
+  /** After a removal: what was detached, with the records the client should now delete. */
+  removed?: CustomDomainStatus[];
+  /** After adding: a problem with the `www` companion that did not stop the domain itself. */
+  warning?: string;
+}
+
+/** Who made a domain change, for the server log. */
+export interface DomainActor {
+  login: string;
+}
+
+/**
+ * The Vercel project of a frontend that is already hosted -- custom domains
+ * attach to that project, so there is nothing to attach them to before it.
+ */
+async function hostedFrontendProject(ctx: HostingContext): Promise<{ client: VercelClient; project: VercelProject }> {
+  const stack = resolveStack(ctx);
+  if (!stack) throw new DomainRequestError(unknownStackMessage(ctx));
+  if (platformForStack(stack) !== 'vercel') {
+    throw new DomainRequestError('Custom domains are for frontends hosted on Vercel, and this is a backend.');
+  }
+  const client = vercelClient();
+  if (!client) throw new DomainRequestError('Vercel is not configured on this server.');
+  const project = await client.findProjectByName(hostedNameFor(ctx));
+  if (!project) throw new DomainRequestError('Set up hosting for this frontend before connecting a domain.');
+  if (!project.link?.repo || linkedRepo(project).toLowerCase() !== ctx.repo.toLowerCase()) {
+    throw new DomainRequestError('The Vercel project with this name is linked to a different repository.');
+  }
+  return { client, project };
+}
+
+/** Vercel's refusal of a domain, said in terms of what to do about it. */
+function friendlyDomainError(err: unknown, name: string): Error {
+  if (!(err instanceof VercelApiError)) return err as Error;
+  const reason = err.message.replace(/^Vercel \d+:\s*/, '');
+  if (err.status === 409) {
+    return new DomainRequestError(`${name} is already connected to another Vercel project. Remove it there first. (${reason})`);
+  }
+  if (err.status === 400 || err.status === 403) return new DomainRequestError(`Vercel refused ${name}: ${reason}`);
+  return err;
+}
+
+function domainsView(ctx: HostingContext, domains: CustomDomainStatus[], extra: Partial<CustomDomainsView> = {}): CustomDomainsView {
+  return tagged({ repo: ctx.repo, domains, ...extra }, ctx.app);
+}
+
+/**
+ * Bring the paired backend's production CORS in line with every address the
+ * frontend answers on: a custom domain that just went live joins it, a
+ * removed one leaves it. Redeploys the backend only when the list actually
+ * changed, so calling this on every check costs two reads and nothing else.
+ * `undefined` when the frontend has no backend to update.
+ */
+export async function syncBackendOrigins(ctx: HostingContext): Promise<PartnerWiring | undefined> {
+  const backend = partnerTargetOf(ctx, await resolvePartner(ctx));
+  if (!backend) return undefined;
+  const client = renderClient();
+  if (!client) return { ok: false, error: 'Render is not configured on this server.' };
+  try {
+    const urls = await readPartnerFrontendUrls(ctx);
+    const main = await client.findServiceByName(renderServiceNames(hostedNameFor(backend)).main);
+    if (!main || !urls.productionOrigins.length) return { ok: true };
+    const wanted = urls.productionOrigins.join(',');
+    const current = (await client.listEnvVars(main.id)).find(v => v.key === 'CORS_ORIGINS')?.value;
+    if (current === wanted) return { ok: true };
+    await setRenderEnvAndDeploy(client, main.id, { CORS_ORIGINS: wanted, FRONTEND_URL: urls.productionOrigins[0] });
+    logInfo(`Backend ${hostedNameFor(backend)} now accepts ${wanted} (custom domains of ${hostedNameFor(ctx)} changed).`);
+    return { ok: true };
+  } catch (err) {
+    logError(`Could not update the CORS of ${hostedNameFor(backend)} for ${hostedNameFor(ctx)}:`, (err as Error).message);
+    return { ok: false, error: `Could not update ${backend.repo}: ${(err as Error).message}` };
+  }
+}
+
+/** Read-only: each custom domain's state and the DNS records it needs. */
+export async function getCustomDomains(ctx: HostingContext): Promise<CustomDomainsView> {
+  const { client, project } = await hostedFrontendProject(ctx);
+  return domainsView(ctx, await readCustomDomains(client, project.id, await client.listDomains(project.id)));
+}
+
+/**
+ * Check the domains again -- asking Vercel to look for ownership records
+ * anew -- and update the backend's CORS for any that went live or away.
+ */
+export async function refreshCustomDomains(ctx: HostingContext): Promise<CustomDomainsView> {
+  const { client, project } = await hostedFrontendProject(ctx);
+  const domains = await readCustomDomains(client, project.id, await client.listDomains(project.id), { recheckOwnership: true });
+  const partnerWiring = await syncBackendOrigins(ctx);
+  return domainsView(ctx, domains, partnerWiring ? { partnerWiring } : {});
+}
+
+/**
+ * Connect a client's domain to the frontend's production site. A bare domain
+ * (`clientshop.com`) also gets `www.clientshop.com`, forwarding to it, since
+ * people type both. Idempotent: a domain already on the project is kept.
+ *
+ * The backend's CORS is left alone here. The domain does not reach the site
+ * until the client changes their DNS, and it joins the CORS only once it does
+ * (`refreshCustomDomains`, or the Operations monitor's next pass).
+ */
+export async function addCustomDomain(ctx: HostingContext, input: unknown, actor: DomainActor): Promise<CustomDomainsView> {
+  const name = normalizeDomain(input);
+  const { client, project } = await hostedFrontendProject(ctx);
+  const existing = await client.listDomains(project.id);
+
+  let domain = existing.find(d => d.name === name);
+  if (!domain) {
+    try {
+      domain = await client.addProjectDomain(project.id, name);
+    } catch (err) {
+      throw friendlyDomainError(err, name);
+    }
+  }
+
+  let warning: string | undefined;
+  const www = `www.${name}`;
+  if ((domain.apexName ?? name) === name && !existing.some(d => d.name === www)) {
+    try {
+      await client.addProjectDomain(project.id, www, name);
+    } catch (err) {
+      warning = `${www} was not connected: ${friendlyDomainError(err, www).message}`;
+    }
+  }
+
+  logInfo(`Custom domain ${name} connected to ${hostedNameFor(ctx)} (${ctx.repo}) by ${actor.login}.`);
+  const domains = await readCustomDomains(client, project.id, await client.listDomains(project.id));
+  return domainsView(ctx, domains, warning ? { warning } : {});
+}
+
+/**
+ * Detach a domain -- and any domain forwarding to it, which would otherwise
+ * forward to nothing -- then take it out of the backend's CORS. The answer
+ * carries the records the client should delete: a domain whose DNS still
+ * points at Vercel can be claimed by anyone else's Vercel project.
+ */
+export async function removeCustomDomain(ctx: HostingContext, input: unknown, actor: DomainActor): Promise<CustomDomainsView> {
+  const name = normalizeDomain(input);
+  const { client, project } = await hostedFrontendProject(ctx);
+  const listed = await client.listDomains(project.id);
+  if (!listed.some(d => d.name === name && isCustomDomain(d))) {
+    throw new DomainRequestError(`${name} is not connected to this frontend.`);
+  }
+
+  const going = listed.filter(d => d.name === name || (isCustomDomain(d) && d.redirect === name));
+  const removed = await readCustomDomains(client, project.id, going);
+  for (const domain of going) {
+    await client.removeProjectDomain(project.id, domain.name);
+  }
+  logInfo(`Custom domain ${going.map(d => d.name).join(', ')} removed from ${hostedNameFor(ctx)} (${ctx.repo}) by ${actor.login}.`);
+
+  const partnerWiring = await syncBackendOrigins(ctx);
+  const domains = await readCustomDomains(client, project.id, await client.listDomains(project.id));
+  return domainsView(ctx, domains, { removed, ...(partnerWiring ? { partnerWiring } : {}) });
 }

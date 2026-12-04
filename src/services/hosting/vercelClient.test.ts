@@ -272,3 +272,36 @@ describe('reading logs', () => {
     expect(calls).toHaveLength(1);
   });
 });
+
+describe('custom domains', () => {
+  it('reports Vercel’s own production address even when a custom domain is listed first', async () => {
+    const { impl } = fakeFetch(() => ({ status: 200, body: { domains: [{ name: 'clientshop.com' }, { name: 'shop-fe.vercel.app' }] } }));
+
+    expect(await createVercelClient('token', '', impl).productionDomain('proj-1')).toBe('shop-fe.vercel.app');
+  });
+
+  it('adds a forwarding domain as a permanent redirect', async () => {
+    const { impl, calls } = fakeFetch(() => ({ status: 200, body: { name: 'www.clientshop.com' } }));
+
+    await createVercelClient('token', '', impl).addProjectDomain('proj-1', 'www.clientshop.com', 'clientshop.com');
+
+    expect(calls[0]).toMatchObject({
+      method: 'POST',
+      url: 'https://api.vercel.com/v10/projects/proj-1/domains',
+      body: { name: 'www.clientshop.com', redirect: 'clientshop.com', redirectStatusCode: 308 }
+    });
+  });
+
+  it('answers null while the ownership record is still missing', async () => {
+    const { impl } = fakeFetch(() => ({ status: 400, body: { error: { code: 'missing_txt_record', message: 'TXT record not found' } } }));
+
+    expect(await createVercelClient('token', '', impl).verifyProjectDomain('proj-1', 'clientshop.com')).toBeNull();
+  });
+
+  it('reads a domain’s DNS configuration for the project', async () => {
+    const { impl, calls } = fakeFetch(() => ({ status: 200, body: { misconfigured: false } }));
+
+    expect(await createVercelClient('token', 'team_1', impl).domainConfig('proj-1', 'clientshop.com')).toEqual({ misconfigured: false });
+    expect(calls[0].url).toBe('https://api.vercel.com/v6/domains/clientshop.com/config?projectIdOrName=proj-1&teamId=team_1');
+  });
+});

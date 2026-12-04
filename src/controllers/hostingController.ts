@@ -4,17 +4,23 @@ import { ALPHA_ORG, IS_CLOUD } from '../config/env.js';
 import { githubApi, GitHubApiError } from '../services/githubApi.js';
 import { reposForProject } from '../services/githubIssueMapping.js';
 import {
+  addCustomDomain,
   getHostingStatus,
   getBuildBranchPreview,
+  getCustomDomains,
   hostingHintsFor,
   platformForStack,
+  refreshCustomDomains,
+  removeCustomDomain,
   roleForStack,
   setUpHosting,
   tearDownHosting,
   unavailableHostingStatus,
+  type CustomDomainsView,
   type HostingContext,
   type HostingTeardown
 } from '../services/hosting/hostingService.js';
+import { DomainRequestError } from '../services/hosting/customDomains.js';
 import { normalizeProjectStack } from '../services/scaffoldBuilder.js';
 import { parseMonorepoApp, type MonorepoAppId } from '../services/monorepoApps.js';
 import { previewsFor } from '../services/hosting/hostingPreviews.js';
@@ -51,6 +57,10 @@ import { requireProjectWorkspace, requireWorkspaceCapability } from './workspace
  *
  * A monorepo hosts two apps, so its requests name one: `?app=web` or
  * `?app=api` (or `app` in a body). Removing hosting needs no app; it removes both.
+ *
+ * A frontend's custom domains (`/domains`) are read with `deployment.read`;
+ * connecting, checking and removing one is a production release decision,
+ * so it takes `project.promote` -- a project manager or an admin.
  */
 export const hostingRouter = Router();
 
@@ -132,6 +142,10 @@ function handle(fn: (req: Request, res: Response) => Promise<unknown>) {
         res.status(400).json({ error: err.message });
         return;
       }
+      if (err instanceof DomainRequestError) {
+        res.status(400).json({ error: err.message });
+        return;
+      }
       if (err instanceof GitHubApiError) {
         res.status([401, 403, 404].includes(err.status) ? err.status : 502).json({ error: err.message });
         return;
@@ -150,7 +164,7 @@ function hasBody(op: { method: string }): boolean {
 
 interface Operation {
   /** Appended to `/hosting/:owner/:name` and to `/projects/:id/repos/:owner/:name/hosting`. */
-  suffix: '' | '/previews' | '/branch-preview' | '/health' | '/logs' | '/env';
+  suffix: '' | '/previews' | '/branch-preview' | '/health' | '/logs' | '/env' | '/domains' | '/domains/refresh';
   method: 'get' | 'post' | 'put' | 'delete';
   access: Access;
   /** When the capability depends on the request (which environment a variable change is for). */
@@ -314,6 +328,46 @@ const OPERATIONS: Operation[] = [
     offline: () => {
       throw new EnvRequestError(NO_CLOUD);
     }
+  },
+  {
+    suffix: '/domains',
+    method: 'get',
+    access: 'read',
+    run: ctx => getCustomDomains(ctx),
+    offline: (repo): CustomDomainsView => ({ repo, domains: [] })
+  },
+  {
+    suffix: '/domains',
+    method: 'post',
+    access: 'write',
+    slow: true,
+    capability: () => 'project.promote',
+    run: (ctx, req) => addCustomDomain(ctx, req.body?.domain, actorOf(req)),
+    offline: () => {
+      throw new DomainRequestError(NO_CLOUD);
+    }
+  },
+  {
+    suffix: '/domains/refresh',
+    method: 'post',
+    access: 'write',
+    slow: true,
+    capability: () => 'project.promote',
+    run: ctx => refreshCustomDomains(ctx),
+    offline: () => {
+      throw new DomainRequestError(NO_CLOUD);
+    }
+  },
+  {
+    suffix: '/domains',
+    method: 'delete',
+    access: 'write',
+    slow: true,
+    capability: () => 'project.promote',
+    run: (ctx, req) => removeCustomDomain(ctx, text(req.query.domain), actorOf(req)),
+    offline: () => {
+      throw new DomainRequestError(NO_CLOUD);
+    }
   }
 ];
 
@@ -364,7 +418,7 @@ function appFrom(req: Request, op: Operation): MonorepoAppId | undefined {
 /** Query parameters an operation passes through unchanged: the branch, and a log query's filters and window. */
 function passThroughQuery(req: Request): Record<string, string> {
   const out: Record<string, string> = {};
-  for (const key of ['branch', 'environment', 'key', 'redeploy', 'app', ...LOG_QUERY_KEYS]) {
+  for (const key of ['branch', 'environment', 'key', 'redeploy', 'app', 'domain', ...LOG_QUERY_KEYS]) {
     const value = text(req.query[key]);
     if (value) out[key] = value;
   }

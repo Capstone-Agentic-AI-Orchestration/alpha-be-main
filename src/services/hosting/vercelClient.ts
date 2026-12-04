@@ -97,6 +97,30 @@ export interface VercelEnvVar {
 export interface VercelDomain {
   name: string;
   gitBranch?: string | null;
+  /** The registrable domain this one belongs to: `clientshop.com` for `www.clientshop.com`. */
+  apexName?: string;
+  /** Where this domain sends visitors instead of serving the site, when it is a redirect. */
+  redirect?: string | null;
+  /** Whether Vercel accepts that this project owns the domain. Says nothing about DNS -- see `domainConfig`. */
+  verified?: boolean;
+  /** The TXT records Vercel needs before `verified` turns true; absent once it is. */
+  verification?: VercelDomainChallenge[];
+}
+
+export interface VercelDomainChallenge {
+  type: string;
+  /** The full record name, e.g. `_vercel.clientshop.com`. */
+  domain: string;
+  value: string;
+  reason?: string;
+}
+
+/** The DNS values Vercel recommends for a domain, best first (`rank` 1). */
+export interface VercelDomainConfig {
+  /** `true` while the domain's DNS does not point at Vercel. */
+  misconfigured: boolean;
+  recommendedIPv4?: Array<{ rank: number; value: string[] }>;
+  recommendedCNAME?: Array<{ rank: number; value: string }>;
 }
 
 export interface VercelDeployment {
@@ -139,12 +163,31 @@ export interface VercelClient {
   addBranchDomain(projectId: string, domainName: string, gitBranch: string): Promise<boolean>;
   listDomains(projectId: string): Promise<VercelDomain[]>;
   /**
-   * The production domain, straight from Vercel rather than inferred by
-   * filtering the full domain list for "the one with no git branch" --
-   * Vercel assigns `<project>.vercel.app` to production automatically the
-   * moment the project is linked, and this is the endpoint that says so.
+   * Vercel's own production address, `<project>.vercel.app`, straight from
+   * Vercel rather than inferred by filtering the full domain list for "the
+   * one with no git branch" -- Vercel assigns it to production automatically
+   * the moment the project is linked, and this is the endpoint that says so.
+   * A client's custom domain is production too; it is passed over here, so
+   * this stays the address that works whatever the client's DNS is doing.
    */
   productionDomain(projectId: string): Promise<string | null>;
+  /**
+   * Attach a custom domain to the project's production deployments. With
+   * `redirect`, the domain sends visitors to that one instead (308).
+   */
+  addProjectDomain(projectId: string, name: string, redirect?: string): Promise<VercelDomain>;
+  /** `null` when the project has no such domain. */
+  getProjectDomain(projectId: string, name: string): Promise<VercelDomain | null>;
+  /**
+   * Ask Vercel to check the domain's TXT ownership record again. `null` when
+   * it is still not verified -- Vercel answers that with an error, which is
+   * the expected outcome while a client has not added the record yet.
+   */
+  verifyProjectDomain(projectId: string, name: string): Promise<VercelDomain | null>;
+  /** Detach a domain from the project. Already gone is not an error. */
+  removeProjectDomain(projectId: string, name: string): Promise<void>;
+  /** Whether the domain's DNS points at Vercel, and the records it recommends. */
+  domainConfig(projectId: string, name: string): Promise<VercelDomainConfig>;
   createDeployment(input: CreateDeploymentInput): Promise<{ id: string; url?: string }>;
   /**
    * The newest production deployment, or the newest one built from a branch.
@@ -338,7 +381,40 @@ export function createVercelClient(token: string, teamId: string, fetchImpl: typ
 
     async productionDomain(projectId: string) {
       const body = await call<{ domains: VercelDomain[] }>('GET', `/v9/projects/${projectId}/domains?production=true`);
-      return body?.domains?.[0]?.name ?? null;
+      const domains = body?.domains ?? [];
+      return (domains.find(domain => domain.name.endsWith('.vercel.app')) ?? domains[0])?.name ?? null;
+    },
+
+    async addProjectDomain(projectId: string, name: string, redirect?: string) {
+      return (await call<VercelDomain>('POST', `/v10/projects/${projectId}/domains`, {
+        name,
+        ...(redirect ? { redirect, redirectStatusCode: 308 } : {})
+      }))!;
+    },
+
+    async getProjectDomain(projectId: string, name: string) {
+      return call<VercelDomain>('GET', `/v9/projects/${projectId}/domains/${encodeURIComponent(name)}`, undefined, true);
+    },
+
+    async verifyProjectDomain(projectId: string, name: string) {
+      try {
+        return await call<VercelDomain>('POST', `/v9/projects/${projectId}/domains/${encodeURIComponent(name)}/verify`);
+      } catch (err) {
+        if (err instanceof VercelApiError && err.status === 400) return null;
+        throw err;
+      }
+    },
+
+    async removeProjectDomain(projectId: string, name: string) {
+      await call<void>('DELETE', `/v9/projects/${projectId}/domains/${encodeURIComponent(name)}`, undefined, true);
+    },
+
+    async domainConfig(projectId: string, name: string) {
+      const body = await call<VercelDomainConfig>(
+        'GET',
+        `/v6/domains/${encodeURIComponent(name)}/config?projectIdOrName=${encodeURIComponent(projectId)}`
+      );
+      return body ?? { misconfigured: true };
     },
 
     async createDeployment(input: CreateDeploymentInput) {

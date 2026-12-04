@@ -24,7 +24,8 @@ const project = {
 const CAN: Record<string, string[]> = {
   'deployment.read': ['dev', 'pm', 'admin'],
   'deployment.manage': ['admin'],
-  'deployment.env_preview': ['dev', 'admin']
+  'deployment.env_preview': ['dev', 'admin'],
+  'project.promote': ['pm', 'admin']
 };
 
 interface Options {
@@ -90,6 +91,22 @@ async function startApi(options: Options = {}) {
       setUpHosting: async (ctx: any) => {
         calls.push({ kind: 'setup', repo: ctx.repo, project: ctx.project?.id ?? null });
         return { state: 'ready' };
+      },
+      getCustomDomains: async (ctx: any) => {
+        calls.push({ kind: 'domains', repo: ctx.repo });
+        return { repo: ctx.repo, domains: [] };
+      },
+      addCustomDomain: async (ctx: any, domain: unknown, actor: any) => {
+        calls.push({ kind: 'domain_add', repo: ctx.repo, domain, actor: actor.login });
+        return { repo: ctx.repo, domains: [] };
+      },
+      refreshCustomDomains: async (ctx: any) => {
+        calls.push({ kind: 'domain_refresh', repo: ctx.repo });
+        return { repo: ctx.repo, domains: [] };
+      },
+      removeCustomDomain: async (ctx: any, domain: unknown, actor: any) => {
+        calls.push({ kind: 'domain_remove', repo: ctx.repo, domain, actor: actor.login });
+        return { repo: ctx.repo, domains: [], removed: [] };
       }
     };
   });
@@ -395,5 +412,39 @@ describe('hosting variables', () => {
       key: 'STRIPE_KEY',
       redeploy: 'false'
     });
+  });
+});
+
+describe('custom domains', () => {
+  it('lets a developer see a frontend’s domains but not change them', async () => {
+    const { app, calls } = await startApi({ cloud: true, role: 'dev' });
+
+    expect((await call(app, 'GET', `${projectRoute}/domains`)).status).toBe(200);
+    expect((await call(app, 'POST', `${projectRoute}/domains`, { domain: 'clientshop.com' })).status).toBe(403);
+    expect((await call(app, 'POST', `${projectRoute}/domains/refresh`)).status).toBe(403);
+    expect((await call(app, 'DELETE', `${projectRoute}/domains?domain=clientshop.com`)).status).toBe(403);
+    expect(calls.filter(c => c.kind.startsWith('domain_'))).toEqual([]);
+  });
+
+  it.each(['pm', 'admin'])('lets a %s connect, check and remove a domain, recorded as them', async role => {
+    const { app, calls } = await startApi({ cloud: true, role });
+
+    expect((await call(app, 'POST', `${projectRoute}/domains`, { domain: 'clientshop.com' })).status).toBe(200);
+    expect((await call(app, 'POST', `${projectRoute}/domains/refresh`)).status).toBe(200);
+    expect((await call(app, 'DELETE', `${projectRoute}/domains?domain=clientshop.com`)).status).toBe(200);
+    expect(calls.filter(c => c.kind.startsWith('domain_'))).toEqual([
+      { kind: 'domain_add', repo: `${ORG}/shop-fe`, domain: 'clientshop.com', actor: 'signed-in-person' },
+      { kind: 'domain_refresh', repo: `${ORG}/shop-fe` },
+      { kind: 'domain_remove', repo: `${ORG}/shop-fe`, domain: 'clientshop.com', actor: 'signed-in-person' }
+    ]);
+  });
+
+  it('on a desktop, forwards a removal with the domain in the query', async () => {
+    const { app, calls } = await startApi({ role: 'pm' });
+
+    await call(app, 'DELETE', `${projectRoute}/domains?domain=clientshop.com`);
+
+    expect(calls[0]).toMatchObject({ kind: 'cloud', method: 'DELETE' });
+    expect(new URL(`http://x${calls[0].path as string}`).searchParams.get('domain')).toBe('clientshop.com');
   });
 });
