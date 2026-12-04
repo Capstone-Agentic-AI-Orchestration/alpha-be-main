@@ -115,8 +115,15 @@ export async function loadStandardPolicyHistory(sql: Sql): Promise<StandardPolic
   }));
 }
 
-export async function loadReportData(sql: Sql, workspaceIds: readonly string[], projects: ReportData['projects']): Promise<ReportData> {
+/**
+ * Everything the report reads for the workspaces in scope. `excluded` holds the projects an admin left out of the
+ * Operations Center (test and demo projects): their requests, checks, outages, releases, ratings, test rounds and tasks are not counted.
+ */
+export async function loadReportData(sql: Sql, workspaceIds: readonly string[], projects: ReportData['projects'],
+  excluded: ReadonlySet<string> = new Set()): Promise<ReportData> {
   const scope = [workspaceIds];
+  const withoutExcluded = [workspaceIds, [...excluded]];
+  const counted = (row: { project_id?: string | null }) => !row.project_id || !excluded.has(row.project_id);
   const [tickets, events, policies, policyHistory, settings, probes, incidents, deployments, ratings, uat, revisions, delivery, targets, improvements, stages, tasks] = await Promise.all([
     sql.query<any>(TICKET_ROWS_SQL, scope),
     sql.query<any>(`select ticket_id,status,action_owner,occurred_at from alpha_private.ops_ticket_sla_events
@@ -131,16 +138,16 @@ export async function loadReportData(sql: Sql, workspaceIds: readonly string[], 
     sql.query<any>(`select t.project_id,i.started_at,i.resolved_at from alpha_private.ops_incidents i
       join alpha_private.ops_monitored_targets t on t.id=i.target_id and t.workspace_id=i.workspace_id
       where i.workspace_id=any($1::text[]) and t.environment='production' and i.started_at >= now()-interval '90 days'`, scope),
-    sql.query<any>(`select status,started_at,finished_at from alpha_private.ops_deployments
+    sql.query<any>(`select project_id,status,started_at,finished_at from alpha_private.ops_deployments
       where workspace_id=any($1::text[]) and environment='production' and started_at >= now()-interval '90 days'`, scope),
     sql.query<any>(`select project_id,final_rating,final_accepted_at from alpha_private.client_project_stages
       where workspace_id=any($1::text[]) and final_rating is not null and final_accepted_at is not null`, scope),
     sql.query<any>(`select project_id,number,outcome,reviewed_at from alpha_private.client_uat_rounds
       where workspace_id=any($1::text[]) and number=1 and outcome is not null`, scope),
     sql.query<any>(`select count(*)::int as counted from alpha_private.client_project_revision_rounds
-      where workspace_id=any($1::text[]) and status='classified' and counts`, scope),
+      where workspace_id=any($1::text[]) and status='classified' and counts and not (project_id = any($2::text[]))`, withoutExcluded),
     sql.query<any>(`select count(*)::int as projects from alpha_private.client_project_stages
-      where workspace_id=any($1::text[]) and stage in ('development','completed')`, scope),
+      where workspace_id=any($1::text[]) and stage in ('development','completed') and not (project_id = any($2::text[]))`, withoutExcluded),
     sql.query<any>('select kpi,target_value from alpha_private.ops_org_kpi_targets'),
     sql.query<any>(`select * from alpha_private.ops_improvements where workspace_id is null or workspace_id=any($1::text[])
       order by created_at desc`, scope),
@@ -158,16 +165,16 @@ export async function loadReportData(sql: Sql, workspaceIds: readonly string[], 
   }
   return {
     projects, slas, policies, policyHistory,
-    tickets: tickets.rows.map(row => ticketInput(row, eventsById.get(row.id) ?? [])),
-    probes: probes.rows.map(row => ({ projectId: row.project_id, start: iso(row.day)!, total: Number(row.total), ok: Number(row.ok) })),
-    incidents: incidents.rows.map(row => ({ projectId: row.project_id, startedAt: iso(row.started_at)!, resolvedAt: iso(row.resolved_at) })),
-    deployments: deployments.rows.map(row => ({ status: String(row.status), startedAt: iso(row.started_at)!, finishedAt: iso(row.finished_at) })),
-    ratings: ratings.rows.map(row => ({ projectId: row.project_id, rating: Number(row.final_rating), ratedAt: iso(row.final_accepted_at)! })),
-    uatRounds: uat.rows.map(row => ({ projectId: row.project_id, number: Number(row.number), outcome: row.outcome, reviewedAt: iso(row.reviewed_at) })),
+    tickets: tickets.rows.filter(counted).map(row => ticketInput(row, eventsById.get(row.id) ?? [])),
+    probes: probes.rows.filter(counted).map(row => ({ projectId: row.project_id, start: iso(row.day)!, total: Number(row.total), ok: Number(row.ok) })),
+    incidents: incidents.rows.filter(counted).map(row => ({ projectId: row.project_id, startedAt: iso(row.started_at)!, resolvedAt: iso(row.resolved_at) })),
+    deployments: deployments.rows.filter(counted).map(row => ({ status: String(row.status), startedAt: iso(row.started_at)!, finishedAt: iso(row.finished_at) })),
+    ratings: ratings.rows.filter(counted).map(row => ({ projectId: row.project_id, rating: Number(row.final_rating), ratedAt: iso(row.final_accepted_at)! })),
+    uatRounds: uat.rows.filter(counted).map(row => ({ projectId: row.project_id, number: Number(row.number), outcome: row.outcome, reviewedAt: iso(row.reviewed_at) })),
     countedRevisionRounds: Number(revisions.rows[0]?.counted ?? 0),
     projectsInDelivery: Number(delivery.rows[0]?.projects ?? 0),
-    tasks: tasks.rows.map(row => ({ projectId: row.project_id, dueDate: row.due_date ?? null, status: String(row.status), completedAt: iso(row.completed_at) })),
-    stages: new Map(stages.rows.map(row => [row.project_id as string, row.stage as ProjectStage])),
+    tasks: tasks.rows.filter(counted).map(row => ({ projectId: row.project_id, dueDate: row.due_date ?? null, status: String(row.status), completedAt: iso(row.completed_at) })),
+    stages: new Map(stages.rows.filter(counted).map(row => [row.project_id as string, row.stage as ProjectStage])),
     workspaceAvailabilityTarget: Number(settings.rows[0]?.production_availability_target ?? 99.9),
     targets: new Map(targets.rows.map(row => [row.kpi as KpiId, Number(row.target_value)])),
     improvements: improvements.rows.map(improvementRow),

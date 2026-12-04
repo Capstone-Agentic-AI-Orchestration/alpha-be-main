@@ -116,6 +116,18 @@ describe('service level report', () => {
     expect((await loadReportData(sqlFor(pg), ['ws2'], [])).tickets.map(item => item.id)).toEqual(['t9']);
   });
 
+  it('leaves out the projects an admin excluded from the Operations Center', async () => {
+    // The table the exclusions are saved in, from its migration.
+    await pg.exec(`insert into alpha_private.ops_excluded_projects(workspace_id,project_id,excluded_by) values ('ws','p2','admin')`);
+    const excluded = await pg.query<{ project_id: string }>(`select project_id from alpha_private.ops_excluded_projects where workspace_id='ws'`);
+    const data = await loadReportData(sqlFor(pg), ['ws'], [projects[0]], new Set(excluded.rows.map(row => row.project_id)));
+    // Blog's open request (t3) is not counted; Shop's requests and tasks are.
+    expect(data.tickets.map(item => item.id).sort()).toEqual(['t1', 't2']);
+    expect(data.tasks.map(task => task.projectId)).toEqual(['p1', 'p1', 'p1']);
+    expect(buildServiceLevelReport(data, NOW).kpis.find(item => item.id === 'sla_breaches')!.value).toBe(2);
+    await pg.exec(`delete from alpha_private.ops_excluded_projects`);
+  });
+
   it('shows no breach or at-risk count until a request has a target', async () => {
     const data = await loadReportData(sqlFor(pg), ['ws'], projects);
     const unmeasured = { ...data, tickets: data.tickets.map(item => ({ ...item, priority: 'none' })), slas: [] };
