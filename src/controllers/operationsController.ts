@@ -13,6 +13,7 @@ import {
 } from '../services/serviceLevelReport.js';
 import { isKpiId, KPI_BY_ID, measureTickets, priorityLockReason, type KpiId } from '../services/serviceLevelMetrics.js';
 import { loadWorkspaceSlas } from '../services/projectSla.js';
+import { hostedTargetsFor, MONOREPO_APPS, type MonorepoAppId } from '../services/monorepoApps.js';
 
 /**
  * The Operations Center API. Every route covers the workspaces the caller
@@ -72,6 +73,11 @@ const reportProjects = (projects: Awaited<ReturnType<typeof scopeProjects>>): Re
   workspaceId: project.workspaceId, workspaceName: project.workspaceName,
 }));
 
+/** The frontend app of a monorepo repository (`web`); null for a repository that is one app. */
+function frontendApp(project: Awaited<ReturnType<typeof scopeProjects>>[number] | undefined, repository: string): MonorepoAppId | null {
+  return hostedTargetsFor(project, repository).find(target => target.app && MONOREPO_APPS[target.app].role === 'frontend')?.app ?? null;
+}
+
 operationsRouter.get('/operations', route(async (req: Request, res: Response) => {
   const scope = await access(req, res);
   if (!scope) return;
@@ -116,6 +122,7 @@ async function snapshot(scope: OperationsScope, userId: string, history: boolean
     ticketEventsById.set(row.ticket_id, events);
   }
   const projectNames = new Map(projects.map(project => [project.id, project.name]));
+  const projectsByKey = new Map(projects.map(project => [`${project.workspaceId}|${project.id}`, project]));
   const rowsById = new Map(ticketRows.rows.map(row => [row.id as string, row]));
   const [standard, standardHistory] = await Promise.all([loadStandardPolicies(sql), loadStandardPolicyHistory(sql)]);
   // Each ticket is measured against the targets in force when it started: its project's contract SLA, or the organisation standard then.
@@ -149,7 +156,10 @@ async function snapshot(scope: OperationsScope, userId: string, history: boolean
   const probeTargets = targets.rows.map(row => {
     const count = Number(row.sample_count);
     return {
-      id: row.id, projectId: row.project_id, projectName: row.project_name, workspaceName: names.get(row.workspace_id) ?? null,
+      id: row.id, projectId: row.project_id, projectName: row.project_name,
+      workspaceId: row.workspace_id, workspaceName: names.get(row.workspace_id) ?? null,
+      // Which app of a monorepo a Vercel site is, so its custom domains can be managed from here.
+      ...(row.provider === 'vercel' ? { app: frontendApp(projectsByKey.get(`${row.workspace_id}|${row.project_id}`), row.repository) } : {}),
       repository: row.repository, environment: row.environment, kind: row.kind, provider: row.provider, url: row.url, checkPath: row.check_path,
       targetPercent: row.availability_target == null ? null : Number(row.availability_target),
       lastCheckedAt: asIso(row.last_checked_at), coverageStart: asIso(row.coverage_start),
