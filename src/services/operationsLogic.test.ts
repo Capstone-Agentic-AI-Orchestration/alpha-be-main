@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { workspaceRegistry } from './workspaceRegistry.js';
-import { availabilityPercent, availabilityPercentFromCounts, incidentTransition, isDeploymentInImportWindow, monitoredProjects } from './operationsLogic.js';
+import { availabilityPercent, availabilityPercentFromCounts, incidentTransition, isDeploymentInImportWindow, isProbeDue, monitoredProjects } from './operationsLogic.js';
 
 describe('Operations Center access and probe calculations', () => {
   it('grants operations read and write only to workspace admins', () => {
@@ -34,6 +34,17 @@ describe('Operations Center access and probe calculations', () => {
     expect(isDeploymentInImportWindow(now - 30 * 24 * 60 * 60_000, now)).toBe(true);
     expect(isDeploymentInImportWindow(now - 31 * 24 * 60 * 60_000, now)).toBe(false);
     expect(isDeploymentInImportWindow(now + 60_000, now)).toBe(false);
+  });
+
+  it('checks live sites every minute and UAT client previews every 5 minutes', () => {
+    const now = Date.parse('2026-12-04T12:00:00Z');
+    const minutesAgo = (minutes: number) => new Date(now - minutes * 60_000).toISOString();
+    expect(isProbeDue('production', minutesAgo(1), now)).toBe(true);
+    expect(isProbeDue('staging', null, now)).toBe(true);
+    expect(isProbeDue('staging', minutesAgo(2), now)).toBe(false);
+    // A tick that lands a few seconds early still counts the 5 minutes as passed.
+    expect(isProbeDue('staging', new Date(now - 4 * 60_000 - 50_000).toISOString(), now)).toBe(true);
+    expect(isProbeDue('staging', minutesAgo(5), now)).toBe(true);
   });
 });
 

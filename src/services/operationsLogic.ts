@@ -25,6 +25,18 @@ export function isDeploymentInImportWindow(value: string | number | Date, now = 
   return Number.isFinite(timestamp) && timestamp <= now && timestamp >= now - windowMs;
 }
 
+/** How often each environment is checked: live sites every minute, UAT client previews every 5 minutes. */
+export const PROBE_EVERY_MS: Record<'production' | 'staging', number> = { production: 60_000, staging: 5 * 60_000 };
+/** The monitor ticks about once a minute; a check due a few seconds early still runs on this tick rather than a minute late. */
+const TICK_TOLERANCE_MS = 30_000;
+
+/** Whether a target is due for a health check on this tick, from when it was last checked. */
+export function isProbeDue(environment: 'production' | 'staging', lastCheckedAt: string | Date | null, now = Date.now()): boolean {
+  if (environment === 'production' || lastCheckedAt === null) return true;
+  const last = new Date(lastCheckedAt).getTime();
+  return !Number.isFinite(last) || now - last >= PROBE_EVERY_MS[environment] - TICK_TOLERANCE_MS;
+}
+
 /**
  * The projects the Operations monitor discovers hosting for: every project with
  * a GitHub repository. A project's own `status` is not a reliable signal — the

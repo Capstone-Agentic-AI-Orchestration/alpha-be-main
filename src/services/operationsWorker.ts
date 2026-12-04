@@ -9,7 +9,7 @@ import { hostedName, hostedTargetsFor } from './monorepoApps.js';
 import { parseRepoRef } from './githubIssueMapping.js';
 import { logError, logInfo } from '../utils/logger.js';
 import { IS_CLOUD } from '../config/env.js';
-import { incidentTransition, isDeploymentInImportWindow, monitoredProjects } from './operationsLogic.js';
+import { incidentTransition, isDeploymentInImportWindow, isProbeDue, monitoredProjects } from './operationsLogic.js';
 
 const INTERVAL_MS = 60_000;
 const DISCOVERY_MS = 10 * 60_000;
@@ -262,9 +262,13 @@ async function probeTarget(target: Target): Promise<void> {
 }
 
 async function createIncidentNotifications(target: Target, incidentId: string, resolved: boolean): Promise<void> {
-  const label = target.kind === 'domain' ? 'Domain' : 'Service';
+  // A UAT site is the preview clients review and approve releases on: its alert says so, so it is not read as a live outage.
+  const preview = target.environment === 'staging';
+  let label = target.kind === 'domain' ? 'Domain' : 'Service';
+  if (preview) label = 'Client preview';
   const title = resolved ? `${label} recovered` : `${label} outage detected`;
-  const message = resolved ? `${target.url} has passed two consecutive health checks.` : `${target.url} failed two consecutive health checks.`;
+  const detail = preview && !resolved ? ' Clients cannot open it to review work or approve a release until it is back.' : '';
+  const message = (resolved ? `${target.url} has passed two consecutive health checks.` : `${target.url} failed two consecutive health checks.`) + detail;
   await database().query(`insert into alpha_private.ops_notifications(id,workspace_id,user_id,incident_id,event_type,title,message)
     select 'ops-notice-' || $1 || '-' || m.user_id,$2,m.user_id,$1,$3,$4,$5
     from public.workspace_members m where m.workspace_id=$2 and m.role='admin' and m.status='active'
@@ -294,11 +298,15 @@ async function tick(): Promise<void> {
           await discoverWorkspace(workspaceId, projects);
         }
         await importDeployments(workspaceId, projects);
-        const targets = await sql.query<Target>(`select * from alpha_private.ops_monitored_targets where workspace_id=$1 and enabled order by id`, [workspaceId]);
-        const probes = await Promise.allSettled(targets.rows.map(target => probeTarget(target)));
+        // Each target with when it was last checked, so UAT previews are checked every 5 minutes and live sites every minute.
+        const targets = await sql.query<Target & { last_checked_at: string | null }>(`select t.*,
+            (select max(s.checked_at) from alpha_private.ops_probe_samples s where s.target_id=t.id and s.workspace_id=t.workspace_id) as last_checked_at
+          from alpha_private.ops_monitored_targets t where t.workspace_id=$1 and t.enabled order by t.id`, [workspaceId]);
+        const due = targets.rows.filter(target => isProbeDue(target.environment, target.last_checked_at));
+        const probes = await Promise.allSettled(due.map(target => probeTarget(target)));
         probes.forEach((result, index) => {
           if (result.status === 'rejected') {
-            logError(`Operations probe persistence failed for ${targets.rows[index].url} (${workspaceId}):`, result.reason);
+            logError(`Operations probe persistence failed for ${due[index].url} (${workspaceId}):`, result.reason);
           }
         });
         await sql.query(`delete from alpha_private.ops_probe_samples where workspace_id=$1 and checked_at < now()-interval '90 days'`, [workspaceId]);
