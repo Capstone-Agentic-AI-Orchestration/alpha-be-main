@@ -25,15 +25,20 @@ export interface PmStageNotification extends NoticeBase {
   /** What the client did, e.g. "sent feedback round 2". */
   label: string;
 }
+/** A client approved the shared UAT build for release: the PM can publish it to production. */
+export interface PmReleaseNotification extends NoticeBase {
+  kind: 'client_release_approved';
+  projectId: string;
+  projectName: string;
+}
 /** One bell notice for a project manager. */
-export type PmNotification = PmAccountNotification | PmStageNotification;
+export type PmNotification = PmAccountNotification | PmStageNotification | PmReleaseNotification;
 
 /** How far back the bell looks, and how many notices it shows. */
 const WINDOW_DAYS = 30;
 const LIMIT = 50;
 const ACCOUNT_PREFIX = 'client-account:';
-const STAGE_PREFIX = 'stage-event:';
-const NOTIFICATION_ID = /^(client-account|stage-event):([A-Za-z0-9_-]{1,190})$/;
+const NOTIFICATION_ID = /^(client-account|stage-event|release-approval):([A-Za-z0-9_-]{1,190})$/;
 
 /** The client stage actions that need the PM, or tell them a project moved on. */
 const STAGE_ACTIONS = ['round_submitted', 'request_made', 'poc_changes_requested', 'poc_approved', 'final_accepted'] as const;
@@ -49,11 +54,11 @@ interface NoticeRow {
   archived_at: Date | string | null;
 }
 interface StageRow {
-  event_id: string;
+  notice_id: string;
   client_user_id: string;
   project_id: string;
   project_name: string;
-  action: StageNoticeAction;
+  action: StageNoticeAction | 'release_approved';
   body: string | null;
   metadata: { number?: unknown; extra?: unknown } | null;
   created_at: Date | string;
@@ -95,30 +100,42 @@ const NOTICES_SQL = `
  * A stage notice is a client's stage event (see STAGE_ACTIONS), read from the
  * events every stage write already records. Only clients with an active grant
  * who can still see the project's conversation appear.
+ *
+ * A client approving the shared UAT build for release is recorded with the
+ * project's UAT events instead, and joins the stage events here.
  */
 const STAGE_NOTICES_SQL = `
-  select e.id as event_id, e.client_user_id, e.project_id, p.name as project_name, e.action, e.body, e.metadata, e.created_at,
+  with client_events as (
+    select 'stage-event:' || id as notice_id, workspace_id, project_id, client_user_id, actor_kind, action, body, metadata, created_at
+      from alpha_private.client_project_stage_events
+     where workspace_id = $1 and action = any($3::text[])
+    union all
+    select 'release-approval:' || id, workspace_id, project_id, client_user_id, actor_kind, action, null, null, created_at
+      from alpha_private.client_uat_events
+     where workspace_id = $1 and action = 'release_approved'
+  )
+  select e.notice_id, e.client_user_id, e.project_id, p.name as project_name, e.action, e.body, e.metadata, e.created_at,
          (select coalesce(nullif(btrim(c.full_name), ''), nullif(btrim(c.company), ''))
             from alpha_private.tickets ct
             join alpha_private.ticket_contacts c on c.workspace_id = ct.workspace_id and c.id = ct.contact_id
            where ct.workspace_id = $1 and ct.client_user_id = e.client_user_id
            order by ct.created_at desc, ct.id limit 1) as client_name,
          s.read_at, s.archived_at
-    from alpha_private.client_project_stage_events e
+    from client_events e
     join public.projects p on p.workspace_id = e.workspace_id and p.id = e.project_id
     join alpha_private.ticket_service_grants g
       on g.workspace_id = $1 and g.client_user_id = e.client_user_id
      and g.status = 'active' and g.revoked_at is null
     left join alpha_private.pm_notification_states s
-      on s.workspace_id = $1 and s.user_id = $2 and s.notification_id = '${STAGE_PREFIX}' || e.id
-   where e.workspace_id = $1 and e.actor_kind = 'client' and e.action = any($3::text[])
+      on s.workspace_id = $1 and s.user_id = $2 and s.notification_id = e.notice_id
+   where e.actor_kind = 'client'
      and e.created_at > now() - make_interval(days => ${WINDOW_DAYS})
      and exists (
        select 1 from alpha_private.tickets t
          join alpha_private.ticket_client_grants cg on cg.workspace_id = t.workspace_id and cg.ticket_id = t.id
           and cg.client_user_id = t.client_user_id and cg.active and cg.revoked_at is null
         where t.workspace_id = $1 and t.project_id = e.project_id and t.client_user_id = e.client_user_id and t.project_client_visible)
-   order by e.created_at desc, e.id
+   order by e.created_at desc, e.notice_id
    limit ${LIMIT}`;
 
 function iso(value: Date | string): string {
@@ -205,19 +222,20 @@ export class PmNotifications {
       read: row.read_at !== null,
       archived: row.archived_at !== null,
     }));
-    const stages: PmNotification[] = (await sql.query<StageRow>(STAGE_NOTICES_SQL, [workspaceId, userId, [...STAGE_ACTIONS]])).rows.map(row => ({
-      id: STAGE_PREFIX + row.event_id,
-      kind: 'client_stage_action' as const,
-      clientKey: 'client:' + row.client_user_id,
-      clientName: row.client_name ?? 'A client',
-      projectId: row.project_id,
-      projectName: row.project_name,
-      action: row.action,
-      label: stageNoticeLabel(row.action, row.body, row.metadata),
-      occurredAt: iso(row.created_at),
-      read: row.read_at !== null,
-      archived: row.archived_at !== null,
-    }));
+    const stages: PmNotification[] = (await sql.query<StageRow>(STAGE_NOTICES_SQL, [workspaceId, userId, [...STAGE_ACTIONS]])).rows.map(row => {
+      const notice = {
+        id: row.notice_id,
+        clientKey: 'client:' + row.client_user_id,
+        clientName: row.client_name ?? 'A client',
+        projectId: row.project_id,
+        projectName: row.project_name,
+        occurredAt: iso(row.created_at),
+        read: row.read_at !== null,
+        archived: row.archived_at !== null,
+      };
+      if (row.action === 'release_approved') return { ...notice, kind: 'client_release_approved' as const };
+      return { ...notice, kind: 'client_stage_action' as const, action: row.action, label: stageNoticeLabel(row.action, row.body, row.metadata) };
+    });
     return [...accounts, ...stages]
       .sort((a, b) => (a.occurredAt < b.occurredAt ? 1 : a.occurredAt > b.occurredAt ? -1 : a.id < b.id ? -1 : 1))
       .slice(0, LIMIT);

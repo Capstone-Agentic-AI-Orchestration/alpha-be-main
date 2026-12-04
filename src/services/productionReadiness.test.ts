@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
-import { builtFrom, decideReadiness, type SubmittedRound } from './productionReadiness.js';
+import type { GitHubApi } from './githubApi.js';
+import { builtFrom, clearForProduction, decideReadiness, type SubmittedRound } from './productionReadiness.js';
 
 /**
  * The release rule: for a project with a client, production needs the
@@ -48,5 +49,36 @@ describe('production readiness', () => {
     expect(builtFrom(build(SHA), 'ACME/shop-be', 'C'.repeat(40))).toBe(true);
     expect(builtFrom(build(SHA), 'acme/shop-be', 'd'.repeat(40))).toBe(false);
     expect(builtFrom(null, REPO, SHA)).toBe(false);
+  });
+});
+
+describe('clearing a build for production', () => {
+  function fakeGitHub() {
+    const posts: Array<{ path: string; body: any }> = [];
+    const api = {
+      getAll: async () => [],
+      post: async (path: string, body: unknown) => { posts.push({ path, body }); return {}; }
+    } as unknown as GitHubApi;
+    return { api, posts };
+  }
+
+  it('marks exactly the approved commit, then has main require the mark', async () => {
+    const { api, posts } = fakeGitHub();
+
+    const enforcement = await clearForProduction({ state: 'approved', repository: REPO, sha: SHA, round: 3, submittedAt: 't' }, api);
+
+    expect(enforcement).toEqual({ enforced: true });
+    expect(posts[0]).toEqual({ path: `/repos/${REPO}/statuses/${SHA}`, body: {
+      state: 'success', context: 'alpha/client-approval', description: 'The client approved this build for release (UAT round 3).'
+    } });
+    expect(posts[1].path).toBe(`/repos/${REPO}/rulesets`);
+  });
+
+  it("says when production went on the project manager's decision", async () => {
+    const { api, posts } = fakeGitHub();
+
+    await clearForProduction({ state: 'no_client', repository: REPO, sha: SHA, reason: 'x' }, api);
+
+    expect(posts[0].body.description).toContain("project manager's decision");
   });
 });

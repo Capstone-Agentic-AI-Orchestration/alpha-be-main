@@ -397,3 +397,33 @@ export async function promote(
   });
   return { status: 'opened', url: pull.html_url, number: pull.number, commits: diff.aheadBy };
 }
+
+export type PublishResult =
+  | { status: 'published'; url: string; number: number; sha: string }
+  | { status: 'merge_blocked'; url: string; number: number; reason: string }
+  | { status: 'nothing_to_promote' };
+
+/**
+ * Merge `uat` into `main` through its promotion pull request, but only while
+ * `uat` is still at `sha`, the commit cleared for production.
+ *
+ * GitHub checks the commit as part of the merge, so nothing can slip in between
+ * the check and the merge. When GitHub will not merge (`uat` moved on, or a
+ * required check has not passed yet), the pull request stays open and the
+ * answer says why.
+ */
+export async function publishToProduction(repo: string, sha: string, api: GitHubApi = githubApi()): Promise<PublishResult> {
+  const pull = await promote(repo, 'uat', 'main', api);
+  if (pull.status === 'nothing_to_promote') return pull;
+  try {
+    // A merge commit, as every promotion leaves, so `main` keeps `uat`'s history.
+    await api.put(`/repos/${repo}/pulls/${pull.number}/merge`, { sha, merge_method: 'merge' });
+    return { status: 'published', url: pull.url, number: pull.number, sha };
+  } catch (err) {
+    if (!(err instanceof GitHubApiError) || (err.status !== 405 && err.status !== 409)) throw err;
+    const reason = err.status === 409
+      ? 'uat changed after the client approved it. Share the new build with the client and publish once they approve it.'
+      : `GitHub would not merge it: ${err.message.replace(/^GitHub \d+ on \S+ \S+: /, '')}`;
+    return { status: 'merge_blocked', url: pull.url, number: pull.number, reason };
+  }
+}

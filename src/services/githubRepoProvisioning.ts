@@ -25,6 +25,36 @@ export const PROTECTED_PIPELINE_BRANCHES = ['dev', 'uat', 'main'] as const;
  */
 const GITHUB_ACTIONS_APP_ID = 15368;
 
+/**
+ * The commit status Alpha puts on a `uat` commit it cleared for production
+ * (see productionReadiness). `main` requires it, so GitHub refuses to merge
+ * any commit Alpha did not clear.
+ */
+export const RELEASE_CLEARANCE_CHECK = 'alpha/client-approval';
+
+/** The repository ruleset that makes `main` require RELEASE_CLEARANCE_CHECK. */
+export const RELEASE_RULESET = {
+  name: 'Alpha: client approval before production',
+  target: 'branch',
+  enforcement: 'active',
+  conditions: { ref_name: { include: ['refs/heads/main'], exclude: [] } },
+  rules: [{
+    type: 'required_status_checks',
+    parameters: {
+      strict_required_status_checks_policy: false,
+      // From any source: Alpha posts the status as the person releasing, with
+      // whichever GitHub sign-in they used.
+      required_status_checks: [{ context: RELEASE_CLEARANCE_CHECK }]
+    }
+  }]
+};
+
+/**
+ * Whether GitHub itself holds `main` to the release rule for a repository, and
+ * why not when it does not.
+ */
+export type ReleaseEnforcement = { enforced: true } | { enforced: false; reason: string };
+
 export interface RepoFile {
   path: string;
   content: string;
@@ -149,6 +179,10 @@ export async function provisionRepository(
     }
 
     const { protectedBranches, protectionUnavailable } = await protectPipelineBranches(api, repo, input.requiredChecks ?? []);
+    if (!protectionUnavailable) {
+      const enforcement = await requireClearanceOnMain(repo, api);
+      if (!enforcement.enforced) logError(`${repo}: GitHub will not require the client's release approval on main:`, enforcement.reason);
+    }
 
     logInfo(
       `Provisioned ${repo}: ${input.files.length} files in one commit on ${PIPELINE_BRANCHES.join('/')}` +
@@ -216,4 +250,34 @@ async function protectPipelineBranches(
     }
   }
   return { protectedBranches };
+}
+
+/**
+ * Have GitHub require the release clearance mark on `main`, so that a merge
+ * Alpha did not clear is refused: one made directly on GitHub, or of commits
+ * that reached `uat` after the client approved.
+ *
+ * A ruleset of its own, beside the branch protection, so nothing a repository
+ * already has is rewritten. New repositories get it when provisioned, older
+ * ones on their first release. Creating it takes admin rights and a plan with
+ * rulesets (a private repository on the free plan has none); without them
+ * Alpha's own check is the only one, and the answer says why.
+ */
+export async function requireClearanceOnMain(repository: string, api: GitHubApi = githubApi()): Promise<ReleaseEnforcement> {
+  try {
+    const rulesets = await api.getAll<{ name: string; enforcement: string }>(`/repos/${repository}/rulesets`);
+    const existing = rulesets.find(ruleset => ruleset.name === RELEASE_RULESET.name);
+    if (existing) {
+      return existing.enforcement === 'active'
+        ? { enforced: true }
+        : { enforced: false, reason: `The ruleset "${RELEASE_RULESET.name}" is turned off on GitHub.` };
+    }
+    await api.post(`/repos/${repository}/rulesets`, RELEASE_RULESET);
+    return { enforced: true };
+  } catch (err) {
+    if (err instanceof GitHubApiError && [403, 404, 422].includes(err.status)) {
+      return { enforced: false, reason: err.message.replace(/^GitHub \d+ on \S+ \S+: /, '') };
+    }
+    throw err;
+  }
 }

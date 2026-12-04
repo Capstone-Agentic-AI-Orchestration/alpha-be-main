@@ -10,6 +10,7 @@ import {
   listBranches,
   listPullRequests,
   promote,
+  publishToProduction,
   RepoWorkspaceError
 } from '../services/githubRepoWorkspace.js';
 import { getRepoArchitecture } from '../services/githubRepoArchitecture.js';
@@ -18,7 +19,12 @@ import { REPOSITORY_MEMORY_LIMITS } from '../config/constants.js';
 import { actionsRuns, actionsWorkflows, actionsRun, actionsJobs, actionsJobLogs, actionsArtifacts,
   actionsArtifactDownload, type ActionsOptions } from '../services/projectActionsService.js';
 import { deleteProjectRepository, RepoDeletionError } from '../services/repoDeletionService.js';
-import { productionReadiness } from '../services/productionReadiness.js';
+import {
+  clearForProduction,
+  productionReadiness,
+  type ClearedReadiness
+} from '../services/productionReadiness.js';
+import type { ReleaseEnforcement } from '../services/githubRepoProvisioning.js';
 import type { Project } from '../models/index.js';
 import { requireProjectWorkspace, requireWorkspaceCapability } from './workspaceContext.js';
 
@@ -217,6 +223,27 @@ projectRepoRouter.get('/projects/:id/repos/:owner/:name/runs/:runId/artifacts/:a
   }));
 
 /**
+ * The gate in front of production, shared by promotion and publishing: the
+ * client approved the commit now on uat (or no client can see the project),
+ * that commit is marked on GitHub as cleared, and GitHub is asked to require
+ * the mark on main. Null, with the 409 and its reason already sent, when the
+ * client has not approved.
+ */
+async function clearUatForProduction(
+  req: Request,
+  res: Response,
+  repo: string,
+  project: Project
+): Promise<{ readiness: ClearedReadiness; enforcement: ReleaseEnforcement } | null> {
+  const readiness = await productionReadiness(req.workspace!.workspaceId, project.id, repo);
+  if (readiness.state === 'not_approved') {
+    res.status(409).json({ error: readiness.reason, readiness });
+    return null;
+  }
+  return { readiness, enforcement: await clearForProduction(readiness) };
+}
+
+/**
  * Open the next promotion PR: `{ from: 'dev', to: 'uat' }` or `{ from: 'uat', to: 'main' }`.
  * Answers 201 opened, 200 with the PR already open, or 200 nothing to promote.
  *
@@ -233,13 +260,30 @@ projectRepoRouter.post(
       return res.status(400).json({ error: '"from" and "to" branches are required.' });
     }
     if (from === 'uat' && to === 'main') {
-      const readiness = await productionReadiness(req.workspace!.workspaceId, project.id, repo);
-      if (readiness.state === 'not_approved') return res.status(409).json({ error: readiness.reason, readiness });
+      const cleared = await clearUatForProduction(req, res, repo, project);
+      if (!cleared) return;
       const result = await promote(repo, from, to);
-      return res.status(result.status === 'opened' ? 201 : 200).json({ ...result, readiness });
+      return res.status(result.status === 'opened' ? 201 : 200).json({ ...result, ...cleared });
     }
     const result = await promote(repo, from, to);
     return res.status(result.status === 'opened' ? 201 : 200).json(result);
+  })
+);
+
+/**
+ * Publish uat to production in one step: the same gate as promotion, then
+ * Alpha merges the uat -> main pull request itself, at exactly the commit that
+ * was cleared. Answers 200 `published`, `merge_blocked` with GitHub's reason
+ * and the pull request left open, or `nothing_to_promote`.
+ */
+projectRepoRouter.post(
+  '/projects/:id/repos/:owner/:name/publish',
+  withProjectRepo(async (req, res, repo, project) => {
+    if (!requireWorkspaceCapability(req, res, 'project.promote')) return;
+    const cleared = await clearUatForProduction(req, res, repo, project);
+    if (!cleared) return;
+    const result = await publishToProduction(repo, cleared.readiness.sha);
+    return res.json({ ...result, ...cleared });
   })
 );
 

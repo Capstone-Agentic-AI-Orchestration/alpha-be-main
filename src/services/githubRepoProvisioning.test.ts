@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { GitHubApiError, type GitHubApi } from './githubApi.js';
-import { provisionRepository } from './githubRepoProvisioning.js';
+import { provisionRepository, RELEASE_RULESET, requireClearanceOnMain } from './githubRepoProvisioning.js';
 
 /**
  * Provisioning a repository through the Git Data API.
@@ -43,6 +43,7 @@ function github(overrides: (call: Call) => unknown = () => undefined) {
       return { html_url: 'https://github.com/acme/shop', full_name: 'acme/shop', default_branch: 'main' };
     }
     if (call.method === 'GET' && call.path.includes('/git/ref/heads/')) return { object: { sha: 'init-sha' } };
+    if (call.method === 'GET' && call.path.endsWith('/rulesets')) return [];
     if (call.path.endsWith('/git/trees')) return { sha: 'tree-sha' };
     if (call.path.endsWith('/git/commits')) return { sha: 'commit-sha' };
     return {};
@@ -166,6 +167,40 @@ describe('provisioning a repository', () => {
     expect(result.branches).toEqual(['dev', 'uat', 'main']);
   });
 
+  it("makes main require the client's release approval", async () => {
+    const { api, calls } = github();
+
+    await provisionRepository({ org: 'acme', name: 'shop', files, message: 'm' }, api);
+
+    const ruleset = calls.find(call => call.method === 'POST' && call.path === '/repos/acme/shop/rulesets');
+    expect(ruleset?.body).toEqual(RELEASE_RULESET);
+    expect(ruleset?.body.conditions.ref_name.include).toEqual(['refs/heads/main']);
+    expect(ruleset?.body.rules[0].parameters.required_status_checks).toEqual([{ context: 'alpha/client-approval' }]);
+  });
+
+  it('asks for no ruleset when GitHub will not protect the branches at all', async () => {
+    const { api, calls } = github(call => {
+      if (call.path.endsWith('/protection')) throw new GitHubApiError('GitHub 403 on PUT x: Upgrade to GitHub Pro.', 403);
+      return undefined;
+    });
+
+    await provisionRepository({ org: 'acme', name: 'shop', files, message: 'm' }, api);
+
+    expect(calls.some(call => call.path.endsWith('/rulesets'))).toBe(false);
+  });
+
+  it('still provisions when GitHub refuses the ruleset', async () => {
+    const { api, calls } = github(call => {
+      if (call.method === 'POST' && call.path.endsWith('/rulesets')) throw new GitHubApiError('GitHub 403 on POST x: Upgrade to GitHub Pro.', 403);
+      return undefined;
+    });
+
+    const result = await provisionRepository({ org: 'acme', name: 'shop', files, message: 'm' }, api);
+
+    expect(result.protectedBranches).toEqual(['dev', 'uat', 'main']);
+    expect(calls.some(call => call.method === 'DELETE')).toBe(false);
+  });
+
   it('deletes the repository again when a later step fails', async () => {
     const { api, calls } = github(call => {
       if (call.path.endsWith('/git/trees')) throw new GitHubApiError('GitHub 422 on POST tree: bad path', 422);
@@ -191,7 +226,7 @@ describe('provisioning a repository', () => {
     const result = await provisionRepository({ org: 'acme', name: 'shop', files, message: 'm' }, api);
 
     expect(result.commitSha).toBe('commit-sha');
-    expect(calls.filter(call => call.method === 'GET').length).toBe(3);
+    expect(calls.filter(call => call.method === 'GET' && call.path.includes('/git/ref/heads/')).length).toBe(3);
   });
 
   it('makes main the default when the organisation starts repositories on another branch', async () => {
@@ -223,5 +258,34 @@ describe('provisioning a repository', () => {
       /at least one file/
     );
     expect(calls).toEqual([]);
+  });
+});
+
+describe("requiring the client's release approval on main", () => {
+  it('does not add the ruleset twice', async () => {
+    const { api, calls } = github(call =>
+      call.method === 'GET' && call.path.endsWith('/rulesets') ? [{ name: RELEASE_RULESET.name, enforcement: 'active' }] : undefined);
+
+    expect(await requireClearanceOnMain('acme/shop', api)).toEqual({ enforced: true });
+    expect(calls).toEqual([{ method: 'GET', path: '/repos/acme/shop/rulesets' }]);
+  });
+
+  it('leaves a ruleset someone turned off alone, and says so', async () => {
+    const { api, calls } = github(call =>
+      call.method === 'GET' && call.path.endsWith('/rulesets') ? [{ name: RELEASE_RULESET.name, enforcement: 'disabled' }] : undefined);
+
+    expect(await requireClearanceOnMain('acme/shop', api)).toEqual({
+      enforced: false, reason: 'The ruleset "Alpha: client approval before production" is turned off on GitHub.'
+    });
+    expect(calls.some(call => call.method === 'POST')).toBe(false);
+  });
+
+  it("reports GitHub's reason when the person may not add rulesets", async () => {
+    const { api } = github(call => {
+      if (call.method === 'POST') throw new GitHubApiError('GitHub 403 on POST /repos/acme/shop/rulesets: Resource not accessible by integration', 403);
+      return undefined;
+    });
+
+    expect(await requireClearanceOnMain('acme/shop', api)).toEqual({ enforced: false, reason: 'Resource not accessible by integration' });
   });
 });
