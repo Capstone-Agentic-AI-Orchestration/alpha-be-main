@@ -6,6 +6,7 @@ import type { TicketSubject } from '../store/ticketCommandStore.js';
 import { newTicketWorkflow } from '../ticketing/workflow.js';
 import { PostgresClientProjectPortal } from './clientProjectPortal.js';
 import { ProjectUat } from './projectUat.js';
+import { readinessFromDatabase } from './productionReadiness.js';
 import type { UatBuild } from '../ticketing/projectUat.js';
 import { PostgresTicketReadStore } from '../store/ticketReadPostgresStore.js';
 import { createTicketReadService } from './ticketReadService.js';
@@ -88,6 +89,32 @@ describe('project-scoped UAT against the complete migration schema',()=>{
     await sharing.setPreview(target,pm,{preview:null});
     expect((await portal.projects(client)).items[0].preview).toBeNull();
     expect((await readTicket('client-a',client)).sharedProjectPreviewUrl).toBeUndefined();
+  });
+  it('lets a client approve the shared preview for release, which production promotion then accepts',async()=>{
+    const sharing=new PostgresClientProjectPortal(db,{resolve});
+    const sign={fullName:'Client A',consent:true};
+    const readiness=(sha:string)=>readinessFromDatabase(db,'workspace-a','project-a','org/frontend',sha);
+    await expect(app.approveRelease(target,client,{operationId:op(),...sign})).rejects.toMatchObject({code:'preview_not_shared'});
+    await sharing.setPreview(target,pm,{preview:{repository:'org/frontend',branch:'uat',url:build.frontend.url}});
+    expect(await app.releaseApproval(target,client,{})).toEqual({approval:null});
+    await expect(app.approveRelease(target,pm,{operationId:op(),...sign})).rejects.toMatchObject({status:404});
+    await expect(app.approveRelease(target,client,{operationId:op(),fullName:'Client A'})).rejects.toMatchObject({status:400});
+    await expect(readiness('a'.repeat(40))).resolves.toMatchObject({state:'not_approved'});
+    const operationId=op();
+    const receipt=await app.approveRelease(target,client,{operationId,...sign});
+    expect(receipt).toMatchObject({outcome:'passed',fullName:'Client A'});
+    expect(await app.approveRelease(target,client,{operationId,...sign})).toEqual(receipt);
+    await expect(app.approveRelease(target,client,{operationId:op(),...sign})).rejects.toMatchObject({code:'uat_already_approved'});
+    expect((await app.releaseApproval(target,client,{})).approval).toMatchObject({number:1});
+    expect((await app.releaseApproval(target,pm,{clientId:'client-a'})).approval).toMatchObject({number:1});
+    expect((await app.releaseApproval(target,other,{})).approval).toBeNull();
+    await expect(readiness('a'.repeat(40))).resolves.toMatchObject({state:'approved',round:1});
+    // A newer build on uat can't be approved before it is shared; once shared, the earlier approval doesn't cover it.
+    build={...build,frontend:{...build.frontend,deploymentId:'deployment-b',commitSha:'b'.repeat(40),url:'https://deployment-b.vercel.app'}};
+    await expect(app.approveRelease(target,client,{operationId:op(),...sign})).rejects.toMatchObject({code:'uat_build_changed'});
+    await sharing.setPreview(target,pm,{preview:{repository:'org/frontend',branch:'uat',url:build.frontend.url}});
+    expect((await app.releaseApproval(target,client,{})).approval).toBeNull();
+    await expect(readiness('b'.repeat(40))).resolves.toMatchObject({state:'not_approved'});
   });
   it('keeps all data and receipts in the exact project, workspace and recipient',async()=>{
     const id=await published();

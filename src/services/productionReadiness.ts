@@ -65,13 +65,13 @@ export function decideReadiness(input: {
   if (latest) {
     return {
       state: 'not_approved', repository, sha, round: latest.number, outcome: latest.outcome ?? undefined,
-      reason: `The client's latest UAT round for ${repository} at ${short} (round ${latest.number}) ended ${latest.outcome ?? 'without an outcome'}. Fix what they reported, deploy it to uat, and publish a new round.`
+      reason: `The client's latest UAT round for ${repository} at ${short} (round ${latest.number}) ended ${latest.outcome ?? 'without an outcome'}. Fix what they reported, deploy it to uat, and share the new build with the client.`
     };
   }
   if (input.hasClient || input.anyRounds) {
     return {
       state: 'not_approved', repository, sha,
-      reason: `The client has not passed UAT for ${repository} at ${short}, the commit now on uat. Publish a UAT round for this build and wait for the client to pass it.`
+      reason: `The client has not passed UAT for ${repository} at ${short}, the commit now on uat. Share this build with the client and ask them to approve it for release in their portal.`
     };
   }
   return {

@@ -5,7 +5,7 @@ import type { TicketSubject } from '../store/ticketCommandStore.js';
 import { PostgresClientProjectPortal, type ProjectTarget } from './clientProjectPortal.js';
 import type { ProjectUatBuilds } from './projectUatBuilds.js';
 import type { TicketDocumentObjectStore } from '../store/ticketDocumentStore.js';
-import { buildKey, parseUat, uatCommandSchema, uatCreateSchema, uatError, uatId, uatOutcome, uatResultSchema, uatSubmitSchema,
+import { buildKey, parseUat, uatCommandSchema, uatCreateSchema, uatError, uatId, uatOutcome, uatReleaseApprovalSchema, uatResultSchema, uatSubmitSchema,
   type UatBuild, type UatLifecycle, type UatResult } from '../ticketing/projectUat.js';
 
 interface RoundRow {
@@ -14,7 +14,10 @@ interface RoundRow {
   outcome:string|null; created_at:Date; published_at:Date|null; submitted_at:Date|null;
 }
 export interface UatReceipt {roundId:string;operationId:string;version:number;outcome?:string;evidenceId?:string;
-  itemId?:string;classification?:string;note?:string;issueId?:string|null}
+  itemId?:string;classification?:string;note?:string;issueId?:string|null;fullName?:string}
+/** The preview the project manager tested and shared with the project's clients, and who shared it. */
+interface SharedPreview {repository:string;url:string;updated_by:string;updated_at:Date}
+export interface ReleaseApproval {number:number;approvedAt:string}
 const scope = (target:ProjectTarget) => [target.workspaceId,target.projectId];
 const actor = (subject:TicketSubject) => subject.kind==='client' ? 'client' : 'pm';
 const absent = () => uatError(404,'uat_review_unavailable','This review is unavailable.');
@@ -112,6 +115,68 @@ export class ProjectUat {
         and client_user_id=$3 and ($4::int is null or number<$4) and ($5::boolean or published_at is not null) order by number desc limit 21`,
         [...scope(target),clientId,query.before??null,subject.kind==='internal']);
       return {items:rows.slice(0,20).map(row=>this.summary(row,subject)),nextBefore:rows.length>20?rows[19].number:null};
+    });
+  }
+  /** The project's shared UAT preview; locked for update when an approval is being recorded. */
+  private async sharedPreview(sql:Sql,target:ProjectTarget,write=false):Promise<SharedPreview|null> {
+    const {rows}=await sql.query<SharedPreview>(`select repository,url,updated_by,updated_at from alpha_private.client_project_previews
+      where workspace_id=$1 and project_id=$2 and branch='uat' and repository is not null and url is not null for ${write?'update':'share'}`,scope(target));
+    return rows[0]??null;
+  }
+  /**
+   * Whether the client approved the preview they can see now for release; null until they do,
+   * and again once a newer build is shared. A PM names the client.
+   */
+  async releaseApproval(target:ProjectTarget,subject:TicketSubject,raw:unknown):Promise<{approval:ReleaseApproval|null}> {
+    const query=parseUat(z.object({clientId:uatId.optional()}).strict(),raw);
+    return this.db.transaction(async sql=>{
+      const clientId=subject.kind==='client'?subject.userId:query.clientId;
+      if(!clientId) uatError(400,'uat_client_required','Choose a client for this project.');
+      await this.portal.authorizeRecipient(sql,target,subject,clientId);
+      const shared=await this.sharedPreview(sql,target);
+      if(!shared) return {approval:null};
+      const {rows}=await sql.query<{number:number;submitted_at:Date;url:string}>(`select number,submitted_at,build->'frontend'->>'url' as url
+        from alpha_private.client_uat_rounds where workspace_id=$1 and project_id=$2 and client_user_id=$3
+        and status='submitted' and outcome='passed' and build->'frontend'->>'repository'=$4 order by number desc limit 20`,
+        [...scope(target),clientId,shared.repository]);
+      const approved=rows.find(row=>new URL(row.url).origin===new URL(shared.url).origin);
+      return {approval:approved?{number:approved.number,approvedAt:iso(approved.submitted_at)!}:null};
+    });
+  }
+  /**
+   * Client: approve the shared preview for release. Records a passed UAT round on exactly that
+   * verified build, which is what production promotion checks. The build must still be the one
+   * on uat: a client never approves a build they were not shown. The PM who shared the preview
+   * confirmed testing it, so they are its reviewer.
+   */
+  async approveRelease(target:ProjectTarget,subject:TicketSubject,raw:unknown) {
+    if(subject.kind!=='client') absent();
+    const input=parseUat(uatReleaseApprovalSchema,raw), fingerprint=this.fingerprint('approve_release',input);
+    const saved=await this.operationOrNull(target,subject,input.operationId,fingerprint); if(saved) return saved;
+    const notShared=()=>uatError(409,'preview_not_shared','There is no shared preview to approve yet.');
+    const shared=await this.db.transaction(async sql=>{
+      await this.portal.authorizeRecipient(sql,target,subject,subject.userId);
+      return await this.sharedPreview(sql,target)??notShared();
+    });
+    const build=await this.builds.resolve(target,shared.repository);
+    const changedBuild=()=>uatError(409,'uat_build_changed','A newer version is on its way. Approve it once the project manager shares it.');
+    if(new URL(build.frontend.url).origin!==new URL(shared.url).origin) changedBuild();
+    return this.db.transaction(async sql=>{
+      await this.portal.authorizeRecipient(sql,target,subject,subject.userId,true);
+      const replay=await this.replay(sql,target,subject,input.operationId,fingerprint); if(replay) return replay;
+      const current=await this.sharedPreview(sql,target,true)??notShared();
+      if(current.url!==shared.url) changedBuild();
+      const key=buildKey(build);
+      const {rows:existing}=await sql.query(`select id from alpha_private.client_uat_rounds where workspace_id=$1 and project_id=$2
+        and client_user_id=$3 and build_key=$4 and status='submitted' and outcome='passed'`,[...scope(target),subject.userId,key]);
+      if(existing.length) uatError(409,'uat_already_approved','You already approved this version for release.');
+      const {rows}=await sql.query<RoundRow>(`insert into alpha_private.client_uat_rounds
+        (workspace_id,project_id,client_user_id,id,number,title,status,build,build_key,reviewed_by,reviewed_at,reviewed_build_key,
+          outcome,created_by,published_at,submitted_at)
+        values($1,$2,$3,$4,(select coalesce(max(number),0)+1 from alpha_private.client_uat_rounds
+          where workspace_id=$1 and project_id=$2 and client_user_id=$3),'Approved for release','submitted',$5,$6,$7,$8,$6,'passed',$3,now(),now())
+        returning *`,[...scope(target),subject.userId,randomUUID(),JSON.stringify(build),key,current.updated_by,current.updated_at]);
+      return this.event(sql,target,subject,rows[0],'release_approved',input.operationId,fingerprint,{outcome:'passed',fullName:input.fullName});
     });
   }
   async edit(target:ProjectTarget,subject:TicketSubject,id:string,raw:unknown) {
