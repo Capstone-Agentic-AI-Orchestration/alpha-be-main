@@ -34,7 +34,7 @@ export const KPIS: readonly KpiDefinition[] = [
   { id: 'resolution_compliance', code: 'M3', label: 'Finished on time', unit: '%', direction: 'higher', group: 'slm', practice: 'Service level management',
     defaultTarget: 90, formula: 'Resolution SLA compliance: requests finished within target ÷ requests finished × 100',
     summary: 'Client requests finished (closed or marked done) within their target time.' },
-  { id: 'sla_breaches', code: 'M4', label: 'Late requests', unit: 'count', direction: 'lower', group: 'slm', practice: 'Service level management',
+  { id: 'sla_breaches', code: 'M4', label: 'Late in the last 30 days', unit: 'count', direction: 'lower', group: 'slm', practice: 'Service level management',
     defaultTarget: 0, formula: 'SLA breaches: requests whose reply or finish time went past its target',
     summary: 'Client requests that missed their reply or finish target.' },
   { id: 'at_risk_tickets', code: 'M5', label: 'Requests due soon', unit: 'count', direction: 'lower', group: 'slm', practice: 'Service level management',

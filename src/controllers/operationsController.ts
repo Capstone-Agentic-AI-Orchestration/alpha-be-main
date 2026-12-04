@@ -60,21 +60,45 @@ async function writeAccess(req: Request, res: Response): Promise<OperationsScope
 
 const workspaceName = (scope: OperationsScope) => new Map(scope.available.map(workspace => [workspace.id, workspace.name]));
 
-/** The active (not archived) projects in scope, with their workspace. */
+/**
+ * The active (not archived) projects in scope, with their workspace: `projects` are counted, `excluded` are
+ * those an admin left out of the Operations Center (test and demo projects), and `excludedIds` their ids.
+ */
 async function scopeProjects(scope: OperationsScope) {
-  const lists = await Promise.all(scope.workspaces.map(async workspace => (await projectStore().list(workspace.id))
-    .filter(project => !project.archivedAt)
-    .map(project => ({ ...project, workspaceId: workspace.id, workspaceName: workspace.name }))));
-  return lists.flat();
+  const [lists, excludedRows] = await Promise.all([
+    Promise.all(scope.workspaces.map(async workspace => (await projectStore().list(workspace.id))
+      .filter(project => !project.archivedAt)
+      .map(project => ({ ...project, workspaceId: workspace.id, workspaceName: workspace.name })))),
+    database().query<{ project_id: string; excluded_at: Date | string }>(
+      'select project_id,excluded_at from alpha_private.ops_excluded_projects where workspace_id=any($1::text[])', [scope.ids]),
+  ]);
+  const excludedAt = new Map(excludedRows.rows.map(row => [row.project_id, asIso(row.excluded_at)]));
+  const all = lists.flat();
+  return {
+    projects: all.filter(project => !excludedAt.has(project.id)),
+    excluded: all.filter(project => excludedAt.has(project.id)).map(project => ({
+      projectId: project.id, projectName: project.name, workspaceId: project.workspaceId, workspaceName: project.workspaceName,
+      excludedAt: excludedAt.get(project.id) ?? null,
+    })),
+    excludedIds: new Set(excludedAt.keys()),
+  };
 }
 
-const reportProjects = (projects: Awaited<ReturnType<typeof scopeProjects>>): ReportProject[] => projects.map(project => ({
+/** The service-level report data for a scope, without the projects an admin left out. */
+async function scopeReportData(scope: OperationsScope) {
+  const { projects, excludedIds } = await scopeProjects(scope);
+  return loadReportData(database(), scope.ids, reportProjects(projects), excludedIds);
+}
+
+type ScopeProject = Awaited<ReturnType<typeof scopeProjects>>['projects'][number];
+
+const reportProjects = (projects: ScopeProject[]): ReportProject[] => projects.map(project => ({
   id: project.id, name: project.name, status: project.status, milestones: project.milestones ?? [],
   workspaceId: project.workspaceId, workspaceName: project.workspaceName,
 }));
 
 /** The frontend app of a monorepo repository (`web`); null for a repository that is one app. */
-function frontendApp(project: Awaited<ReturnType<typeof scopeProjects>>[number] | undefined, repository: string): MonorepoAppId | null {
+function frontendApp(project: ScopeProject | undefined, repository: string): MonorepoAppId | null {
   return hostedTargetsFor(project, repository).find(target => target.app && MONOREPO_APPS[target.app].role === 'frontend')?.app ?? null;
 }
 
@@ -91,7 +115,9 @@ async function snapshot(scope: OperationsScope, userId: string, history: boolean
   const ids = [scope.ids];
   const names = workspaceName(scope);
   const sql = database();
-  const projects = await scopeProjects(scope);
+  const { projects, excluded, excludedIds } = await scopeProjects(scope);
+  // Rows of a project an admin left out are not shown; rows with no project (a request not yet linked) are.
+  const counted = (row: { project_id?: string | null }) => !row.project_id || !excludedIds.has(row.project_id);
   const [deployments, targets, policies, settings, imports, notices, ticketRows, ticketEvents] = await Promise.all([
     sql.query<any>(`select d.*, p.name as project_name from alpha_private.ops_deployments d
       join public.projects p on p.workspace_id=d.workspace_id and p.id=d.project_id
@@ -122,17 +148,21 @@ async function snapshot(scope: OperationsScope, userId: string, history: boolean
     ticketEventsById.set(row.ticket_id, events);
   }
   const projectNames = new Map(projects.map(project => [project.id, project.name]));
+  // The project manager responsible for a project: the GitHub login of the PM who created it.
+  const projectOwners = new Map(projects.map(project => [project.id, project.createdBy ?? null]));
   const projectsByKey = new Map(projects.map(project => [`${project.workspaceId}|${project.id}`, project]));
-  const rowsById = new Map(ticketRows.rows.map(row => [row.id as string, row]));
+  const countedTicketRows = ticketRows.rows.filter(counted);
+  const rowsById = new Map(countedTicketRows.map(row => [row.id as string, row]));
   const [standard, standardHistory] = await Promise.all([loadStandardPolicies(sql), loadStandardPolicyHistory(sql)]);
   // Each ticket is measured against the targets in force when it started: its project's contract SLA, or the organisation standard then.
-  const tickets = measureTickets(ticketRows.rows.map(row => ticketInput(row, ticketEventsById.get(row.id) ?? [])),
+  const tickets = measureTickets(countedTicketRows.map(row => ticketInput(row, ticketEventsById.get(row.id) ?? [])),
     standard, await loadWorkspaceSlas(sql, scope.ids), Date.now(), standardHistory).map(ticket => {
     const row = rowsById.get(ticket.id);
     const last = ticket.events.at(-1);
     return {
       id: ticket.id, reference: ticket.reference, title: ticket.title, status: ticket.status, priority: ticket.priority,
       projectId: ticket.projectId, projectName: ticket.projectId ? projectNames.get(ticket.projectId) ?? null : null,
+      ownerLogin: ticket.projectId ? projectOwners.get(ticket.projectId) ?? null : null,
       workspaceId: row?.workspace_id ?? null, workspaceName: names.get(row?.workspace_id) ?? null,
       startedAt: ticket.startedAt, firstResponseAt: ticket.firstResponseAt, closedAt: ticket.closedAt, done: Boolean(row?.done),
       // Who the next step is with: the client while the clocks are paused, the team otherwise.
@@ -145,6 +175,7 @@ async function snapshot(scope: OperationsScope, userId: string, history: boolean
   const projectDeliveries = projects.map(project => {
     return {
       projectId: project.id, projectName: project.name, workspaceId: project.workspaceId, workspaceName: project.workspaceName, status: project.status,
+      ownerLogin: project.createdBy ?? null,
       targetDate: project.targetDate || null, completedAt: project.completedAt ?? null,
       targetPerformance: deadlineState(project.targetDate, project.completedAt ?? null)
     };
@@ -153,7 +184,7 @@ async function snapshot(scope: OperationsScope, userId: string, history: boolean
     projectId: project.id, projectName: project.name, workspaceName: project.workspaceName, ...milestone,
     targetPerformance: deadlineState(milestone.targetDate, milestone.completedAt ?? null)
   })));
-  const probeTargets = targets.rows.map(row => {
+  const probeTargets = targets.rows.filter(counted).map(row => {
     const count = Number(row.sample_count);
     return {
       id: row.id, projectId: row.project_id, projectName: row.project_name,
@@ -172,7 +203,9 @@ async function snapshot(scope: OperationsScope, userId: string, history: boolean
     from alpha_private.ops_incidents i join alpha_private.ops_monitored_targets t on t.id=i.target_id and t.workspace_id=i.workspace_id
     join public.projects p on p.id=t.project_id and p.workspace_id=t.workspace_id
     where i.workspace_id=any($1::text[]) and i.started_at >= now()-interval '90 days' order by i.started_at desc limit 250`, ids);
-  const openIncidentCount = incidents.rows.filter(row => !row.resolved_at).length;
+  const incidentRows = incidents.rows.filter(counted);
+  const deploymentRows = deployments.rows.filter(counted);
+  const openIncidentCount = incidentRows.filter(row => !row.resolved_at).length;
   const observedAvailability = probeTargets.filter(target => target.uptimePercent30d !== null && target.environment === 'production');
   const savedPolicies = new Set(policies.rows.map(row => row.priority as string));
   return {
@@ -181,7 +214,7 @@ async function snapshot(scope: OperationsScope, userId: string, history: boolean
     scope: scope.ids.length === scope.available.length ? 'all' : scope.ids[0],
     summary: {
       activeProjects: projects.filter(project => project.status === 'in_progress').length,
-      deployments24h: deployments.rows.filter(row => Date.parse(row.started_at) >= Date.now() - 86_400_000).length,
+      deployments24h: deploymentRows.filter(row => Date.parse(row.started_at) >= Date.now() - 86_400_000).length,
       openIncidents: openIncidentCount,
       monitoredTargets: probeTargets.length,
       productionUptimePercent30d: observedAvailability.length
@@ -190,15 +223,16 @@ async function snapshot(scope: OperationsScope, userId: string, history: boolean
       productionTargetPercent: Number(settings.rows[0]?.production_availability_target ?? 99.9)
     },
     projects: projectDeliveries,
+    excludedProjects: excluded,
     milestones,
-    deployments: deployments.rows.map(row => ({
+    deployments: deploymentRows.map(row => ({
       id: row.id, projectId: row.project_id, projectName: row.project_name, workspaceName: names.get(row.workspace_id) ?? null,
       repository: row.repository, provider: row.provider, providerDeploymentId: row.provider_deployment_id, environment: row.environment,
       status: row.status, branch: row.branch, commitSha: row.commit_sha, commitMessage: row.commit_message,
       url: row.deployment_url, createdBy: row.created_by, startedAt: asIso(row.started_at), finishedAt: asIso(row.finished_at)
     })),
     targets: probeTargets,
-    incidents: incidents.rows.map(row => ({
+    incidents: incidentRows.map(row => ({
       id: row.id, projectId: row.project_id, projectName: row.project_name, workspaceName: names.get(row.workspace_id) ?? null,
       repository: row.repository, environment: row.environment, kind: row.kind, url: row.url, startedAt: asIso(row.started_at),
       resolvedAt: asIso(row.resolved_at), lastError: row.last_error
@@ -228,7 +262,42 @@ operationsRouter.get('/operations/service-levels', route(async (req: Request, re
   if (!scope) return;
   res.setHeader('Cache-Control', 'no-store, private');
   res.json(await cachedRead(`report:${scope.key}`, req.query.fresh === '1', async () =>
-    buildServiceLevelReport(await loadReportData(database(), scope.ids, reportProjects(await scopeProjects(scope))))));
+    buildServiceLevelReport(await scopeReportData(scope))));
+}));
+
+/**
+ * Leave a project out of the Operations Center, or count it again: for test and demo projects, so their
+ * requests, sites and releases do not count in the service levels. The project itself is unchanged.
+ */
+operationsRouter.put('/operations/projects/:projectId/exclusion', route(async (req: Request, res: Response) => {
+  const workspaceId = req.body?.workspaceId;
+  const excluded = req.body?.excluded;
+  if (typeof workspaceId !== 'string' || typeof excluded !== 'boolean') return res.status(400).json({ error: 'Send the workspaceId and whether the project is left out.' });
+  const scope = await writeAccess(req, res);
+  if (!scope) return;
+  if (!scope.ids.includes(workspaceId)) return res.status(404).json({ error: 'That workspace is not one you oversee.' });
+  const project = (await projectStore().list(workspaceId)).find(item => item.id === req.params.projectId);
+  if (!project) return res.status(404).json({ error: 'Project not found.' });
+  if (excluded) {
+    await database().query(`insert into alpha_private.ops_excluded_projects(workspace_id,project_id,excluded_by) values($1,$2,$3)
+      on conflict(workspace_id,project_id) do nothing`, [workspaceId, project.id, req.workspace!.userId]);
+  } else {
+    await database().query('delete from alpha_private.ops_excluded_projects where workspace_id=$1 and project_id=$2', [workspaceId, project.id]);
+  }
+  res.json({ success: true });
+}));
+
+/**
+ * The messages a request's client can see, oldest first, for an admin to read. Read-only: replies stay with the
+ * project manager, and the project manager's internal notes are not included.
+ */
+operationsRouter.get('/operations/tickets/:ticketId/messages', route(async (req: Request, res: Response) => {
+  const scope = await access(req, res);
+  if (!scope) return;
+  res.setHeader('Cache-Control', 'no-store, private');
+  const { rows } = await database().query<any>(`select id,author_kind,body,created_at from alpha_private.ticket_messages
+    where workspace_id=any($1::text[]) and ticket_id=$2 and audience='client' order by created_at,id limit 200`, [scope.ids, req.params.ticketId]);
+  res.json({ messages: rows.map(row => ({ id: row.id, authorKind: row.author_kind, body: row.body, createdAt: asIso(row.created_at) })) });
 }));
 
 /** One requested KPI target, or why it cannot be saved. */
@@ -280,8 +349,7 @@ const dateOnly = (value: unknown) => value === null || value === '' ? null
 
 /** A KPI's current 30-day value over the caller's whole scope. */
 async function kpiValueNow(scope: OperationsScope, kpi: KpiId): Promise<number | null> {
-  const data = await loadReportData(database(), scope.ids, reportProjects(await scopeProjects(scope)));
-  return currentKpiValue(data, kpi);
+  return currentKpiValue(await scopeReportData(scope), kpi);
 }
 
 /** Log an organisation-wide improvement initiative. Its KPI's current 30-day value is recorded as the baseline. */
