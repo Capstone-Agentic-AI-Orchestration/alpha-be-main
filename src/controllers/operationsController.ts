@@ -122,14 +122,20 @@ async function snapshot(scope: OperationsScope, userId: string, history: boolean
     sql.query<any>(`select d.*, p.name as project_name from alpha_private.ops_deployments d
       join public.projects p on p.workspace_id=d.workspace_id and p.id=d.project_id
       where d.workspace_id=any($1::text[]) order by d.started_at desc limit 250`, ids),
-    // The last 48 checks per site are sent with the first load only; refreshes send the totals.
+    // The last 48 checks per site, and its checks per day over the last 30 days (UTC days), are sent with the
+    // first load only; refreshes send the totals.
     sql.query<any>(`select t.*, p.name as project_name,
         (select max(checked_at) from alpha_private.ops_probe_samples s where s.target_id=t.id and s.workspace_id=t.workspace_id) as last_checked_at,
         (select min(checked_at) from alpha_private.ops_probe_samples s where s.target_id=t.id and s.workspace_id=t.workspace_id) as coverage_start,
         (select count(*) from alpha_private.ops_probe_samples s where s.target_id=t.id and s.workspace_id=t.workspace_id and s.checked_at >= now()-interval '30 days') as sample_count,
         (select count(*) from alpha_private.ops_probe_samples s where s.target_id=t.id and s.workspace_id=t.workspace_id and s.checked_at >= now()-interval '30 days' and s.ok) as success_count,
         case when $2 then (select jsonb_agg(jsonb_build_object('checkedAt', q.checked_at, 'ok', q.ok, 'latencyMs', q.latency_ms) order by q.checked_at)
-         from (select checked_at, ok, latency_ms from alpha_private.ops_probe_samples s where s.target_id=t.id and s.workspace_id=t.workspace_id order by checked_at desc limit 48) q) end as recent_samples
+         from (select checked_at, ok, latency_ms from alpha_private.ops_probe_samples s where s.target_id=t.id and s.workspace_id=t.workspace_id order by checked_at desc limit 48) q) end as recent_samples,
+        case when $2 then (select jsonb_agg(jsonb_build_object('day', to_char(d.day, 'YYYY-MM-DD'), 'checks', d.checks, 'passed', d.passed) order by d.day)
+         from (select date_trunc('day', s.checked_at at time zone 'UTC') as day, count(*)::int as checks, (count(*) filter (where s.ok))::int as passed
+           from alpha_private.ops_probe_samples s where s.target_id=t.id and s.workspace_id=t.workspace_id
+             and s.checked_at >= date_trunc('day', now() at time zone 'UTC') at time zone 'UTC' - interval '29 days'
+           group by 1) d) end as daily_checks
       from alpha_private.ops_monitored_targets t join public.projects p on p.workspace_id=t.workspace_id and p.id=t.project_id
       where t.workspace_id=any($1::text[]) and t.enabled order by p.name, t.environment, t.kind`, [scope.ids, history]),
     sql.query<any>('select priority,response_minutes,resolution_minutes,updated_by,updated_at from alpha_private.ops_org_sla_policies'),
@@ -196,7 +202,8 @@ async function snapshot(scope: OperationsScope, userId: string, history: boolean
       lastCheckedAt: asIso(row.last_checked_at), coverageStart: asIso(row.coverage_start),
       samples30d: count, uptimePercent30d: availabilityPercentFromCounts(Number(row.success_count), count),
       // Null on a refresh: the page keeps the history from its first load.
-      recentSamples: history ? row.recent_samples ?? [] : null
+      recentSamples: history ? row.recent_samples ?? [] : null,
+      dailyChecks: history ? row.daily_checks ?? [] : null
     };
   });
   const incidents = await sql.query<any>(`select i.id,i.workspace_id,i.started_at,i.resolved_at,i.last_error,t.project_id,p.name as project_name,t.repository,t.environment,t.kind,t.url
