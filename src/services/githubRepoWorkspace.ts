@@ -24,10 +24,35 @@ const REPO = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 export class RepoWorkspaceError extends Error {
   constructor(
     message: string,
-    readonly status: number
+    readonly status: number,
+    /** A machine-readable kind for the screen, for example github_refused. */
+    readonly code?: string
   ) {
     super(message);
     this.name = 'RepoWorkspaceError';
+  }
+}
+
+/** GitHub's own words, without the "GitHub 403 on POST /repos/...: " prefix GitHubApiError adds. */
+export function githubReason(message: string): string {
+  if (!message.startsWith('GitHub ')) return message;
+  const end = message.indexOf(': ');
+  return end < 0 ? message : message.slice(end + 2);
+}
+
+/**
+ * Run one GitHub step Alpha takes for the person, and when GitHub refuses it (403), say so as
+ * GitHub's refusal of that step. Passed through as a plain 403, it read on screen as Alpha
+ * refusing the person's role, which sent project managers looking for a role problem.
+ */
+export async function githubStep<T>(step: string, work: () => Promise<T>): Promise<T> {
+  try {
+    return await work();
+  } catch (err) {
+    if (err instanceof GitHubApiError && err.status === 403) {
+      throw new RepoWorkspaceError(`GitHub refused to ${step}: ${githubReason(err.message)}`, 502, 'github_refused');
+    }
+    throw err;
   }
 }
 
@@ -382,7 +407,7 @@ export async function promote(
 
   const listed = diff.commits.slice(-20).map(commit => `- ${commit.message} (${commit.sha.slice(0, 7)})`);
   const more = diff.commits.length > 20 ? [`- ...and ${diff.commits.length - 20} more`] : [];
-  const pull = await api.post<{ number: number; html_url: string }>(`/repos/${repo}/pulls`, {
+  const pull = await githubStep(`open the ${from} → ${to} pull request`, () => api.post<{ number: number; html_url: string }>(`/repos/${repo}/pulls`, {
     title: `Promote ${from} → ${to}`,
     head: from,
     base: to,
@@ -394,7 +419,7 @@ export async function promote(
       '',
       '_Opened by Alpha._'
     ].join('\n')
-  });
+  }));
   return { status: 'opened', url: pull.html_url, number: pull.number, commits: diff.aheadBy };
 }
 
@@ -417,7 +442,8 @@ export async function publishToProduction(repo: string, sha: string, api: GitHub
   if (pull.status === 'nothing_to_promote') return pull;
   try {
     // A merge commit, as every promotion leaves, so `main` keeps `uat`'s history.
-    await api.put(`/repos/${repo}/pulls/${pull.number}/merge`, { sha, merge_method: 'merge' });
+    await githubStep(`merge pull request #${pull.number} into main`,
+      () => api.put(`/repos/${repo}/pulls/${pull.number}/merge`, { sha, merge_method: 'merge' }));
     return { status: 'published', url: pull.url, number: pull.number, sha };
   } catch (err) {
     if (!(err instanceof GitHubApiError) || (err.status !== 405 && err.status !== 409)) throw err;
