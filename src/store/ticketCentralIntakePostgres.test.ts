@@ -590,19 +590,13 @@ describe('starting a project from an inquiry', () => {
   expect((await db.query('select id from alpha_private.tickets')).rows).toHaveLength(1);
  });
 
- it('keeps the shared discovery summary when project linking fails and is retried', async () => {
+ it('finishes the shared project when project linking fails and is retried', async () => {
   const { receipt } = await submitProposal();
-  const discoverySummary = 'Give mobile shoppers a checkout with local payments.';
-  const command = start({ discoverySummary });
+  const command = start();
   const interrupted = starter({ linkProjectAtCurrentVersion: async () => { throw new Error('link failed'); } });
   await expect(interrupted.startProject(receipt.id, workspaceA, pmA, command)).rejects.toThrow('link failed');
-  await expect(starter().startProject(receipt.id, workspaceA, pmA, { ...command, discoverySummary: 'Different summary' }))
-   .rejects.toMatchObject({ status: 409, code: 'central_intake_operation_conflict' });
   const resumed = await starter().startProject(receipt.id, workspaceA, pmA, command);
   expect(resumed).toMatchObject({ created: false, clientVisible: true });
-  expect((await db.query(`select metadata->>'discoverySummary' as summary
-    from alpha_private.ticket_central_intake_events where event_type='inquiry_accepted' and ticket_id=$1`, [resumed.ticketId])).rows)
-   .toEqual([{ summary: discoverySummary }]);
   expect((await db.query('select id from public.projects')).rows).toHaveLength(1);
   expect((await db.query('select id from alpha_private.tickets')).rows).toHaveLength(1);
  });

@@ -29,7 +29,7 @@ export interface CentralIntakeAcceptance {
   ticketId: string; workspaceId: string; reference: string; operationId: string;
 }
 export type CentralIntakeAcceptOutcome = CentralIntakeAcceptance | 'not_found' | 'already_handled' | 'workspace_unavailable'
-  | 'client_access_unavailable' | 'forbidden' | 'operation_conflict' | 'invalid_discovery_summary';
+  | 'client_access_unavailable' | 'forbidden' | 'operation_conflict';
 export interface CentralIntakeDeclineReceipt { intakeId: string; operationId: string; status: 'declined' }
 export interface CentralIntakeClarifyReceipt { intakeId: string; operationId: string; status: 'awaiting_client' }
 /** A PM fixed a mistyped email. `invitationCancelled`: a pending invite to the old address was stopped. */
@@ -83,7 +83,7 @@ export interface TicketCentralIntakeStore {
   }): Promise<CentralIntakeClarifyReceipt | 'not_found' | 'already_handled' | 'operation_conflict' | 'forbidden'>;
   accept(input: {
     organizationKey: string; intakeId: string; workspaceId: string; subject: TicketSubject;
-    operationId: string; ticketId: string; reference: string; occurredAt: string; discoverySummary?: string;
+    operationId: string; ticketId: string; reference: string; occurredAt: string;
   }): Promise<CentralIntakeAcceptOutcome>;
   /**
    * PM-only. Fix the email on a website inquiry, before or after it is accepted,
