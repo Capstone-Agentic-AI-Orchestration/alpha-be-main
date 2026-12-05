@@ -10,6 +10,7 @@ import type { VerifiedClientIdentity } from '../ticketing/clientActivation.js';
 import { authorizeTicketInvitationActivation } from '../ticketing/clientActivation.js';
 import { clientAccountProof } from '../ticketing/clientAccountProof.js';
 import { TicketWorkflowError } from '../ticketing/workflow.js';
+import { renderClientEmail } from './clientEmailLayout.js';
 
 const hash = (purpose: string, value: string) => createHash('sha256').update(`alpha-client-account:${purpose}:${value}`).digest('hex');
 const email = z.string().trim().toLowerCase().email().max(254);
@@ -182,8 +183,16 @@ export function createTicketClientAccountService(input: {
         if (generated.userId !== userId) throw unavailable();
         const url = new URL('/', input.webOrigin);
         url.hash = `/client/activate?${new URLSearchParams({ providerTokenHash: generated.tokenHash, providerTokenType: 'recovery' })}`;
+        const message = renderClientEmail({
+          preheader: 'Use this one-time link to set or reset your password.',
+          eyebrow: 'Account security',
+          heading: 'Set your client password',
+          blocks: [{ kind: 'button', label: 'Set my password', url: url.toString(),
+            lead: 'Open this secure, one-time link to set or reset your Alpha client password:' }],
+          notes: ['If you did not request this email, you can ignore it. Your password does not change unless you open the link and set a new one.'],
+        }, input.webOrigin);
         await input.emailProvider.sendContent(parsed.data.email, 'Set your Alpha client password',
-          `Open this secure, one-time link to set or reset your Alpha client password:\n\n${url}\n\nIf you did not request this email, you can ignore it.`, `client-recovery:${randomUUID()}`);
+          message.text, `client-recovery:${randomUUID()}`, message.html);
       } catch { try { input.onDeliveryUnavailable?.(); } catch { /* no account details in the public response */ } }
       return { accepted: true as const };
     },

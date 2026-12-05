@@ -1,4 +1,5 @@
 import { TicketInvitationEmailError, type TicketInvitationContentEmailProvider } from './ticketInvitationEmailProvider.js';
+import { renderClientEmail } from './clientEmailLayout.js';
 import type {
   TicketClientAction, TicketCommunicationNotificationClaim, TicketCommunicationNotificationStore,
 } from '../store/ticketCommunicationNotificationStore.js';
@@ -36,37 +37,59 @@ const ACTION_COPY: Record<TicketClientAction, { subject: string; reminderSubject
   },
 };
 
-function emailContent(claim: Pick<TicketCommunicationNotificationClaim, 'kind' | 'action'>, portalUrl: string, actionUrl: string) {
+const ACTION_HEADING: Record<TicketClientAction, string> = {
+  agree_scope: 'Review the proposed work',
+  review_result: 'Your result is ready to review',
+  reply: 'Your project manager needs a reply',
+};
+
+function emailContent(claim: Pick<TicketCommunicationNotificationClaim, 'kind' | 'action'>, portalUrl: string,
+  actionUrl: string, webOrigin: string): { subject: string; text: string; html: string } {
   if (claim.action) {
     const copy = ACTION_COPY[claim.action];
     return {
       subject: claim.kind === 'reminder' ? copy.reminderSubject : copy.subject,
-      text: [
-        copy.summary,
-        'Sign in to Alpha and open your tickets. The one that needs you is marked "Action needed":',
-        actionUrl,
-        'This email does not contain ticket details. If you did not expect it, you can ignore it.',
-      ].join('\n\n'),
+      ...renderClientEmail({
+        preheader: copy.summary,
+        eyebrow: claim.kind === 'reminder' ? 'Reminder · Action needed' : 'Action needed',
+        heading: ACTION_HEADING[claim.action],
+        blocks: [
+          { kind: 'paragraph', text: copy.summary },
+          { kind: 'button', label: 'Open my tickets', url: actionUrl,
+            lead: 'Sign in to Alpha and open your tickets. The one that needs you is marked "Action needed":' },
+        ],
+        notes: ['This email does not contain ticket details. If you did not expect it, you can ignore it.'],
+      }, webOrigin),
     };
   }
   return claim.kind === 'message'
     ? {
       subject: 'A new message is waiting in your Alpha client portal',
-      text: [
-        'Your project manager sent you an update about one of your tickets.',
-        'Sign in to Alpha and open My Tickets to read and reply:',
-        portalUrl,
-        'This email does not contain ticket details. If you did not expect it, you can ignore it.',
-      ].join('\n\n'),
+      ...renderClientEmail({
+        preheader: 'Your project manager sent you an update about one of your tickets.',
+        eyebrow: 'New message',
+        heading: 'You have a new message',
+        blocks: [
+          { kind: 'paragraph', text: 'Your project manager sent you an update about one of your tickets.' },
+          { kind: 'button', label: 'Read and reply', url: portalUrl,
+            lead: 'Sign in to Alpha and open My Tickets to read and reply:' },
+        ],
+        notes: ['This email does not contain ticket details. If you did not expect it, you can ignore it.'],
+      }, webOrigin),
     }
     : {
       subject: 'A ticket document is available in your Alpha client portal',
-      text: [
-        'Your project manager added a document to one of your tickets.',
-        'Sign in to Alpha and open My Tickets to review the document:',
-        portalUrl,
-        'This email does not contain the document or a download link. If you did not expect it, you can ignore it.',
-      ].join('\n\n'),
+      ...renderClientEmail({
+        preheader: 'Your project manager added a document to one of your tickets.',
+        eyebrow: 'New document',
+        heading: 'A document is ready for you',
+        blocks: [
+          { kind: 'paragraph', text: 'Your project manager added a document to one of your tickets.' },
+          { kind: 'button', label: 'Review the document', url: portalUrl,
+            lead: 'Sign in to Alpha and open My Tickets to review the document:' },
+        ],
+        notes: ['This email does not contain the document or a download link. If you did not expect it, you can ignore it.'],
+      }, webOrigin),
     };
 }
 
@@ -108,10 +131,10 @@ export function createTicketCommunicationNotificationService(
         return 'discarded';
       }
 
-      const content = emailContent(claim, portalUrl, actionUrl);
+      const content = emailContent(claim, portalUrl, actionUrl, webOrigin);
       try {
         await provider.sendContent(claim.recipient, content.subject, content.text,
-          `alpha-ticket-communication-${claim.eventId}`);
+          `alpha-ticket-communication-${claim.eventId}`, content.html);
       } catch (error) {
         if (!retryable(error) || claim.attempt >= MAX_ATTEMPTS) {
           await store.deadLetter(claim, new Date().toISOString(),

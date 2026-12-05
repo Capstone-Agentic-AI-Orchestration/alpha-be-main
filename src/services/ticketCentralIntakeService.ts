@@ -64,8 +64,12 @@ export function createTicketCentralIntakeService(input: {
   /** Email the code. A failed send is reported to the browser, which can ask for another. */
   async function sendCode(email: string, publicReference: string, code: string, intakeId: string): Promise<boolean> {
     if (!confirmation) return false;
-    const message = inquiryCodeEmail({ code, publicReference, confirmUrl: inquiryConfirmUrl(confirmation.webOrigin, intakeId, code) });
-    try { await confirmation.mailer.sendContent(email, message.subject, message.text, `inquiry-code-${randomUUID()}`); return true; }
+    const message = inquiryCodeEmail({ code, publicReference, webOrigin: confirmation.webOrigin,
+      confirmUrl: inquiryConfirmUrl(confirmation.webOrigin, intakeId, code) });
+    try {
+      await confirmation.mailer.sendContent(email, message.subject, message.text, `inquiry-code-${randomUUID()}`, message.html);
+      return true;
+    }
     catch { return false; }
   }
 

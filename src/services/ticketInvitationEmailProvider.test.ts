@@ -42,6 +42,17 @@ describe('ticket invitation email provider', () => {
     expect(JSON.parse(String(init?.body))).toMatchObject({
       to: ['approved@example.test'], subject: 'Activate Alpha access', text: 'One-time link: https://example.test',
     });
+    expect(JSON.parse(String(init?.body))).not.toHaveProperty('html');
+  });
+
+  it('sends the branded HTML part beside the text when one is given', async () => {
+    const send = vi.fn(async (_input: Parameters<typeof fetch>[0], _init?: Parameters<typeof fetch>[1]) =>
+      new Response(JSON.stringify({ id: emailId }), { status: 200 }));
+    const provider = createTicketInvitationEmailProvider(config, send as typeof fetch)!;
+    await provider.sendContent('approved@example.test', 'Activate Alpha access', 'Plain', 'activation-2', '<html>Branded</html>');
+    expect(JSON.parse(String(send.mock.calls[0]?.[1]?.body))).toMatchObject({ text: 'Plain', html: '<html>Branded</html>' });
+    await expect(provider.sendContent('approved@example.test', 'Activate Alpha access', 'Plain', 'activation-3', ' '))
+      .rejects.toBeInstanceOf(TicketInvitationEmailError);
   });
 
   it('refuses a non-test recipient before calling Resend', async () => {
