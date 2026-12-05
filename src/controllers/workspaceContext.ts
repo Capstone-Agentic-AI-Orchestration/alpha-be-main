@@ -139,7 +139,8 @@ export function requireWorkspaceCapability(
   capability: Parameters<typeof workspaceRegistry.can>[1]
 ): boolean {
   if (!req.workspace || !workspaceRegistry.can(req.workspace.role, capability)) {
-    res.status(403).json({ error: `Your workspace role cannot ${capability.replace('.', ' ')}.` });
+    // The code tells the screen this is the role, unlike a 403 that GitHub or a project check sent.
+    res.status(403).json({ error: `Your workspace role cannot ${capability.replace('.', ' ')}.`, code: 'capability_denied', capability });
     return false;
   }
   return true;

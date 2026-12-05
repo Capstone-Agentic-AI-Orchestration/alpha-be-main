@@ -81,4 +81,13 @@ describe('clearing a build for production', () => {
 
     expect(posts[0].body.description).toContain("project manager's decision");
   });
+
+  it('says GitHub refused to mark the commit, when it did', async () => {
+    const { GitHubApiError } = await import('./githubApi.js');
+    const api = { getAll: async () => [], post: async () => { throw new GitHubApiError('GitHub 403 on POST /repos/x: Must have push access to repository', 403); } } as unknown as GitHubApi;
+
+    await expect(clearForProduction({ state: 'no_client', repository: REPO, sha: SHA, reason: 'x' }, api)).rejects.toMatchObject({
+      status: 502, code: 'github_refused', message: 'GitHub refused to mark the uat commit as cleared for release: Must have push access to repository'
+    });
+  });
 });

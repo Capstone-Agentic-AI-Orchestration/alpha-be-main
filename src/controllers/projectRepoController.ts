@@ -71,7 +71,7 @@ function sendKnownError(res: Response, err: unknown): boolean {
     return true;
   }
   if (err instanceof RepoWorkspaceError) {
-    res.status(err.status).json({ error: err.message });
+    res.status(err.status).json({ error: err.message, ...(err.code ? { code: err.code } : {}) });
     return true;
   }
   if (err instanceof GitHubApiError) {

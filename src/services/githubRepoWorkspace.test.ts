@@ -290,4 +290,26 @@ describe('publishing to production', () => {
     expect(await publishToProduction('acme/shop', sha, api)).toEqual({ status: 'nothing_to_promote' });
     expect(calls.some(call => call.method === 'PUT')).toBe(false);
   });
+
+  it("reports GitHub refusing the merge as GitHub's refusal, not a role problem", async () => {
+    const { api } = fakeGitHub(call => {
+      if (call.method === 'PUT') throw new GitHubApiError('GitHub 403 on PUT /repos/acme/shop/pulls/7/merge: Resource not accessible by integration', 403);
+      return openPromotion;
+    });
+
+    await expect(publishToProduction('acme/shop', sha, api)).rejects.toMatchObject({
+      status: 502, code: 'github_refused', message: 'GitHub refused to merge pull request #7 into main: Resource not accessible by integration'
+    });
+  });
+
+  it('names the promotion pull request GitHub refused to open', async () => {
+    const { api } = fakeGitHub(call => {
+      if (call.method === 'POST') throw new GitHubApiError('GitHub 403 on POST /repos/acme/shop/pulls: Although you appear to have the correct authorization credentials, the organization has enabled OAuth App access restrictions.', 403);
+      return call.path.includes('/compare/') ? comparison(2) : [];
+    });
+
+    await expect(publishToProduction('acme/shop', sha, api)).rejects.toMatchObject({
+      status: 502, code: 'github_refused', message: expect.stringContaining('GitHub refused to open the uat → main pull request: Although you appear')
+    });
+  });
 });

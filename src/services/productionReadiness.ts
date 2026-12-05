@@ -4,7 +4,7 @@ import { database, type Sql } from '../store/database.js';
 import { cloudRequest } from './cloudWorkspaces.js';
 import { githubApi, type GitHubApi } from './githubApi.js';
 import { RELEASE_CLEARANCE_CHECK, requireClearanceOnMain, type ReleaseEnforcement } from './githubRepoProvisioning.js';
-import { RepoWorkspaceError } from './githubRepoWorkspace.js';
+import { githubStep, RepoWorkspaceError } from './githubRepoWorkspace.js';
 
 /**
  * Whether `uat` may go to production: the release rule, checked where the
@@ -157,10 +157,10 @@ export async function clearForProduction(readiness: ClearedReadiness, api: GitHu
   const description = readiness.state === 'approved'
     ? `The client approved this build for release (UAT round ${readiness.round}).`
     : 'No client has access to this project: released on the project manager\'s decision.';
-  await api.post(`/repos/${readiness.repository}/statuses/${readiness.sha}`, {
+  await githubStep('mark the uat commit as cleared for release', () => api.post(`/repos/${readiness.repository}/statuses/${readiness.sha}`, {
     state: 'success',
     context: RELEASE_CLEARANCE_CHECK,
     description
-  });
+  }));
   return requireClearanceOnMain(readiness.repository, api);
 }

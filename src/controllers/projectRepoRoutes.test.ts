@@ -22,7 +22,7 @@ const project = {
   ]
 };
 
-async function startApi(options: { role?: string; canSeeProject?: boolean; promoteAnswer?: unknown; githubFails?: number; architectureAnswer?: unknown; githubAnswer?: (path: string) => unknown; readiness?: unknown; memoryAnswer?: unknown[] } = {}) {
+async function startApi(options: { role?: string; canSeeProject?: boolean; promoteAnswer?: unknown; githubFails?: number; architectureAnswer?: unknown; githubAnswer?: (path: string) => unknown; readiness?: unknown; memoryAnswer?: unknown[]; clearRefused?: boolean } = {}) {
   vi.resetModules();
   const calls: string[] = [];
   if (options.memoryAnswer) vi.doMock('../services/repositoryMemory.js', async () => {
@@ -42,6 +42,10 @@ async function startApi(options: { role?: string; canSeeProject?: boolean; promo
     },
     clearForProduction: async (readiness: { repository: string; sha: string }) => {
       calls.push(`clear ${readiness.repository} ${readiness.sha.slice(0, 7)}`);
+      if (options.clearRefused) {
+        const { RepoWorkspaceError } = await vi.importActual<typeof import('../services/githubRepoWorkspace.js')>('../services/githubRepoWorkspace.js');
+        throw new RepoWorkspaceError('GitHub refused to mark the uat commit as cleared for release: OAuth App access restrictions.', 502, 'github_refused');
+      }
       return { enforced: true };
     }
   }));
@@ -394,6 +398,15 @@ describe('publishing to production', () => {
     expect(res.status).toBe(200);
     expect(res.body).toMatchObject({ status: 'published', number: 1, sha: 'a'.repeat(40), enforcement: { enforced: true } });
     expect(calls).toEqual(['readiness p1 acme/shop-fe', 'clear acme/shop-fe aaaaaaa', 'publish acme/shop-fe aaaaaaa']);
+  });
+
+  it("tells GitHub's refusal apart from a role refusal, and merges nothing after it", async () => {
+    const { app, calls } = await startApi({ role: 'pm', clearRefused: true });
+
+    const res = await call(app, 'POST', '/api/projects/p1/repos/acme/shop-fe/publish');
+
+    expect(res).toEqual({ status: 502, body: { error: 'GitHub refused to mark the uat commit as cleared for release: OAuth App access restrictions.', code: 'github_refused' } });
+    expect(calls).toEqual(['readiness p1 acme/shop-fe', 'clear acme/shop-fe aaaaaaa']);
   });
 });
 
